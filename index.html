@@ -1,0 +1,2123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ELITE CORE // Phase 1 Foundation</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <style>
+    :root {
+      --amber: #ff7100;
+      --amber-bright: #ffaa44;
+      --amber-dim: rgba(255, 113, 0, 0.35);
+      --amber-bg: rgba(20, 9, 2, 0.72);
+      --cyan: #38d9ff;
+      --red: #ff2e2e;
+      --green: #38ff7a;
+      --font-hud: 'Consolas', 'Courier New', monospace;
+    }
+
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #000;
+      font-family: var(--font-hud); color: var(--amber);
+    }
+
+    #viewport { position: fixed; inset: 0; width: 100%; height: 100%; }
+
+    /* Fullscreen HUD overlay (2D canvas for crisp vector gauges + radar + brackets) */
+    #hud-canvas {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      pointer-events: none; z-index: 10;
+    }
+
+    /* Top-right COVAS / Info feed */
+    #info-panel {
+      position: fixed; top: 18px; right: 22px; width: 320px;
+      pointer-events: none; z-index: 15; text-align: right;
+      text-shadow: 0 0 8px var(--amber);
+    }
+    .info-line {
+      font-size: 12px; letter-spacing: 1px; margin-bottom: 4px;
+      padding: 3px 8px; background: rgba(255, 113, 0, 0.08);
+      border-right: 2px solid var(--amber);
+      transition: opacity 0.4s ease;
+    }
+    .info-line.warn { color: var(--red); border-color: var(--red); text-shadow: 0 0 10px var(--red); }
+    .info-line.cyan { color: var(--cyan); border-color: var(--cyan); text-shadow: 0 0 10px var(--cyan); }
+
+    /* Top-left System & Mode Header */
+    #sys-header {
+      position: fixed; top: 16px; left: 22px; z-index: 15;
+      pointer-events: none; font-size: 12px; letter-spacing: 1.4px;
+      text-shadow: 0 0 8px var(--amber);
+    }
+    #sys-header .title { font-size: 15px; font-weight: bold; color: var(--amber-bright); }
+    #sys-header .sub { opacity: 0.8; margin-top: 2px; }
+
+    /* Diegetic Left Navigation Panel (Toggle with '1') */
+    #nav-panel {
+      position: fixed; left: 26px; top: 90px; bottom: 190px; width: 350px;
+      background: var(--amber-bg);
+      border: 1px solid var(--amber);
+      box-shadow: 0 0 20px rgba(255, 113, 0, 0.25), inset 0 0 24px rgba(255, 113, 0, 0.08);
+      z-index: 20; display: none; flex-direction: column;
+      transform: perspective(900px) rotateY(9deg);
+      transform-origin: left center;
+    }
+    #nav-panel.open { display: flex; }
+    #nav-header {
+      padding: 10px 14px; border-bottom: 1px solid var(--amber);
+      font-size: 13px; letter-spacing: 2px; font-weight: bold;
+      display: flex; justify-content: space-between;
+      background: rgba(255, 113, 0, 0.14);
+    }
+    #nav-list {
+      flex: 1; overflow-y: auto; padding: 6px;
+    }
+    .nav-row {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 7px 10px; margin-bottom: 4px; font-size: 12px;
+      border: 1px solid rgba(255, 113, 0, 0.2); cursor: pointer;
+      background: rgba(0, 0, 0, 0.35);
+    }
+    .nav-row.selected {
+      background: rgba(255, 113, 0, 0.32); border-color: var(--amber-bright);
+      color: #fff;
+    }
+    .nav-row.locked::before { content: "◈ "; color: var(--cyan); }
+    .nav-row .type { font-size: 10px; opacity: 0.72; display: block; }
+    #nav-footer {
+      padding: 7px 12px; border-top: 1px solid var(--amber-dim);
+      font-size: 10px; opacity: 0.85; letter-spacing: 0.6px;
+    }
+
+    /* Center Alert Banner (FSD / Heat / Safe Disengage) */
+    #center-alert {
+      position: fixed; top: 24%; left: 50%; transform: translateX(-50%);
+      z-index: 16; pointer-events: none; text-align: center;
+      font-size: 16px; letter-spacing: 3px; font-weight: bold;
+      text-shadow: 0 0 14px currentColor;
+    }
+
+    /* Launch / Pause Overlay */
+    #overlay {
+      position: fixed; inset: 0; z-index: 40;
+      background: radial-gradient(circle at center, rgba(28, 12, 2, 0.86), rgba(4, 2, 1, 0.95));
+      display: flex; align-items: center; justify-content: center;
+    }
+    #overlay.hidden { display: none; }
+    .modal {
+      width: 720px; max-width: 94vw;
+      border: 1px solid var(--amber);
+      background: rgba(14, 6, 1, 0.92);
+      box-shadow: 0 0 40px rgba(255, 113, 0, 0.25);
+      padding: 26px 30px;
+    }
+    .modal h1 {
+      margin: 0 0 4px 0; font-size: 24px; letter-spacing: 5px;
+      color: var(--amber-bright); text-shadow: 0 0 12px var(--amber);
+    }
+    .modal .subtitle {
+      font-size: 12px; letter-spacing: 2px; opacity: 0.8; margin-bottom: 18px;
+      border-bottom: 1px solid var(--amber-dim); padding-bottom: 10px;
+    }
+    .controls-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px 22px;
+      font-size: 12px; margin-bottom: 20px;
+    }
+    .ctrl-row {
+      display: flex; justify-content: space-between;
+      border-bottom: 1px dashed rgba(255, 113, 0, 0.2); padding: 3px 0;
+    }
+    .ctrl-row kbd {
+      color: var(--amber-bright); font-weight: bold;
+    }
+    .btn-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+    button.elite-btn {
+      background: rgba(255, 113, 0, 0.16); color: var(--amber-bright);
+      border: 1px solid var(--amber); padding: 11px 26px;
+      font-family: var(--font-hud); font-size: 14px; letter-spacing: 3px;
+      cursor: pointer; text-transform: uppercase;
+      transition: background 0.15s, box-shadow 0.15s;
+    }
+    button.elite-btn:hover {
+      background: rgba(255, 113, 0, 0.35); box-shadow: 0 0 16px var(--amber);
+    }
+    .opt-note { font-size: 11px; opacity: 0.78; }
+  </style>
+</head>
+<body>
+  <div id="viewport"></div>
+  <canvas id="hud-canvas"></canvas>
+
+  <div id="sys-header">
+    <div class="title" id="hud-sys-name">ERAVATE SYSTEM</div>
+    <div class="sub" id="hud-loc-status">NORMAL SPACE // SIDEWINDER MK I</div>
+  </div>
+
+  <div id="info-panel"></div>
+  <div id="center-alert"></div>
+
+  <!-- Diegetic Left Navigation Panel -->
+  <div id="nav-panel">
+    <div id="nav-header">
+      <span>NAVIGATION</span>
+      <span id="nav-sys-count">0 CONTACTS</span>
+    </div>
+    <div id="nav-list"></div>
+    <div id="nav-footer">
+      [WHEEL / U / O] SCROLL &nbsp;|&nbsp; [ENTER] LOCK TARGET &nbsp;|&nbsp; [1] CLOSE
+    </div>
+  </div>
+
+  <!-- Launch / Pause Modal -->
+  <div id="overlay">
+    <div class="modal">
+      <h1>ELITE CORE // FOUNDATION</h1>
+      <div class="subtitle">SHIP: SIDEWINDER MK I &nbsp;•&nbsp; ARCHITECTURE: FLOAT64 FLOATING ORIGIN &nbsp;•&nbsp; KBM FLIGHT</div>
+
+      <div class="controls-grid">
+        <div class="ctrl-row"><span>Pitch / Roll (Mouse)</span><kbd>MOUSE</kbd></div>
+        <div class="ctrl-row"><span>Center Mouse Widget</span><kbd>C / MMB</kbd></div>
+        <div class="ctrl-row"><span>Toggle Mouse Roll/Yaw</span><kbd>M</kbd></div>
+        <div class="ctrl-row"><span>Yaw Left / Right</span><kbd>Q / E</kbd></div>
+        <div class="ctrl-row"><span>Throttle Up / Down</span><kbd>W / S</kbd></div>
+        <div class="ctrl-row"><span>Zero / 50% / 75% / 100%</span><kbd>X / 5 / 7 / 0</kbd></div>
+        <div class="ctrl-row"><span>Lateral Thrust L / R</span><kbd>A / D</kbd></div>
+        <div class="ctrl-row"><span>Vertical Thrust U / D</span><kbd>R / F</kbd></div>
+        <div class="ctrl-row"><span>Boost (Afterburner)</span><kbd>TAB</kbd></div>
+        <div class="ctrl-row"><span>Flight Assist ON / OFF</span><kbd>Z</kbd></div>
+        <div class="ctrl-row"><span>Power Distributor (PIPs)</span><kbd>ARROWS</kbd></div>
+        <div class="ctrl-row"><span>Supercruise (FSD Toggle)</span><kbd>J</kbd></div>
+        <div class="ctrl-row"><span>Target Ahead / Cycle</span><kbd>T / G</kbd></div>
+        <div class="ctrl-row"><span>Left Navigation Panel</span><kbd>1</kbd></div>
+        <div class="ctrl-row"><span>Landing Gear / Silent Run</span><kbd>L / V</kbd></div>
+        <div class="ctrl-row"><span>Radar Zoom / Mute Audio</span><kbd>[ ] / N</kbd></div>
+      </div>
+
+      <div class="btn-row">
+        <button class="elite-btn" id="btn-launch">LAUNCH COMMANDER</button>
+        <div class="opt-note">Press <b>ESC</b> anytime to pause / show controls.</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* =========================================================================
+     01. CONFIGURATION, CONSTANTS & SIDEWINDER MK I SPECIFICATIONS
+     ========================================================================= */
+  const CONST = {
+    C: 299792458,           // Speed of light (m/s)
+    LS: 299792458,          // 1 Light-Second in meters
+    KM: 1000,
+    LOCAL_RADIUS: 50000,    // 50 km true 1:1 WebGL radius
+    HORIZON_LOG_STEP: 20000,// Logarithmic compression step for astronomical bodies
+    MAX_RENDER_DIST: 300000 // Camera far plane
+  };
+
+  // Authentic Sidewinder Mk I flight & systems profile
+  const SIDEWINDER_SPEC = {
+    name: 'SIDEWINDER MK I',
+    maxSpeedBase: 220,       // m/s at 2 ENG pips
+    maxSpeedMinPip: 165,     // m/s at 0 ENG pips
+    maxSpeedMaxPip: 250,     // m/s at 4 ENG pips
+    boostSpeed: 325,         // m/s peak boost
+    boostDuration: 3.4,      // seconds
+    boostCooldown: 5.5,      // seconds
+    boostCapCost: 42,        // ENG capacitor cost
+    reverseRatio: 0.65,      // 65% of forward max
+    accelForward: 115,       // m/s^2
+    accelLateral: 75,        // m/s^2
+    accelVertical: 80,       // m/s^2
+    // Rad/s peak angular speeds in the Blue Zone (authentic pitch/roll > yaw)
+    pitchRate: 0.92,         // ~53 deg/s
+    rollRate: 2.05,          // ~117 deg/s
+    yawRate: 0.30,           // ~17 deg/s (deliberately slower!)
+    angAccel: 3.8,           // angular acceleration responsiveness
+    blueZoneCenter: 0.50,    // 50% throttle = optimal agility
+    blueZoneWidth: 0.14,     // +-14% band
+    minAgilityFactor: 0.60,  // Agility at 0% or 100% throttle
+    maxShields: 100,
+    maxHull: 100,
+    maxFuel: 2.0,            // Tons (Sidewinder 1C fuel tank)
+    baseHeat: 28,            // Resting %
+    massLockRadius: 3200     // Station mass-lock range (m)
+  };
+
+  /* =========================================================================
+     02. FLOAT64 VECTOR MATH & DETERMINISTIC PRNG (STELLAR FORGE FOUNDATION)
+     ========================================================================= */
+  class Vec3D {
+    // 64-bit world coordinate vector in METERS
+    constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+    clone() { return new Vec3D(this.x, this.y, this.z); }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+    addScaled(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+    sub(v) { return new Vec3D(this.x - v.x, this.y - v.y, this.z - v.z); }
+    length() { return Math.hypot(this.x, this.y, this.z); }
+    distTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
+  }
+
+  function hashSeed(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function createPRNG(seedStr) {
+    let a = hashSeed(seedStr);
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function formatDistance(meters) {
+    if (meters < 1000) return `${meters.toFixed(0)} m`;
+    if (meters < 1e6) return `${(meters / 1000).toFixed(2)} km`;
+    if (meters < 0.1 * CONST.LS) return `${(meters / 1e6).toFixed(2)} Mm`;
+    return `${(meters / CONST.LS).toFixed(1)} Ls`;
+  }
+
+  function formatSpeed(mps, inSupercruise) {
+    if (!inSupercruise) return `${Math.round(mps)} m/s`;
+    if (mps < 100000) return `${(mps / 1000).toFixed(1)} km/s`;
+    if (mps < 0.1 * CONST.C) return `${(mps / 1e6).toFixed(2)} Mm/s`;
+    return `${(mps / CONST.C).toFixed(2)} c`;
+  }
+
+  /* =========================================================================
+     03. SIMPLE PROCEDURAL GEOMETRY BUILDERS (LIGHTWEIGHT & EASY TO EXTEND)
+     ========================================================================= */
+  const GeoFactory = {
+    createStarMesh(radius, colorHex) {
+      const group = new THREE.Group();
+      const core = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(radius, 3),
+        new THREE.MeshBasicMaterial({ color: colorHex })
+      );
+      const corona = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(radius * 1.14, 2),
+        new THREE.MeshBasicMaterial({
+          color: colorHex, transparent: true, opacity: 0.22,
+          side: THREE.BackSide, blending: THREE.AdditiveBlending, depthWrite: false
+        })
+      );
+      group.add(core, corona);
+      return group;
+    },
+
+    createPlanetMesh(radius, colorHex, hasRings = false) {
+      const group = new THREE.Group();
+      const sphere = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(radius, 3),
+        new THREE.MeshStandardMaterial({
+          color: colorHex, roughness: 0.88, metalness: 0.05, flatShading: true
+        })
+      );
+      group.add(sphere);
+
+      if (hasRings) {
+        const ringGeo = new THREE.RingGeometry(radius * 1.38, radius * 2.35, 64);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0xc9b08a, side: THREE.DoubleSide, transparent: true, opacity: 0.45
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.rotation.x = Math.PI * 0.44;
+        ring.rotation.y = 0.18;
+        group.add(ring);
+      }
+      return group;
+    },
+
+    createCoriolisStation(radius = 850) {
+      // Classic Elite cuboctahedron silhouette built from simple primitives
+      const group = new THREE.Group();
+
+      // Main chamfered hull (octahedron + box blend approximated by Dodecahedron/Octahedron)
+      const hullGeo = new THREE.OctahedronGeometry(radius, 1);
+      const hullMat = new THREE.MeshStandardMaterial({
+        color: 0x3b424c, roughness: 0.65, metalness: 0.55, flatShading: true
+      });
+      const hull = new THREE.Mesh(hullGeo, hullMat);
+      group.add(hull);
+
+      // Structural amber/grey wireframe ribs for crisp silhouette readability
+      const wire = new THREE.LineSegments(
+        new THREE.EdgesGeometry(hullGeo, 15),
+        new THREE.LineBasicMaterial({ color: 0x6f7e91, transparent: true, opacity: 0.45 })
+      );
+      group.add(wire);
+
+      // Mail-slot entrance face on +Z axis (rotates around Z)
+      const slotFrame = new THREE.Mesh(
+        new THREE.BoxGeometry(260, 110, 140),
+        new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.5, metalness: 0.7 })
+      );
+      slotFrame.position.z = radius * 0.85;
+      group.add(slotFrame);
+
+      // Glowing cyan atmospheric forcefield inside mail-slot
+      const slotGlow = new THREE.Mesh(
+        new THREE.PlaneGeometry(180, 56),
+        new THREE.MeshBasicMaterial({
+          color: 0x38d9ff, side: THREE.DoubleSide, transparent: true, opacity: 0.75
+        })
+      );
+      slotGlow.position.z = radius * 0.935;
+      group.add(slotGlow);
+
+      // Green/Red docking guidance lights ("greens on the right" entering)
+      const greenLight = new THREE.Mesh(
+        new THREE.BoxGeometry(10, 42, 10),
+        new THREE.MeshBasicMaterial({ color: 0x38ff7a })
+      );
+      greenLight.position.set(110, 0, radius * 0.94);
+
+      const redLight = new THREE.Mesh(
+        new THREE.BoxGeometry(10, 42, 10),
+        new THREE.MeshBasicMaterial({ color: 0xff2e2e })
+      );
+      redLight.position.set(-110, 0, radius * 0.94);
+      group.add(greenLight, redLight);
+
+      // Front white corner beacons & rear red beacons (authentic station orientation cues)
+      const whiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const rearMat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
+      const beaconGeo = new THREE.SphereGeometry(16, 6, 6);
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+      corners.forEach(([cx, cy]) => {
+        const frontB = new THREE.Mesh(beaconGeo, whiteMat);
+        frontB.position.set(cx * radius * 0.46, cy * radius * 0.46, radius * 0.72);
+        const rearB = new THREE.Mesh(beaconGeo, rearMat);
+        rearB.position.set(cx * radius * 0.46, cy * radius * 0.46, -radius * 0.72);
+        group.add(frontB, rearB);
+      });
+
+      return group;
+    },
+
+    createNavBeacon() {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.OctahedronGeometry(12, 0),
+        new THREE.MeshStandardMaterial({ color: 0x99aabb, metalness: 0.8, roughness: 0.3 })
+      );
+      const glow = new THREE.Mesh(
+        new THREE.SphereGeometry(4, 8, 8),
+        new THREE.MeshBasicMaterial({ color: 0xffaa33 })
+      );
+      glow.position.y = 14;
+      group.add(body, glow);
+      return group;
+    },
+
+    createSimpleShipMesh(colorHex = 0x9ba6b2) {
+      // Wedge / Sidewinder-like silhouette
+      const group = new THREE.Group();
+      const hull = new THREE.Mesh(
+        new THREE.ConeGeometry(14, 24, 4),
+        new THREE.MeshStandardMaterial({ color: colorHex, flatShading: true, metalness: 0.6, roughness: 0.4 })
+      );
+      hull.rotation.x = -Math.PI / 2;
+      hull.scale.set(1.4, 1.0, 0.38);
+      const engine = new THREE.Mesh(
+        new THREE.BoxGeometry(10, 3, 2),
+        new THREE.MeshBasicMaterial({ color: 0x55ccff })
+      );
+      engine.position.z = 12;
+      group.add(hull, engine);
+      return group;
+    },
+
+    createAsteroidMesh(radius, seedFn) {
+      const geo = new THREE.IcosahedronGeometry(radius, 1);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const jitter = 0.75 + seedFn() * 0.45;
+        pos.setXYZ(i, pos.getX(i) * jitter, pos.getY(i) * jitter, pos.getZ(i) * jitter);
+      }
+      geo.computeVertexNormals();
+      return new THREE.Mesh(
+        geo,
+        new THREE.MeshStandardMaterial({
+          color: 0x6b6157, roughness: 0.95, metalness: 0.08, flatShading: true
+        })
+      );
+    },
+
+    createCockpitFrame() {
+      // Simple Sidewinder canopy struts attached to camera with G-force lag
+      const group = new THREE.Group();
+      const strutMat = new THREE.MeshStandardMaterial({
+        color: 0x16191e, roughness: 0.75, metalness: 0.45
+      });
+
+      const addBar = (w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) => {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), strutMat);
+        m.position.set(x, y, z);
+        m.rotation.set(rx, ry, rz);
+        group.add(m);
+      };
+
+      // Lower dashboard lip
+      addBar(1.8, 0.14, 0.7, 0, -0.58, -0.85, 0.25, 0, 0);
+      // Left & right angled canopy pillars
+      addBar(0.055, 1.35, 0.08, -0.95, 0.08, -0.78, 0, 0.15, -0.22);
+      addBar(0.055, 1.35, 0.08,  0.95, 0.08, -0.78, 0, -0.15, 0.22);
+      // Upper canopy cross-bar
+      addBar(1.85, 0.06, 0.08, 0, 0.68, -0.72, -0.2, 0, 0);
+
+      // Subtle amber console glow strip
+      const glow = new THREE.Mesh(
+        new THREE.BoxGeometry(0.95, 0.012, 0.02),
+        new THREE.MeshBasicMaterial({ color: 0xff7100, transparent: true, opacity: 0.55 })
+      );
+      glow.position.set(0, -0.49, -0.68);
+      group.add(glow);
+
+      return group;
+    }
+  };
+
+  /* =========================================================================
+     04. HUGE-MAP WORLD ENGINE & SEEDED STAR SYSTEM GENERATOR
+     [EXTENSIBILITY]: Add GalaxyMap & Hyperjump by swapping `currentSystem`
+     with `generateStarSystem(newSeed)` on Hyperspace completion.
+     ========================================================================= */
+  class WorldEntity {
+    constructor(opts) {
+      this.id = opts.id;
+      this.name = opts.name;
+      this.type = opts.type;           // 'STAR', 'PLANET', 'STATION', 'BEACON', 'SHIP', 'ASTEROID'
+      this.pos = opts.pos.clone();     // Float64 meters
+      this.vel = opts.vel ? opts.vel.clone() : new Vec3D(0, 0, 0);
+      this.radius = opts.radius || 20; // True radius in meters
+      this.mesh = opts.mesh;
+      this.navVisible = opts.navVisible !== false;
+      this.radarVisible = opts.radarVisible !== false;
+      this.radarColor = opts.radarColor || '#ff8822';
+      this.spinAxis = opts.spinAxis || null;
+      this.spinRate = opts.spinRate || 0;
+      this.massWell = opts.massWell || 0; // Gravity well factor for Supercruise speed limit
+      this.ai = opts.ai || null;
+    }
+  }
+
+  function generateStarSystem(seedName, scene) {
+    const rng = createPRNG(seedName);
+    const entities = [];
+
+    // 1. Primary Star at world origin (0, 0, 0)
+    const starRadius = 6.96e8; // ~1 Solar Radius (696,000 km)
+    const starMesh = GeoFactory.createStarMesh(starRadius, 0xffd28a);
+    scene.add(starMesh);
+    entities.push(new WorldEntity({
+      id: 'star-0',
+      name: `${seedName} A`,
+      type: 'STAR',
+      pos: new Vec3D(0, 0, 0),
+      radius: starRadius,
+      mesh: starMesh,
+      radarVisible: false,
+      massWell: 1.0
+    }));
+
+    // 2. Generate 5 Planets across astronomical distances (180 Ls to 1,450 Ls)
+    const planetDefs = [
+      { name: `${seedName} 1`, ls: 185, radius: 3.8e6, color: 0xb8744b, rings: false },
+      { name: `${seedName} 2`, ls: 410, radius: 6.4e6, color: 0x457ea8, rings: false },
+      { name: `${seedName} 3`, ls: 680, radius: 1.8e7, color: 0xc29e74, rings: true },  // Spawn anchor planet!
+      { name: `${seedName} 4`, ls: 1050, radius: 9.2e6, color: 0x7b8c9e, rings: false },
+      { name: `${seedName} 5`, ls: 1480, radius: 2.6e7, color: 0x5c6896, rings: true }
+    ];
+
+    let spawnPlanet = null;
+    planetDefs.forEach((pd, idx) => {
+      const angle = rng() * Math.PI * 2;
+      const dist = pd.ls * CONST.LS;
+      const pos = new Vec3D(Math.cos(angle) * dist, (rng() - 0.5) * dist * 0.02, Math.sin(angle) * dist);
+      const mesh = GeoFactory.createPlanetMesh(pd.radius, pd.color, pd.rings);
+      scene.add(mesh);
+      const ent = new WorldEntity({
+        id: `planet-${idx}`,
+        name: pd.name,
+        type: 'PLANET',
+        pos,
+        radius: pd.radius,
+        mesh,
+        radarVisible: false,
+        spinAxis: new THREE.Vector3(0, 1, 0),
+        spinRate: 0.002,
+        massWell: pd.radius / 1e7
+      });
+      entities.push(ent);
+      if (idx === 2) spawnPlanet = ent;
+    });
+
+    // 3. Rotating Coriolis Starport ("Trevithick Dock") in low orbit around Planet 3
+    const stationPos = spawnPlanet.pos.clone();
+    stationPos.x += spawnPlanet.radius * 2.85;
+    stationPos.y += spawnPlanet.radius * 0.35;
+    const stationMesh = GeoFactory.createCoriolisStation(850);
+    // Point mail-slot roughly toward the planet / player spawn
+    stationMesh.rotation.set(0.15, -Math.PI * 0.5, 0);
+    scene.add(stationMesh);
+
+    const station = new WorldEntity({
+      id: 'station-main',
+      name: 'TREVITHICK DOCK',
+      type: 'STATION',
+      pos: stationPos,
+      radius: 850,
+      mesh: stationMesh,
+      radarColor: '#ffaa33',
+      spinAxis: new THREE.Vector3(0, 0, 1), // Local Z mail-slot spin axis (CCW right-hand rule)
+      spinRate: 0.075,
+      massWell: 0.05
+    });
+    entities.push(station);
+
+    // 4. Nav Beacon 14 km away from the station (for quick local flight & target tests)
+    const beaconPos = stationPos.clone();
+    beaconPos.x += 12000;
+    beaconPos.z -= 7500;
+    const beaconMesh = GeoFactory.createNavBeacon();
+    scene.add(beaconMesh);
+    entities.push(new WorldEntity({
+      id: 'nav-beacon',
+      name: 'LOCAL NAV BEACON',
+      type: 'BEACON',
+      pos: beaconPos,
+      radius: 18,
+      mesh: beaconMesh,
+      radarColor: '#cccccc'
+    }));
+
+    // 5. Local Asteroid Cluster (Resource Extraction pocket ~8 km from station)
+    const beltCenter = stationPos.clone();
+    beltCenter.x += 6200;
+    beltCenter.y -= 1200;
+    beltCenter.z += 5200;
+    for (let i = 0; i < 42; i++) {
+      const r = 35 + rng() * 140;
+      const aPos = new Vec3D(
+        beltCenter.x + (rng() - 0.5) * 4500,
+        beltCenter.y + (rng() - 0.5) * 1400,
+        beltCenter.z + (rng() - 0.5) * 4500
+      );
+      const aMesh = GeoFactory.createAsteroidMesh(r, rng);
+      aMesh.rotation.set(rng() * 6, rng() * 6, rng() * 6);
+      scene.add(aMesh);
+      entities.push(new WorldEntity({
+        id: `ast-${i}`,
+        name: `ASTEROID #${i + 1}`,
+        type: 'ASTEROID',
+        pos: aPos,
+        radius: r,
+        mesh: aMesh,
+        navVisible: false,
+        radarVisible: false,
+        spinAxis: new THREE.Vector3(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize(),
+        spinRate: 0.02 + rng() * 0.06
+      }));
+    }
+
+    // 6. Ambient Patrolling NPC Traffic around the Station (populates 3D Radar!)
+    const npcNames = ['SYSTEM AUTHORITY VESSEL', 'HAULER // FREIGHT', 'COBRA MK III // TRADER', 'VIPER MK III // PATROL'];
+    npcNames.forEach((name, i) => {
+      const orbitR = 2400 + i * 750;
+      const angle = (i / npcNames.length) * Math.PI * 2;
+      const npcMesh = GeoFactory.createSimpleShipMesh(i === 0 || i === 3 ? 0x55aa77 : 0x99aabb);
+      scene.add(npcMesh);
+      entities.push(new WorldEntity({
+        id: `npc-${i}`,
+        name,
+        type: 'SHIP',
+        pos: new Vec3D(
+          stationPos.x + Math.cos(angle) * orbitR,
+          stationPos.y + (i % 2 === 0 ? 450 : -450),
+          stationPos.z + Math.sin(angle) * orbitR
+        ),
+        radius: 18,
+        mesh: npcMesh,
+        navVisible: false,
+        radarVisible: true,
+        radarColor: (i === 0 || i === 3) ? '#38ff7a' : '#ff8822',
+        ai: {
+          center: stationPos.clone(),
+          orbitR,
+          angle,
+          speed: (0.045 + i * 0.008) * (i % 2 === 0 ? 1 : -1),
+          yOffset: (i % 2 === 0 ? 420 : -380)
+        }
+      }));
+    });
+
+    // Player initial spawn: 3.6 km in front of Trevithick Dock's mail slot
+    const spawnPos = stationPos.clone();
+    spawnPos.x += 3600;
+    spawnPos.y += 180;
+    spawnPos.z += 220;
+
+    return {
+      name: seedName,
+      entities,
+      station,
+      spawnPos,
+      starPos: new Vec3D(0, 0, 0)
+    };
+  }
+
+  /* =========================================================================
+     05. PROCEDURAL WEB AUDIO & COVAS VOICE ENGINE
+     ========================================================================= */
+  class AudioEngine {
+    constructor() {
+      this.ctx = null;
+      this.muted = false;
+      this.initialized = false;
+    }
+
+    init() {
+      if (this.initialized) {
+        if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+
+      // Master gain
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.32;
+      this.master.connect(this.ctx.destination);
+
+      // Engine Core (dual detuned oscillators through lowpass filter)
+      this.engFilter = this.ctx.createBiquadFilter();
+      this.engFilter.type = 'lowpass';
+      this.engFilter.frequency.value = 160;
+      this.engGain = this.ctx.createGain();
+      this.engGain.gain.value = 0.08;
+
+      this.osc1 = this.ctx.createOscillator();
+      this.osc1.type = 'sawtooth';
+      this.osc1.frequency.value = 48;
+
+      this.osc2 = this.ctx.createOscillator();
+      this.osc2.type = 'triangle';
+      this.osc2.frequency.value = 96.5;
+
+      this.osc1.connect(this.engFilter);
+      this.osc2.connect(this.engFilter);
+      this.engFilter.connect(this.engGain);
+      this.engGain.connect(this.master);
+      this.osc1.start();
+      this.osc2.start();
+
+      // Thruster Noise (lateral/vertical/boost hiss)
+      const bufSize = this.ctx.sampleRate * 2;
+      const noiseBuf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+
+      this.noiseSrc = this.ctx.createBufferSource();
+      this.noiseSrc.buffer = noiseBuf;
+      this.noiseSrc.loop = true;
+
+      this.thrusterFilter = this.ctx.createBiquadFilter();
+      this.thrusterFilter.type = 'bandpass';
+      this.thrusterFilter.frequency.value = 420;
+      this.thrusterFilter.Q.value = 1.4;
+
+      this.thrusterGain = this.ctx.createGain();
+      this.thrusterGain.gain.value = 0.0;
+
+      this.noiseSrc.connect(this.thrusterFilter);
+      this.thrusterFilter.connect(this.thrusterGain);
+      this.thrusterGain.connect(this.master);
+      this.noiseSrc.start();
+
+      this.initialized = true;
+    }
+
+    setMuted(m) {
+      this.muted = m;
+      if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.32, this.ctx.currentTime, 0.05);
+    }
+
+    updateFlightAudio(speedRatio, thrusterActivity, isSupercruise, isBoosting) {
+      if (!this.initialized || this.muted) return;
+      const now = this.ctx.currentTime;
+      const baseFreq = isSupercruise ? 72 + speedRatio * 95 : 44 + speedRatio * 48 + (isBoosting ? 24 : 0);
+      this.osc1.frequency.setTargetAtTime(baseFreq, now, 0.08);
+      this.osc2.frequency.setTargetAtTime(baseFreq * 2.01, now, 0.08);
+      this.engFilter.frequency.setTargetAtTime(isSupercruise ? 380 + speedRatio * 520 : 140 + speedRatio * 240, now, 0.1);
+      this.engGain.gain.setTargetAtTime(0.07 + speedRatio * 0.11 + (isBoosting ? 0.09 : 0), now, 0.08);
+
+      const tGain = clamp(thrusterActivity * 0.16 + (isBoosting ? 0.22 : 0), 0, 0.35);
+      this.thrusterGain.gain.setTargetAtTime(tGain, now, 0.05);
+      this.thrusterFilter.frequency.setTargetAtTime(isBoosting ? 240 : 480, now, 0.08);
+    }
+
+    playBeep(freq = 880, dur = 0.05, vol = 0.15) {
+      if (!this.initialized || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    playBoostRoar() {
+      if (!this.initialized || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(140, now);
+      osc.frequency.exponentialRampToValueAtTime(36, now + 0.9);
+      g.gain.setValueAtTime(0.32, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 1.1);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 1.15);
+    }
+
+    speak(text) {
+      if (this.muted || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.06;
+        u.pitch = 0.92;
+        u.volume = 0.72;
+        window.speechSynthesis.speak(u);
+      } catch (_) {}
+    }
+  }
+
+  /* =========================================================================
+     06. SHIP STATE, POWER DISTRIBUTOR (PIPs), HEAT & 6DoF + SUPERCRUISE PHYSICS
+     ========================================================================= */
+  class PlayerShip {
+    constructor(spawnPos) {
+      // Transform (Float64 world position + Quaternion attitude)
+      this.pos = spawnPos.clone();
+      this.vel = new Vec3D(0, 0, 0);        // World-space velocity (m/s)
+      this.quat = new THREE.Quaternion();
+      // Face toward the station on spawn (-X direction)
+      this.quat.setFromEuler(new THREE.Euler(0, Math.PI * 0.5, 0, 'YXZ'));
+
+      // Angular velocity in ship-local space (pitch X, yaw Y, roll Z)
+      this.angVel = new THREE.Vector3(0, 0, 0);
+
+      // Flight controls state
+      this.throttle = 0.0;                  // -1.0 to 1.0
+      this.flightAssist = true;             // FA-ON by default
+      this.landingGear = false;
+      this.silentRunning = false;
+      this.massLocked = false;
+
+      // Boost state
+      this.boostTimer = 0;
+      this.boostCooldown = 0;
+
+      // Supercruise / FSD state
+      this.supercruise = false;
+      this.fsdCharging = false;
+      this.fsdChargeProgress = 0;           // 0..1 (4s charge)
+      this.fsdCountdown = -1;               // 4..3..2..1
+
+      // Power Distributor (Authentic 6-pip pool, 0..4 per channel, 0.5 increments)
+      this.pips = { sys: 2.0, eng: 2.0, wep: 2.0 };
+      this.cap  = { sys: 100, eng: 100, wep: 100 };
+
+      // Integrity & Thermal
+      this.shields = SIDEWINDER_SPEC.maxShields;
+      this.shieldsOnline = true;
+      this.hull = SIDEWINDER_SPEC.maxHull;
+      this.heat = SIDEWINDER_SPEC.baseHeat;
+      this.fuel = SIDEWINDER_SPEC.maxFuel;
+
+      // Cockpit G-force camera lag state
+      this.gOffset = new THREE.Vector3(0, 0, 0);
+      this.prevLocalVel = new THREE.Vector3(0, 0, 0);
+      this.inBlueZone = false;
+      this.currentMaxSpeed = SIDEWINDER_SPEC.maxSpeedBase;
+    }
+
+    allocatePip(channel) {
+      // Exact Elite Dangerous PIP redistribution: +1 to target (max 4), -0.5 from others
+      if (this.pips[channel] >= 4.0) return false;
+      const others = ['sys', 'eng', 'wep'].filter(c => c !== channel);
+      let gained = 0;
+
+      // Pull up to 0.5 from each other channel first
+      others.forEach(o => {
+        const take = Math.min(0.5, this.pips[o], 4.0 - this.pips[channel] - gained);
+        this.pips[o] -= take;
+        gained += take;
+      });
+      // If one channel was 0, pull remaining 0.5 from the non-zero channel
+      if (gained < 1.0 && this.pips[channel] + gained < 4.0) {
+        others.forEach(o => {
+          const take = Math.min(1.0 - gained, this.pips[o], 4.0 - this.pips[channel] - gained);
+          this.pips[o] -= take;
+          gained += take;
+        });
+      }
+      this.pips[channel] = Math.round((this.pips[channel] + gained) * 2) / 2;
+      others.forEach(o => { this.pips[o] = Math.round(this.pips[o] * 2) / 2; });
+      return gained > 0;
+    }
+
+    resetPips() {
+      this.pips.sys = 2.0; this.pips.eng = 2.0; this.pips.wep = 2.0;
+    }
+
+    getLocalVelocity() {
+      const invQ = this.quat.clone().invert();
+      return new THREE.Vector3(this.vel.x, this.vel.y, this.vel.z).applyQuaternion(invQ);
+    }
+
+    getGravityWellSpeedCap(system) {
+      // Computes authentic Supercruise max speed curve based on proximity to massive bodies
+      let cap = 200 * CONST.C;
+      for (const e of system.entities) {
+        if (e.massWell <= 0) continue;
+        const d = Math.max(e.radius * 1.15, this.pos.distTo(e.pos));
+        // Close to planets/stations: slows smoothly down toward 30 km/s - 500 km/s
+        // Far in deep space: accelerates up to tens/hundreds of c
+        const bodyCap = Math.max(30000, (d * 0.14) / Math.sqrt(e.massWell));
+        if (bodyCap < cap) cap = bodyCap;
+      }
+      return clamp(cap, 30000, 200 * CONST.C);
+    }
+
+    update(dt, input, system, audio, pushInfo) {
+      // 1. Check Station Mass Lock
+      const distStation = this.pos.distTo(system.station.pos);
+      const wasMassLocked = this.massLocked;
+      this.massLocked = distStation < SIDEWINDER_SPEC.massLockRadius;
+      if (this.massLocked !== wasMassLocked) {
+        pushInfo(this.massLocked ? 'MASS LOCKED' : 'MASS LOCK CLEARED', this.massLocked ? 'warn' : '');
+      }
+
+      // 2. Capacitor Recharge & Shield Maintenance
+      this.cap.sys = clamp(this.cap.sys + (2.5 + this.pips.sys * 4.5) * dt, 0, 100);
+      this.cap.eng = clamp(this.cap.eng + (2.0 + this.pips.eng * 5.2) * dt, 0, 100);
+      this.cap.wep = clamp(this.cap.wep + (2.5 + this.pips.wep * 5.0) * dt, 0, 100);
+
+      if (this.silentRunning) {
+        this.shields = 0;
+        this.shieldsOnline = false;
+      } else {
+        if (this.shields < SIDEWINDER_SPEC.maxShields && this.cap.sys > 5) {
+          const regen = (2.8 + this.pips.sys * 1.4) * dt;
+          this.shields = clamp(this.shields + regen, 0, SIDEWINDER_SPEC.maxShields);
+          this.cap.sys = clamp(this.cap.sys - regen * 0.65, 0, 100);
+        }
+        if (!this.shieldsOnline && this.shields >= 50) {
+          this.shieldsOnline = true;
+          pushInfo('SHIELDS ONLINE', 'cyan');
+          audio.speak('Shields online');
+        }
+      }
+
+      // 3. Supercruise FSD Charge & Countdown Sequence
+      if (this.fsdCharging) {
+        this.fsdChargeProgress += dt / 4.2;
+        this.heat += 6.5 * dt;
+        if (this.fsdChargeProgress >= 1.0) {
+          this.fsdCharging = false;
+          this.fsdChargeProgress = 0;
+          this.supercruise = true;
+          this.flightAssist = true; // Supercruise always enforces FA-ON
+          this.throttle = Math.max(this.throttle, 0.5);
+          audio.playBoostRoar();
+          audio.speak('Engage');
+          pushInfo('SUPERCRUISE ENGAGED', 'cyan');
+        }
+      }
+
+      // 4. Compute Current Max Speed & Blue Zone Agility
+      if (this.supercruise) {
+        this.currentMaxSpeed = this.getGravityWellSpeedCap(system);
+      } else {
+        const pipLerp = this.pips.eng / 4.0;
+        let maxSpd = lerp(SIDEWINDER_SPEC.maxSpeedMinPip, SIDEWINDER_SPEC.maxSpeedMaxPip, pipLerp);
+        if (this.landingGear) maxSpd *= 0.5;
+        if (this.boostTimer > 0) {
+          const boostFactor = Math.sin((this.boostTimer / SIDEWINDER_SPEC.boostDuration) * Math.PI);
+          maxSpd = lerp(maxSpd, SIDEWINDER_SPEC.boostSpeed, boostFactor);
+        }
+        this.currentMaxSpeed = maxSpd;
+      }
+
+      if (this.boostTimer > 0) this.boostTimer = Math.max(0, this.boostTimer - dt);
+      if (this.boostCooldown > 0) this.boostCooldown = Math.max(0, this.boostCooldown - dt);
+
+      const localVel = this.getLocalVelocity();
+      const forwardSpeed = -localVel.z; // Ship nose is -Z
+      const speedRatio = clamp(Math.abs(forwardSpeed) / Math.max(1, this.currentMaxSpeed), 0, 1.4);
+
+      // Authentic Blue Zone curve (peaks at ~50% actual speed)
+      const distFromBlue = Math.abs(speedRatio - SIDEWINDER_SPEC.blueZoneCenter);
+      this.inBlueZone = distFromBlue <= SIDEWINDER_SPEC.blueZoneWidth;
+      let agilityMult = 1.0 - clamp(distFromBlue / 0.5, 0, 1) * (1.0 - SIDEWINDER_SPEC.minAgilityFactor);
+      if (this.boostTimer > 0) agilityMult *= 1.18;
+      if (this.supercruise) agilityMult *= 0.62; // Heavier pitch/roll in Supercruise
+
+      // 5. Rotational Physics (Pitch / Roll / Yaw)
+      const targetPitch = input.pitch * SIDEWINDER_SPEC.pitchRate * agilityMult;
+      const targetRoll  = input.roll  * SIDEWINDER_SPEC.rollRate  * agilityMult;
+      const targetYaw   = input.yaw   * SIDEWINDER_SPEC.yawRate   * agilityMult;
+
+      if (this.flightAssist || this.supercruise) {
+        // FA-ON: crisp counter-rotation damping
+        const k = 1 - Math.exp(-SIDEWINDER_SPEC.angAccel * 2.4 * dt);
+        this.angVel.x = lerp(this.angVel.x, targetPitch, k);
+        this.angVel.y = lerp(this.angVel.y, -targetYaw, k);   // +Y is yaw left, so -targetYaw is right
+        this.angVel.z = lerp(this.angVel.z, -targetRoll, k);  // -Z forward: right roll is negative Z
+      } else {
+        // FA-OFF: Newtonian rotational inertia (spin persists until countered)
+        const accel = SIDEWINDER_SPEC.angAccel * 1.15 * dt;
+        this.angVel.x = clamp(this.angVel.x + input.pitch * SIDEWINDER_SPEC.pitchRate * accel, -SIDEWINDER_SPEC.pitchRate * 1.25, SIDEWINDER_SPEC.pitchRate * 1.25);
+        this.angVel.y = clamp(this.angVel.y - input.yaw   * SIDEWINDER_SPEC.yawRate   * accel, -SIDEWINDER_SPEC.yawRate * 1.4,   SIDEWINDER_SPEC.yawRate * 1.4);
+        this.angVel.z = clamp(this.angVel.z - input.roll  * SIDEWINDER_SPEC.rollRate  * accel, -SIDEWINDER_SPEC.rollRate * 1.25,  SIDEWINDER_SPEC.rollRate * 1.25);
+      }
+
+      // Apply local incremental quaternion rotation (zero gimbal lock)
+      const dq = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(this.angVel.x * dt, this.angVel.y * dt, this.angVel.z * dt, 'YXZ')
+      );
+      this.quat.multiply(dq).normalize();
+
+      // 6. Linear Translation Physics (6DoF Normal Space vs Supercruise)
+      const shipRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
+      const shipUp    = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quat);
+      const shipFwd   = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quat);
+
+      if (this.supercruise) {
+        // Supercruise minimum velocity is 30 km/s; throttle maps smoothly up to gravity-well cap
+        this.throttle = clamp(this.throttle, 0, 1);
+        const targetSpd = lerp(30000, this.currentMaxSpeed, Math.pow(this.throttle, 1.35));
+        const curSpd = this.vel.length();
+        const nextSpd = lerp(curSpd, targetSpd, 1 - Math.exp(-1.6 * dt));
+        this.vel.set(shipFwd.x * nextSpd, shipFwd.y * nextSpd, shipFwd.z * nextSpd);
+      } else {
+        // Normal Space 6DoF
+        let desiredLocal = localVel.clone();
+        const hasManualThrust = (Math.abs(input.strafeX) > 0.01 || Math.abs(input.strafeY) > 0.01);
+
+        if (this.flightAssist) {
+          // Target forward speed from throttle
+          const targetFwd = this.throttle >= 0
+            ? this.throttle * this.currentMaxSpeed
+            : this.throttle * this.currentMaxSpeed * SIDEWINDER_SPEC.reverseRatio;
+
+          const boostPush = this.boostTimer > 0 ? SIDEWINDER_SPEC.boostSpeed : targetFwd;
+          const desiredZ = -Math.max(targetFwd, this.boostTimer > 0 ? boostPush : -9999);
+          const desiredX = input.strafeX * this.currentMaxSpeed * 0.62;
+          const desiredY = input.strafeY * this.currentMaxSpeed * 0.65;
+
+          const kFwd = 1 - Math.exp(-2.8 * dt);
+          const kLat = 1 - Math.exp(-3.4 * dt);
+          desiredLocal.x = lerp(localVel.x, desiredX, kLat);
+          desiredLocal.y = lerp(localVel.y, desiredY, kLat);
+          desiredLocal.z = lerp(localVel.z, desiredZ, kFwd);
+
+          const worldV = desiredLocal.applyQuaternion(this.quat);
+          this.vel.set(worldV.x, worldV.y, worldV.z);
+        } else {
+          // FA-OFF: True Newtonian inertia with manual thruster acceleration & soft speed envelope
+          const fwdThrust = this.throttle * SIDEWINDER_SPEC.accelForward * dt;
+          const boostThrust = this.boostTimer > 0 ? SIDEWINDER_SPEC.accelForward * 1.7 * dt : 0;
+          this.vel.addScaled(shipFwd, fwdThrust + boostThrust);
+          this.vel.addScaled(shipRight, input.strafeX * SIDEWINDER_SPEC.accelLateral * dt);
+          this.vel.addScaled(shipUp,    input.strafeY * SIDEWINDER_SPEC.accelVertical * dt);
+
+          // Soft velocity envelope cap (authentic Elite FA-OFF behavior)
+          const spd = this.vel.length();
+          if (spd > this.currentMaxSpeed) {
+            const damp = lerp(spd, this.currentMaxSpeed, 1 - Math.exp(-2.2 * dt)) / spd;
+            this.vel.x *= damp; this.vel.y *= damp; this.vel.z *= damp;
+          }
+        }
+
+        // Update thruster audio mix
+        const thrAct = (hasManualThrust ? 0.7 : 0) + (Math.abs(this.angVel.length()) * 0.25);
+        audio.updateFlightAudio(clamp(speedRatio, 0, 1), thrAct, false, this.boostTimer > 0);
+      }
+
+      if (this.supercruise) {
+        const scRatio = clamp(Math.log10(Math.max(30000, this.vel.length()) / 30000) / 6.0, 0, 1);
+        audio.updateFlightAudio(scRatio, 0.15, true, false);
+      }
+
+      // 7. Integrate Float64 World Position
+      this.pos.addScaled(this.vel, dt);
+
+      // 8. Simple Collision Check (Station & Asteroids in Normal Space)
+      if (!this.supercruise) {
+        for (const e of system.entities) {
+          if (e.type !== 'ASTEROID' && e.type !== 'STATION') continue;
+          const d = this.pos.distTo(e.pos);
+          const minDist = e.radius + 14;
+          if (d < minDist && d > 0.001) {
+            const nx = (this.pos.x - e.pos.x) / d;
+            const ny = (this.pos.y - e.pos.y) / d;
+            const nz = (this.pos.z - e.pos.z) / d;
+            this.pos.x = e.pos.x + nx * minDist;
+            this.pos.y = e.pos.y + ny * minDist;
+            this.pos.z = e.pos.z + nz * minDist;
+            const impactSpd = this.vel.length();
+            this.vel.x = nx * impactSpd * 0.35;
+            this.vel.y = ny * impactSpd * 0.35;
+            this.vel.z = nz * impactSpd * 0.35;
+            if (impactSpd > 25) {
+              const dmg = impactSpd * 0.18;
+              if (this.shields > 0) {
+                this.shields = Math.max(0, this.shields - dmg);
+                if (this.shields === 0) {
+                  this.shieldsOnline = false;
+                  pushInfo('SHIELDS OFFLINE', 'warn');
+                  audio.speak('Shields offline');
+                }
+              } else {
+                this.hull = Math.max(1, this.hull - dmg * 0.5);
+                pushInfo('HULL INTEGRITY COMPROMISED', 'warn');
+              }
+              audio.playBeep(160, 0.25, 0.3);
+            }
+          }
+        }
+      }
+
+      // 9. Thermal Simulation & Fuel Consumption
+      const starDist = this.pos.distTo(system.starPos);
+      const starHeat = starDist < 3.5e9 ? (1 - starDist / 3.5e9) * 95 : 0;
+      const thrustHeat = (this.boostTimer > 0 ? 18 : 0) + (this.supercruise ? 12 : speedRatio * 7);
+      const targetHeat = SIDEWINDER_SPEC.baseHeat + thrustHeat + starHeat;
+
+      if (this.silentRunning) {
+        this.heat += (4.8 + thrustHeat * 0.25) * dt;
+      } else {
+        this.heat = lerp(this.heat, targetHeat, 1 - Math.exp(-0.55 * dt));
+      }
+      if (this.heat > 100) {
+        this.hull = Math.max(1, this.hull - (this.heat - 100) * 0.06 * dt);
+      }
+
+      // Gentle fuel burn
+      this.fuel = Math.max(0.01, this.fuel - (this.supercruise ? 0.00045 : 0.00012) * dt);
+
+      // 10. Cockpit G-force Head Inertia
+      const newLocalVel = this.getLocalVelocity();
+      const accelLocal = newLocalVel.clone().sub(this.prevLocalVel).divideScalar(Math.max(dt, 0.001));
+      this.prevLocalVel.copy(newLocalVel);
+      const targetG = new THREE.Vector3(
+        clamp(-accelLocal.x * 0.00045 - this.angVel.y * 0.04, -0.055, 0.055),
+        clamp(-accelLocal.y * 0.00045 - this.angVel.x * 0.04, -0.055, 0.055),
+        clamp(accelLocal.z * 0.00035 + (this.boostTimer > 0 ? 0.045 : 0), -0.04, 0.07)
+      );
+      this.gOffset.lerp(targetG, 1 - Math.exp(-7 * dt));
+    }
+
+    triggerBoost(audio, pushInfo) {
+      if (this.supercruise) return;
+      if (this.landingGear) {
+        pushInfo('BOOST FAILED // LANDING GEAR DEPLOYED', 'warn');
+        audio.playBeep(240, 0.14, 0.2);
+        return;
+      }
+      if (this.boostCooldown > 0 || this.cap.eng < SIDEWINDER_SPEC.boostCapCost) {
+        audio.playBeep(220, 0.1, 0.15);
+        return;
+      }
+      this.cap.eng -= SIDEWINDER_SPEC.boostCapCost;
+      this.boostTimer = SIDEWINDER_SPEC.boostDuration;
+      this.boostCooldown = SIDEWINDER_SPEC.boostCooldown;
+      this.heat += 9;
+      audio.playBoostRoar();
+    }
+
+    toggleSupercruise(audio, pushInfo) {
+      if (this.supercruise) {
+        // Drop to normal space
+        this.supercruise = false;
+        const shipFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quat);
+        this.vel.set(shipFwd.x * 110, shipFwd.y * 110, shipFwd.z * 110);
+        this.throttle = 0.5;
+        audio.playBeep(520, 0.18, 0.22);
+        audio.speak('Disengaging supercruise');
+        pushInfo('DROPPED TO NORMAL SPACE', 'cyan');
+        return;
+      }
+      if (this.fsdCharging) {
+        this.fsdCharging = false;
+        this.fsdChargeProgress = 0;
+        pushInfo('FSD CHARGE CANCELLED', '');
+        return;
+      }
+      if (this.massLocked) {
+        pushInfo('FSD INHIBITED // MASS LOCKED', 'warn');
+        audio.speak('Frame shift drive inhibited by mass lock');
+        return;
+      }
+      if (this.landingGear) {
+        pushInfo('RETRACT LANDING GEAR TO ENGAGE FSD', 'warn');
+        audio.speak('Retract landing gear');
+        return;
+      }
+      this.fsdCharging = true;
+      this.fsdChargeProgress = 0;
+      audio.speak('Frame shift drive charging');
+      pushInfo('FRAME SHIFT DRIVE CHARGING', 'cyan');
+    }
+  }
+
+  /* =========================================================================
+     07. DIEGETIC AMBER HUD & 3D PERSPECTIVE HOLOGRAPHIC RADAR
+     ========================================================================= */
+  class HUDRenderer {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.radarRange = 6000; // meters (zoomable from 1.5km to 20km)
+      this.radarRanges = [1500, 3000, 6000, 12000, 25000];
+      this.radarRangeIdx = 2;
+      this.resize();
+    }
+
+    resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.w = window.innerWidth;
+      this.h = window.innerHeight;
+      this.canvas.width = this.w * dpr;
+      this.canvas.height = this.h * dpr;
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    zoomRadar(dir) {
+      this.radarRangeIdx = clamp(this.radarRangeIdx + dir, 0, this.radarRanges.length - 1);
+      this.radarRange = this.radarRanges[this.radarRangeIdx];
+    }
+
+    render(ship, system, target, camera, input) {
+      const ctx = this.ctx;
+      const W = this.w, H = this.h;
+      const cx = W * 0.5, cy = H * 0.5;
+      ctx.clearRect(0, 0, W, H);
+
+      ctx.save();
+      // Apply subtle HUD sway from cockpit G-forces
+      ctx.translate(-ship.gOffset.x * 260, ship.gOffset.y * 260);
+
+      // 1. Target 3D World Bracket (projected onto screen)
+      if (target) this.drawTargetBracket(ctx, ship, target, camera, W, H);
+
+      // 2. Center Reticle & Elite Mouse Widget (Virtual Flight Stick)
+      this.drawReticleAndMouseWidget(ctx, cx, cy, input, ship);
+
+      // 3. Speed / Throttle Arc & Blue Zone (Right of center) + Heat Arc (Left of center)
+      this.drawFlightArcs(ctx, cx, cy, ship);
+
+      // 4. Center-Bottom 3D Perspective Sensor Disc (Radar)
+      const radarX = cx;
+      const radarY = H - 115;
+      this.draw3DRadar(ctx, radarX, radarY, ship, system, target);
+
+      // 5. Spherical Nav Compass (Top-left of Radar)
+      this.drawNavCompass(ctx, radarX - 185, radarY - 58, ship, target);
+
+      // 6. Target Info Panel (Bottom-left)
+      this.drawTargetInfo(ctx, radarX - 375, radarY - 25, ship, target);
+
+      // 7. Own-Ship Shield/Hull & PIP Distributor (Bottom-right)
+      this.drawOwnShipAndPips(ctx, radarX + 195, radarY - 35, ship);
+
+      // 8. Fuel & Status Lamps (Far bottom-right)
+      this.drawStatusLamps(ctx, W - 185, H - 140, ship);
+
+      ctx.restore();
+    }
+
+    drawTargetBracket(ctx, ship, target, camera, W, H) {
+      const rel = target.pos.sub(ship.pos);
+      const dist = rel.length();
+      // Compute projected WebGL point
+      const p = new THREE.Vector3(rel.x, rel.y, rel.z);
+      if (dist > CONST.LOCAL_RADIUS) {
+        const projDist = CONST.LOCAL_RADIUS + Math.log10(dist / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP;
+        p.multiplyScalar(projDist / dist);
+      }
+      const v = p.clone().project(camera);
+      if (v.z > 1) return; // Behind camera
+
+      const sx = (v.x * 0.5 + 0.5) * W;
+      const sy = (-v.y * 0.5 + 0.5) * H;
+      if (sx < -40 || sx > W + 40 || sy < -40 || sy > H + 40) return;
+
+      const s = 22;
+      ctx.strokeStyle = '#ff9933';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      // Corner brackets
+      ctx.moveTo(sx - s, sy - s + 8); ctx.lineTo(sx - s, sy - s); ctx.lineTo(sx - s + 8, sy - s);
+      ctx.moveTo(sx + s - 8, sy - s); ctx.lineTo(sx + s, sy - s); ctx.lineTo(sx + s, sy - s + 8);
+      ctx.moveTo(sx - s, sy + s - 8); ctx.lineTo(sx - s, sy + s); ctx.lineTo(sx - s + 8, sy + s);
+      ctx.moveTo(sx + s - 8, sy + s); ctx.lineTo(sx + s, sy + s); ctx.lineTo(sx + s, sy + s - 8);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffaa44';
+      ctx.font = '11px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(target.name, sx, sy - s - 8);
+      ctx.fillText(formatDistance(dist), sx, sy + s + 15);
+    }
+
+    drawReticleAndMouseWidget(ctx, cx, cy, input, ship) {
+      // Center dot
+      ctx.fillStyle = '#ffaa44';
+      ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+
+      // Subtle center crosshairs
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 18, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Virtual Mouse Widget (line/arrow from center showing flight stick deflection)
+      const mx = input.mouseX * 65;
+      const my = input.mouseY * 65;
+      if (Math.hypot(mx, my) > 3) {
+        ctx.strokeStyle = '#ffaa44';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + mx, cy + my);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx + mx, cy + my, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // FSD Charge progress bar below reticle
+      if (ship.fsdCharging) {
+        const bw = 200, bh = 8;
+        ctx.strokeStyle = '#38d9ff';
+        ctx.strokeRect(cx - bw / 2, cy + 56, bw, bh);
+        ctx.fillStyle = '#38d9ff';
+        ctx.fillRect(cx - bw / 2 + 1, cy + 57, (bw - 2) * ship.fsdChargeProgress, bh - 2);
+      }
+    }
+
+    drawFlightArcs(ctx, cx, cy, ship) {
+      const r = 135;
+      const span = 0.52;
+
+      // RIGHT ARC: Speed & Throttle + Blue Zone
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.25)';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -span, span);
+      ctx.stroke();
+
+      // Blue Zone band (36% - 64% of forward speed)
+      const bzStart = span - (0.64 * span * 2);
+      const bzEnd   = span - (0.36 * span * 2);
+      ctx.strokeStyle = ship.inBlueZone ? '#38d9ff' : 'rgba(56, 217, 255, 0.45)';
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, bzStart, bzEnd);
+      ctx.stroke();
+
+      // Actual velocity fill
+      const spd = ship.vel.length();
+      const spdRatio = clamp(spd / Math.max(1, ship.currentMaxSpeed), 0, 1);
+      const spdAngle = span - spdRatio * (span * 2);
+      ctx.strokeStyle = ship.boostTimer > 0 ? '#38d9ff' : '#ff8811';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r - 8, spdAngle, span);
+      ctx.stroke();
+
+      // Set Throttle Pip marker
+      const thrRatio = clamp(Math.max(0, ship.throttle), 0, 1);
+      const thrAngle = span - thrRatio * (span * 2);
+      const tx = cx + Math.cos(thrAngle) * (r + 10);
+      const ty = cy + Math.sin(thrAngle) * (r + 10);
+      ctx.fillStyle = '#ffbb55';
+      ctx.beginPath();
+      ctx.arc(tx, ty, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Digital Speed Readout
+      ctx.fillStyle = '#ffaa44';
+      ctx.font = 'bold 13px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(formatSpeed(spd, ship.supercruise), cx + r + 18, cy + 4);
+      ctx.font = '10px Consolas, monospace';
+      ctx.fillStyle = 'rgba(255, 150, 50, 0.8)';
+      ctx.fillText(`THR ${Math.round(ship.throttle * 100)}%`, cx + r + 18, cy + 19);
+
+      // LEFT ARC: Thermal / Heat %
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.25)';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, Math.PI - span, Math.PI + span);
+      ctx.stroke();
+
+      const heatRatio = clamp(ship.heat / 100, 0, 1);
+      const heatEnd = (Math.PI - span) + heatRatio * (span * 2);
+      ctx.strokeStyle = ship.heat > 80 ? '#ff2e2e' : (ship.silentRunning ? '#38d9ff' : '#ff7100');
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, Math.PI - span, heatEnd);
+      ctx.stroke();
+
+      ctx.fillStyle = ship.heat > 80 ? '#ff2e2e' : '#ffaa44';
+      ctx.font = 'bold 13px Consolas, monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${Math.round(ship.heat)}%`, cx - r - 18, cy + 4);
+      ctx.font = '10px Consolas, monospace';
+      ctx.fillText(ship.silentRunning ? 'SILENT' : 'HEAT', cx - r - 18, cy + 19);
+      ctx.restore();
+    }
+
+    draw3DRadar(ctx, rx, ry, ship, system, target) {
+      const radiusX = 138;
+      const radiusY = 58; // Elliptical foreshortening for authentic 3D hologram disc
+
+      ctx.save();
+      // Subtle disc glow fill
+      const grad = ctx.createRadialGradient(rx, ry, 5, rx, ry, radiusX);
+      grad.addColorStop(0, 'rgba(255, 113, 0, 0.16)');
+      grad.addColorStop(1, 'rgba(255, 113, 0, 0.02)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry, radiusX, radiusY, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Concentric range rings
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.42)';
+      ctx.lineWidth = 1;
+      [0.33, 0.66, 1.0].forEach(s => {
+        ctx.beginPath();
+        ctx.ellipse(rx, ry, radiusX * s, radiusY * s, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+
+      // Forward FOV Cone lines
+      ctx.strokeStyle = 'rgba(255, 150, 50, 0.45)';
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - radiusX * 0.42, ry - radiusY * 0.90);
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx + radiusX * 0.42, ry - radiusY * 0.90);
+      ctx.stroke();
+
+      // Ship center marker
+      ctx.fillStyle = '#ffbb55';
+      ctx.beginPath();
+      ctx.moveTo(rx, ry - 5);
+      ctx.lineTo(rx - 4, ry + 3);
+      ctx.lineTo(rx + 4, ry + 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // Project nearby contacts into ship-local coordinates
+      const invQ = ship.quat.clone().invert();
+      for (const e of system.entities) {
+        if (!e.radarVisible) continue;
+        const rel = e.pos.sub(ship.pos);
+        const dist = rel.length();
+        if (dist > this.radarRange) continue;
+
+        const local = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(invQ);
+        // Normalize to radar range (note: forward is -Z -> top of radar is -Y on screen)
+        const nx = local.x / this.radarRange;
+        const nz = local.z / this.radarRange;
+        const ny = local.y / this.radarRange;
+
+        const px = rx + nx * radiusX;
+        const py = ry + nz * radiusY;
+        const stalkH = clamp(ny * 75, -52, 52);
+        const blipY = py - stalkH;
+
+        const isLocked = target && target.id === e.id;
+        ctx.strokeStyle = e.radarColor;
+        ctx.fillStyle = e.radarColor;
+        ctx.lineWidth = isLocked ? 1.8 : 1.1;
+
+        // Vertical elevation stalk from disc plane to blip
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px, blipY);
+        ctx.stroke();
+
+        // Foot tick on plane
+        ctx.fillRect(px - 1.5, py - 1, 3, 2);
+
+        // Contact blip (square = hardpoints retracted)
+        const sz = e.type === 'STATION' ? 5 : 3.5;
+        ctx.fillRect(px - sz, blipY - sz, sz * 2, sz * 2);
+
+        // Target lock brackets on radar
+        if (isLocked) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.strokeRect(px - sz - 3, blipY - sz - 3, (sz + 3) * 2, (sz + 3) * 2);
+        }
+      }
+
+      // Range readout below radar
+      ctx.fillStyle = 'rgba(255, 145, 50, 0.78)';
+      ctx.font = '10px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`SENSORS: ${(this.radarRange / 1000).toFixed(1)} KM`, rx, ry + radiusY + 16);
+      ctx.restore();
+    }
+
+    drawNavCompass(ctx, cx, cy, ship, target) {
+      const r = 24;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.55)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Crosshairs
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.25)';
+      ctx.beginPath();
+      ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
+      ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
+      ctx.stroke();
+
+      if (target) {
+        const rel = target.pos.sub(ship.pos);
+        const dir = new THREE.Vector3(rel.x, rel.y, rel.z).normalize();
+        dir.applyQuaternion(ship.quat.clone().invert());
+
+        const dx = clamp(dir.x, -1, 1) * (r - 4);
+        const dy = clamp(-dir.y, -1, 1) * (r - 4);
+        const inFront = dir.z < 0;
+
+        ctx.strokeStyle = '#38d9ff';
+        ctx.fillStyle = '#38d9ff';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(cx + dx, cy + dy, 4, 0, Math.PI * 2);
+        if (inFront) ctx.fill(); else ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    drawTargetInfo(ctx, x, y, ship, target) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.35)';
+      ctx.strokeRect(x, y, 175, 76);
+      ctx.fillStyle = 'rgba(20, 9, 2, 0.55)';
+      ctx.fillRect(x, y, 175, 76);
+
+      ctx.fillStyle = '#ffaa44';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'left';
+      if (!target) {
+        ctx.fillText('NO TARGET LOCKED', x + 10, y + 26);
+        ctx.fillStyle = 'rgba(255, 140, 50, 0.65)';
+        ctx.font = '10px Consolas, monospace';
+        ctx.fillText('[T] LOCK AHEAD', x + 10, y + 46);
+        ctx.fillText('[1] NAV PANEL', x + 10, y + 60);
+      } else {
+        const dist = ship.pos.distTo(target.pos);
+        ctx.fillText(target.name.slice(0, 21), x + 10, y + 20);
+        ctx.fillStyle = '#38d9ff';
+        ctx.font = '10px Consolas, monospace';
+        ctx.fillText(`TYPE: ${target.type}`, x + 10, y + 36);
+        ctx.fillStyle = '#ff9933';
+        ctx.fillText(`DIST: ${formatDistance(dist)}`, x + 10, y + 52);
+        const spd = Math.max(1, ship.vel.length());
+        const eta = dist / spd;
+        const etaTxt = eta < 3600 ? `${Math.floor(eta / 60)}:${String(Math.floor(eta % 60)).padStart(2, '0')}` : '>1 HR';
+        ctx.fillText(`ETA : ${etaTxt}`, x + 10, y + 66);
+      }
+      ctx.restore();
+    }
+
+    drawOwnShipAndPips(ctx, x, y, ship) {
+      ctx.save();
+      // Own-ship 3-ring shield icon
+      const sx = x + 38, sy = y + 32;
+      for (let i = 0; i < 3; i++) {
+        const ringThreshold = i * 33;
+        const active = ship.shieldsOnline && ship.shields > ringThreshold;
+        ctx.strokeStyle = active ? '#38d9ff' : 'rgba(56, 217, 255, 0.14)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 14 + i * 6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      // Sidewinder triangle icon
+      ctx.strokeStyle = '#ffaa44';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 9); ctx.lineTo(sx - 9, sy + 7); ctx.lineTo(sx + 9, sy + 7); ctx.closePath();
+      ctx.stroke();
+
+      // Hull bar below
+      ctx.fillStyle = '#ffaa44';
+      ctx.font = '10px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`HULL ${Math.round(ship.hull)}%`, sx, sy + 42);
+
+      // Power Distributor (SYS / ENG / WEP)
+      const px = x + 92;
+      const cols = [
+        { key: 'sys', label: 'SYS' },
+        { key: 'eng', label: 'ENG' },
+        { key: 'wep', label: 'WEP' }
+      ];
+      cols.forEach((c, idx) => {
+        const bx = px + idx * 34;
+        // Capacitor bar
+        const capH = 42;
+        ctx.strokeStyle = 'rgba(255, 113, 0, 0.45)';
+        ctx.strokeRect(bx, y, 22, capH);
+        const fillH = (ship.cap[c.key] / 100) * (capH - 2);
+        ctx.fillStyle = '#ff8811';
+        ctx.fillRect(bx + 1, y + capH - 1 - fillH, 20, fillH);
+
+        // 4 PIP slots below capacitor
+        const pipVal = ship.pips[c.key];
+        for (let p = 0; p < 4; p++) {
+          const py = y + capH + 6 + (3 - p) * 6;
+          ctx.strokeStyle = 'rgba(255, 113, 0, 0.5)';
+          ctx.strokeRect(bx + 2, py, 18, 4);
+          if (pipVal >= p + 1) {
+            ctx.fillStyle = '#ffbb55';
+            ctx.fillRect(bx + 2, py, 18, 4);
+          } else if (pipVal >= p + 0.5) {
+            ctx.fillStyle = '#ff8811';
+            ctx.fillRect(bx + 2, py, 9, 4);
+          }
+        }
+
+        ctx.fillStyle = '#ffaa44';
+        ctx.font = 'bold 10px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(c.label, bx + 11, y + capH + 40);
+      });
+      ctx.restore();
+    }
+
+    drawStatusLamps(ctx, x, y, ship) {
+      ctx.save();
+      // Fuel Bar
+      ctx.fillStyle = '#ffaa44';
+      ctx.font = '10px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`FUEL ${ship.fuel.toFixed(2)} T`, x, y);
+      ctx.strokeStyle = 'rgba(255, 113, 0, 0.45)';
+      ctx.strokeRect(x, y + 5, 145, 7);
+      ctx.fillStyle = '#ff8811';
+      ctx.fillRect(x + 1, y + 6, 143 * (ship.fuel / SIDEWINDER_SPEC.maxFuel), 5);
+
+      // Indicator lamps
+      const lamps = [
+        { label: 'MASS LOCKED',   on: ship.massLocked,     color: '#38d9ff' },
+        { label: 'LANDING GEAR',  on: ship.landingGear,    color: '#38d9ff' },
+        { label: 'FLIGHT ASSIST', on: ship.flightAssist,   color: '#ff9933' },
+        { label: 'SUPERCRUISE',   on: ship.supercruise,    color: '#38d9ff' },
+        { label: 'SILENT RUN',    on: ship.silentRunning,  color: '#ff2e2e' }
+      ];
+      lamps.forEach((l, i) => {
+        const ly = y + 24 + i * 17;
+        ctx.fillStyle = l.on ? l.color : 'rgba(255, 113, 0, 0.14)';
+        ctx.fillRect(x, ly, 10, 10);
+        ctx.fillStyle = l.on ? l.color : 'rgba(255, 113, 0, 0.35)';
+        ctx.fillText(l.label, x + 16, ly + 9);
+      });
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================================
+     08. MAIN ENGINE INITIALIZATION, RENDERING & KBM INPUT MANAGER
+     ========================================================================= */
+  const viewport = document.getElementById('viewport');
+  const hudCanvas = document.getElementById('hud-canvas');
+  const overlay = document.getElementById('overlay');
+  const btnLaunch = document.getElementById('btn-launch');
+  const infoPanel = document.getElementById('info-panel');
+  const centerAlert = document.getElementById('center-alert');
+  const navPanelEl = document.getElementById('nav-panel');
+  const navListEl = document.getElementById('nav-list');
+  const navCountEl = document.getElementById('nav-sys-count');
+  const hudSysName = document.getElementById('hud-sys-name');
+  const hudLocStatus = document.getElementById('hud-loc-status');
+
+  // Three.js Renderer (Logarithmic Depth Buffer for astronomical precision)
+  const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  viewport.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x020306);
+
+  const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.15, CONST.MAX_RENDER_DIST);
+  scene.add(camera);
+
+  // Attach 3D Sidewinder Cockpit Frame to camera
+  const cockpitFrame = GeoFactory.createCockpitFrame();
+  camera.add(cockpitFrame);
+
+  // Lighting: Primary Star Directional Light + Subtle Deep Space Ambient
+  const starLight = new THREE.DirectionalLight(0xfff1dc, 2.1);
+  scene.add(starLight);
+  scene.add(new THREE.AmbientLight(0x283044, 0.55));
+
+  // Deep Background Starfield (attached to origin, never shifts linearly so stars stay infinite)
+  const starGeo = new THREE.BufferGeometry();
+  const starCount = 3200;
+  const starPos = new Float32Array(starCount * 3);
+  const starColors = new Float32Array(starCount * 3);
+  const starRng = createPRNG('MILKY-WAY-SKYBOX');
+  for (let i = 0; i < starCount; i++) {
+    const theta = starRng() * Math.PI * 2;
+    const phi = Math.acos(2 * starRng() - 1);
+    const r = 240000;
+    starPos[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+    starPos[i * 3 + 1] = r * Math.cos(phi);
+    starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    const tint = 0.7 + starRng() * 0.3;
+    starColors[i * 3]     = tint;
+    starColors[i * 3 + 1] = tint * (0.88 + starRng() * 0.12);
+    starColors[i * 3 + 2] = tint * (0.80 + starRng() * 0.20);
+  }
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+  starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
+  const skyboxStars = new THREE.Points(
+    starGeo,
+    new THREE.PointsMaterial({ size: 1.7, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.9 })
+  );
+  scene.add(skyboxStars);
+
+  // Space Dust (400 motes wrapping in a 160m cube around player for instant FA-OFF velocity feedback)
+  const DUST_BOX = 160;
+  const DUST_COUNT = 400;
+  const dustGeo = new THREE.BufferGeometry();
+  const dustPositions = new Float32Array(DUST_COUNT * 3);
+  for (let i = 0; i < DUST_COUNT; i++) {
+    dustPositions[i * 3]     = (Math.random() - 0.5) * DUST_BOX;
+    dustPositions[i * 3 + 1] = (Math.random() - 0.5) * DUST_BOX;
+    dustPositions[i * 3 + 2] = (Math.random() - 0.5) * DUST_BOX;
+  }
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  const spaceDust = new THREE.Points(
+    dustGeo,
+    new THREE.PointsMaterial({ color: 0xaab8cc, size: 0.35, transparent: true, opacity: 0.55 })
+  );
+  scene.add(spaceDust);
+
+  // Initialize Core Subsystems
+  const audio = new AudioEngine();
+  const system = generateStarSystem('ERAVATE', scene);
+  const ship = new PlayerShip(system.spawnPos);
+  const hud = new HUDRenderer(hudCanvas);
+
+  hudSysName.textContent = `${system.name} SYSTEM`;
+  let currentTarget = system.station; // Pre-lock Trevithick Dock on launch
+  let navOpen = false;
+  let navHighlightIdx = 0;
+  let navItems = system.entities.filter(e => e.navVisible);
+
+  // Info Feed Helper
+  function pushInfo(msg, cls = '') {
+    const div = document.createElement('div');
+    div.className = `info-line ${cls}`;
+    div.textContent = msg;
+    infoPanel.prepend(div);
+    while (infoPanel.children.length > 6) infoPanel.lastChild.remove();
+    setTimeout(() => { div.style.opacity = '0'; setTimeout(() => div.remove(), 450); }, 4200);
+  }
+
+  // Navigation Panel UI Sync
+  function refreshNavPanel() {
+    if (!navOpen) return;
+    navItems = system.entities.filter(e => e.navVisible);
+    navItems.sort((a, b) => ship.pos.distTo(a.pos) - ship.pos.distTo(b.pos));
+    navHighlightIdx = clamp(navHighlightIdx, 0, Math.max(0, navItems.length - 1));
+    navCountEl.textContent = `${navItems.length} BODIES`;
+    navListEl.innerHTML = '';
+
+    navItems.forEach((e, idx) => {
+      const row = document.createElement('div');
+      row.className = 'nav-row' +
+        (idx === navHighlightIdx ? ' selected' : '') +
+        (currentTarget && currentTarget.id === e.id ? ' locked' : '');
+      row.innerHTML = `
+        <div>
+          <div>${e.name}</div>
+          <span class="type">${e.type}</span>
+        </div>
+        <div>${formatDistance(ship.pos.distTo(e.pos))}</div>
+      `;
+      row.onclick = () => {
+        navHighlightIdx = idx;
+        currentTarget = e;
+        audio.playBeep(760, 0.06, 0.16);
+        pushInfo(`TARGET LOCKED // ${e.name}`, 'cyan');
+        refreshNavPanel();
+      };
+      navListEl.appendChild(row);
+    });
+  }
+
+  // KBM Input State
+  const keys = {};
+  const input = {
+    mouseX: 0, mouseY: 0,
+    mouseRollMode: true, // Classic Elite: Mouse X = Roll, Q/E = Yaw (Toggle with M)
+    pitch: 0, roll: 0, yaw: 0,
+    strafeX: 0, strafeY: 0
+  };
+  let isPlaying = false;
+
+  function lockPointer() {
+    audio.init();
+    renderer.domElement.requestPointerLock?.();
+    overlay.classList.add('hidden');
+    isPlaying = true;
+  }
+
+  btnLaunch.addEventListener('click', lockPointer);
+  renderer.domElement.addEventListener('click', () => {
+    if (isPlaying && !document.pointerLockElement) renderer.domElement.requestPointerLock?.();
+  });
+
+  document.addEventListener('pointerlockchange', () => {
+    const locked = document.pointerLockElement === renderer.domElement;
+    if (!locked && isPlaying) {
+      isPlaying = false;
+      overlay.classList.remove('hidden');
+    }
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (document.pointerLockElement !== renderer.domElement) return;
+    const sens = 0.0022;
+    input.mouseX = clamp(input.mouseX + e.movementX * sens, -1, 1);
+    input.mouseY = clamp(input.mouseY + e.movementY * sens, -1, 1);
+  });
+
+  window.addEventListener('mousedown', (e) => {
+    if (e.button === 1 && isPlaying) { // Middle click centers mouse widget
+      e.preventDefault();
+      input.mouseX = 0; input.mouseY = 0;
+    }
+  });
+
+  window.addEventListener('wheel', (e) => {
+    if (!navOpen) return;
+    navHighlightIdx = clamp(navHighlightIdx + (e.deltaY > 0 ? 1 : -1), 0, Math.max(0, navItems.length - 1));
+    audio.playBeep(620, 0.03, 0.08);
+    refreshNavPanel();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    keys[e.code] = true;
+    if (!isPlaying) return;
+
+    // Prevent browser defaults on flight keys
+    if (['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+      e.preventDefault();
+    }
+
+    if (e.repeat) return;
+
+    switch (e.code) {
+      case 'Tab':
+        ship.triggerBoost(audio, pushInfo);
+        break;
+      case 'KeyZ':
+        if (ship.supercruise) {
+          pushInfo('FA-OFF UNAVAILABLE IN SUPERCRUISE', 'warn');
+        } else {
+          ship.flightAssist = !ship.flightAssist;
+          audio.playBeep(ship.flightAssist ? 740 : 480, 0.08, 0.16);
+          audio.speak(ship.flightAssist ? 'Flight assist on' : 'Flight assist off');
+          pushInfo(ship.flightAssist ? 'FLIGHT ASSIST ON' : 'FLIGHT ASSIST OFF', ship.flightAssist ? '' : 'warn');
+        }
+        break;
+      case 'KeyJ':
+        ship.toggleSupercruise(audio, pushInfo);
+        break;
+      case 'KeyL':
+        if (ship.supercruise) { pushInfo('LANDING GEAR LOCKED IN SUPERCRUISE', 'warn'); break; }
+        ship.landingGear = !ship.landingGear;
+        audio.playBeep(520, 0.09, 0.16);
+        audio.speak(ship.landingGear ? 'Landing gear deployed' : 'Landing gear retracted');
+        pushInfo(ship.landingGear ? 'LANDING GEAR DEPLOYED' : 'LANDING GEAR RETRACTED', 'cyan');
+        break;
+      case 'KeyV':
+        ship.silentRunning = !ship.silentRunning;
+        audio.playBeep(360, 0.12, 0.18);
+        audio.speak(ship.silentRunning ? 'Silent running' : 'Silent running disengaged');
+        pushInfo(ship.silentRunning ? 'SILENT RUNNING ACTIVE' : 'SILENT RUNNING OFF', ship.silentRunning ? 'warn' : '');
+        break;
+      case 'KeyC':
+        input.mouseX = 0; input.mouseY = 0;
+        break;
+      case 'KeyM':
+        input.mouseRollMode = !input.mouseRollMode;
+        pushInfo(input.mouseRollMode ? 'MOUSE X: ROLL (Q/E YAW)' : 'MOUSE X: YAW (Q/E ROLL)', 'cyan');
+        break;
+      case 'KeyX': ship.throttle = 0.0; audio.playBeep(440, 0.04, 0.1); break;
+      case 'Digit5': ship.throttle = 0.50; audio.playBeep(560, 0.04, 0.1); break;
+      case 'Digit7': ship.throttle = 0.75; audio.playBeep(640, 0.04, 0.1); break;
+      case 'Digit0': ship.throttle = 1.00; audio.playBeep(720, 0.04, 0.1); break;
+
+      // Power Distributor PIPs
+      case 'ArrowLeft':  if (ship.allocatePip('sys')) audio.playBeep(820, 0.04, 0.12); break;
+      case 'ArrowUp':    if (ship.allocatePip('eng')) audio.playBeep(920, 0.04, 0.12); break;
+      case 'ArrowRight': if (ship.allocatePip('wep')) audio.playBeep(1020, 0.04, 0.12); break;
+      case 'ArrowDown':  ship.resetPips(); audio.playBeep(600, 0.06, 0.12); break;
+
+      // Radar Zoom
+      case 'BracketLeft':  hud.zoomRadar(-1); audio.playBeep(700, 0.04, 0.1); break;
+      case 'BracketRight': hud.zoomRadar(1);  audio.playBeep(780, 0.04, 0.1); break;
+
+      // Targeting: T = Target Ahead, G = Cycle Radar Contacts
+      case 'KeyT': {
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat);
+        let best = null, bestDot = 0.92;
+        for (const ent of system.entities) {
+          if (ent.type === 'ASTEROID') continue;
+          const rel = ent.pos.sub(ship.pos);
+          const d = new THREE.Vector3(rel.x, rel.y, rel.z).normalize();
+          const dot = d.dot(fwd);
+          if (dot > bestDot) { bestDot = dot; best = ent; }
+        }
+        if (best) {
+          currentTarget = best;
+          audio.playBeep(880, 0.06, 0.15);
+          pushInfo(`TARGET LOCKED // ${best.name}`, 'cyan');
+        }
+        break;
+      }
+      case 'KeyG': {
+        const pool = system.entities.filter(ent => ent.type !== 'ASTEROID');
+        const idx = currentTarget ? pool.findIndex(ent => ent.id === currentTarget.id) : -1;
+        currentTarget = pool[(idx + 1) % pool.length];
+        audio.playBeep(840, 0.05, 0.14);
+        pushInfo(`TARGET // ${currentTarget.name}`, 'cyan');
+        break;
+      }
+
+      // Left Navigation Panel
+      case 'Digit1':
+        navOpen = !navOpen;
+        navPanelEl.classList.toggle('open', navOpen);
+        audio.playBeep(navOpen ? 680 : 520, 0.06, 0.12);
+        if (navOpen) refreshNavPanel();
+        break;
+      case 'KeyU':
+        if (navOpen) { navHighlightIdx = Math.max(0, navHighlightIdx - 1); refreshNavPanel(); }
+        break;
+      case 'KeyO':
+        if (navOpen) { navHighlightIdx = Math.min(navItems.length - 1, navHighlightIdx + 1); refreshNavPanel(); }
+        break;
+      case 'Enter':
+        if (navOpen && navItems[navHighlightIdx]) {
+          currentTarget = navItems[navHighlightIdx];
+          audio.playBeep(880, 0.07, 0.16);
+          pushInfo(`NAV LOCK // ${currentTarget.name}`, 'cyan');
+          refreshNavPanel();
+        }
+        break;
+      case 'KeyN':
+        audio.setMuted(!audio.muted);
+        pushInfo(audio.muted ? 'AUDIO MUTED' : 'AUDIO ENABLED', '');
+        break;
+    }
+  });
+
+  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    hud.resize();
+  });
+
+  /* =========================================================================
+     09. MAIN SIMULATION & FLOATING-ORIGIN RENDER LOOP
+     ========================================================================= */
+  let lastTime = performance.now();
+  let navRefreshAccum = 0;
+
+  function updateWorldAndFloatingOrigin(dt) {
+    // 1. Update entity spins and simple NPC patrols
+    for (const e of system.entities) {
+      if (e.spinAxis && e.spinRate) {
+        e.mesh.rotateOnAxis(e.spinAxis, e.spinRate * dt);
+      }
+      if (e.ai) {
+        e.ai.angle += e.ai.speed * dt;
+        const nx = e.ai.center.x + Math.cos(e.ai.angle) * e.ai.orbitR;
+        const nz = e.ai.center.z + Math.sin(e.ai.angle) * e.ai.orbitR;
+        const ny = e.ai.center.y + e.ai.yOffset + Math.sin(e.ai.angle * 2) * 90;
+        const dx = nx - e.pos.x, dy = ny - e.pos.y, dz = nz - e.pos.z;
+        e.pos.set(nx, ny, nz);
+        // Orient NPC nose along motion direction
+        e.mesh.lookAt(e.mesh.position.x + dx, e.mesh.position.y + dy, e.mesh.position.z + dz);
+      }
+
+      // 2. FLOATING ORIGIN + DUAL-SCALE HORIZON PROJECTION
+      // Keep camera fixed at (0,0,0); translate every object relative to player in Float64 first!
+      const rel = e.pos.sub(ship.pos);
+      const dist = rel.length();
+
+      if (dist <= CONST.LOCAL_RADIUS) {
+        e.mesh.position.set(rel.x, rel.y, rel.z);
+        e.mesh.scale.setScalar(1.0);
+      } else {
+        // Continuous logarithmic projection onto far horizon shell (no Z-fighting at 1000+ Ls)
+        const projDist = CONST.LOCAL_RADIUS + Math.log10(dist / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP;
+        const scale = projDist / dist;
+        e.mesh.position.set(rel.x * scale, rel.y * scale, rel.z * scale);
+        e.mesh.scale.setScalar(scale);
+      }
+    }
+
+    // 3. Orient Directional Star Light from Primary Star -> Player
+    const toStar = system.starPos.sub(ship.pos);
+    const sDist = Math.max(1, toStar.length());
+    starLight.position.set(toStar.x / sDist, toStar.y / sDist, toStar.z / sDist);
+
+    // 4. Wrap Space Dust seamlessly around player velocity
+    const dustArr = dustGeo.attributes.position.array;
+    const half = DUST_BOX * 0.5;
+    // Clamp visual dust speed in supercruise so motes streak without exploding
+    const dustScale = ship.supercruise ? (180 / Math.max(1, ship.vel.length())) : 1.0;
+    const vx = ship.vel.x * dustScale * dt;
+    const vy = ship.vel.y * dustScale * dt;
+    const vz = ship.vel.z * dustScale * dt;
+    for (let i = 0; i < DUST_COUNT; i++) {
+      let x = dustArr[i * 3]     - vx;
+      let y = dustArr[i * 3 + 1] - vy;
+      let z = dustArr[i * 3 + 2] - vz;
+      if (x < -half) x += DUST_BOX; else if (x > half) x -= DUST_BOX;
+      if (y < -half) y += DUST_BOX; else if (y > half) y -= DUST_BOX;
+      if (z < -half) z += DUST_BOX; else if (z > half) z -= DUST_BOX;
+      dustArr[i * 3] = x; dustArr[i * 3 + 1] = y; dustArr[i * 3 + 2] = z;
+    }
+    dustGeo.attributes.position.needsUpdate = true;
+  }
+
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+
+    if (isPlaying) {
+      // Sample continuous KBM flight axes
+      const thrRate = 0.72 * dt;
+      if (keys['KeyW']) ship.throttle = clamp(ship.throttle + thrRate, -1, 1);
+      if (keys['KeyS']) ship.throttle = clamp(ship.throttle - thrRate, ship.supercruise ? 0 : -1, 1);
+
+      input.strafeX = (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0);
+      input.strafeY = (keys['KeyR'] ? 1 : 0) - (keys['KeyF'] ? 1 : 0);
+
+      // Deadzone on virtual mouse widget
+      const dead = 0.04;
+      const mx = Math.abs(input.mouseX) < dead ? 0 : input.mouseX;
+      const my = Math.abs(input.mouseY) < dead ? 0 : input.mouseY;
+      const qe = (keys['KeyE'] ? 1 : 0) - (keys['KeyQ'] ? 1 : 0);
+
+      input.pitch = -my; // Mouse up pitches nose up (invert here if preferred)
+      if (input.mouseRollMode) {
+        input.roll = mx;
+        input.yaw = qe;
+      } else {
+        input.yaw = mx;
+        input.roll = qe;
+      }
+
+      // Update Ship Physics & Systems
+      ship.update(dt, input, system, audio, pushInfo);
+    }
+
+    // Apply Ship Attitude & Cockpit G-force Lag to Camera
+    camera.position.set(0, 0, 0);
+    camera.quaternion.copy(ship.quat);
+    cockpitFrame.position.copy(ship.gOffset);
+
+    // Update Floating Origin World & Render
+    updateWorldAndFloatingOrigin(dt);
+    renderer.render(scene, camera);
+
+    // Update 2D Holographic HUD
+    hud.render(ship, system, currentTarget, camera, input);
+
+    // Update Status Header & Center Warnings
+    hudLocStatus.textContent = `${ship.supercruise ? 'SUPERCRUISE' : 'NORMAL SPACE'} // ${SIDEWINDER_SPEC.name} // ${ship.flightAssist ? 'FA-ON' : 'FA-OFF'}`;
+
+    if (ship.heat > 95) {
+      centerAlert.style.color = '#ff2e2e';
+      centerAlert.textContent = 'WARNING // TEMPERATURE CRITICAL';
+    } else if (ship.fsdCharging) {
+      centerAlert.style.color = '#38d9ff';
+      centerAlert.textContent = 'FRAME SHIFT DRIVE CHARGING';
+    } else if (ship.supercruise && currentTarget && currentTarget.type === 'STATION' && ship.pos.distTo(currentTarget.pos) < 1e6) {
+      centerAlert.style.color = '#38d9ff';
+      centerAlert.textContent = 'SAFE DISENGAGE READY [PRESS J]';
+    } else {
+      centerAlert.textContent = '';
+    }
+
+    // Refresh Nav Panel distances twice per second when open
+    if (navOpen) {
+      navRefreshAccum += dt;
+      if (navRefreshAccum >= 0.45) {
+        navRefreshAccum = 0;
+        refreshNavPanel();
+      }
+    }
+  }
+
+  // Initial welcome message
+  pushInfo('CMDR INITIALIZED // TREVITHICK DOCK AHEAD', 'cyan');
+  pushInfo('PRESS [1] FOR SYSTEM NAVIGATION OR [J] FOR SUPERCRUISE');
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>
