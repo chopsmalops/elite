@@ -2514,6 +2514,1873 @@
   requestAnimationFrame(patchLoop);
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 2 (APPEND-ONLY PATCH): 3D GALAXY MAP, PROCEDURAL SYSTEMS & WITCHSPACE
+     Paste directly before </body> in elite_foundation.html (works with or without Patch 1.1)
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  /* -------------------------------------------------------------------------
+     01. SAFE TAKEOVER OF PHASE 1 LOOP & COMPATIBILITY CHECK WITH PATCH 1.1
+     ------------------------------------------------------------------------- */
+  const origRAF = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = function (cb) {
+    // Retire Phase 1's closed-over single-system loop cleanly so zero GPU/CPU is wasted
+    if (cb && cb.name === 'animate') return 0;
+    return origRAF(cb);
+  };
+
+  const HAS_PATCH_11 = !!(
+    document.querySelector('#overlay .subtitle')?.textContent.includes('PATCH 1.1')
+  );
+
+  const viewport = document.getElementById('viewport');
+  const hudCanvas = document.getElementById('hud-canvas');
+  const overlay = document.getElementById('overlay');
+  const btnLaunch = document.getElementById('btn-launch');
+  const infoPanel = document.getElementById('info-panel');
+  const centerAlert = document.getElementById('center-alert');
+  const navPanelEl = document.getElementById('nav-panel');
+  const navListEl = document.getElementById('nav-list');
+  const navCountEl = document.getElementById('nav-sys-count');
+  const hudSysName = document.getElementById('hud-sys-name');
+  const hudLocStatus = document.getElementById('hud-loc-status');
+  const sysHeader = document.getElementById('sys-header');
+
+  if (!viewport || !hudCanvas || !btnLaunch || typeof THREE === 'undefined') return;
+
+  // Keep Phase 1 canvas in layout (opacity 0) so Patch 1.1 pointer lock stays valid if toggled
+  const oldCanvas = viewport.querySelector('canvas');
+  if (oldCanvas) {
+    oldCanvas.style.cssText =
+      'position:fixed;inset:0;width:100%;height:100%;opacity:0;pointer-events:none;z-index:1;';
+  }
+
+  /* -------------------------------------------------------------------------
+     02. INJECT PHASE 2 STYLES & 3D GALAXY MAP DOM
+     ------------------------------------------------------------------------- */
+  const styleEl = document.createElement('style');
+  styleEl.id = 'p2-style';
+  styleEl.textContent = `
+    #p2-flash {
+      position:fixed;inset:0;z-index:26;pointer-events:none;
+      background:#fff5e0;opacity:0;transition:opacity 0.7s ease-out;
+    }
+    #p2-gmap-btn {
+      margin-top:6px;pointer-events:auto;display:inline-block;
+      background:rgba(56,217,255,0.14);color:#38d9ff;border:1px solid #38d9ff;
+      padding:3px 9px;font-family:Consolas,monospace;font-size:10px;
+      letter-spacing:1.4px;cursor:pointer;text-shadow:0 0 6px #38d9ff;
+    }
+    #p2-gmap-btn:hover { background:rgba(56,217,255,0.34);box-shadow:0 0 10px #38d9ff; }
+    .nav-row.p2-star-row { border-left:3px solid #38d9ff; }
+    #p2-galaxy-overlay {
+      position:fixed;inset:0;z-index:32;display:none;
+      background:radial-gradient(circle at 45% 50%,#0b101a 0%,#03050a 72%,#000 100%);
+      font-family:Consolas,'Courier New',monospace;color:#ff7100;
+    }
+    #p2-galaxy-overlay.open { display:block; }
+    #p2-gmap-canvas,#p2-gmap-labels { position:absolute;inset:0;width:100%;height:100%; }
+    #p2-gmap-labels { pointer-events:none; }
+    #p2-gmap-top {
+      position:absolute;top:14px;left:20px;right:20px;z-index:34;pointer-events:none;
+      display:flex;justify-content:space-between;align-items:center;
+    }
+    #p2-gmap-top .t { font-size:17px;letter-spacing:4px;font-weight:bold;color:#ffaa44;text-shadow:0 0 12px #ff7100; }
+    #p2-gmap-top .m {
+      font-size:11px;letter-spacing:1.3px;color:#38d9ff;
+      background:rgba(8,16,24,0.82);padding:6px 12px;border:1px solid rgba(56,217,255,0.45);
+    }
+    #p2-gmap-side {
+      position:absolute;left:20px;top:60px;bottom:52px;width:248px;z-index:34;
+      background:rgba(18,8,2,0.86);border:1px solid #ff7100;display:flex;flex-direction:column;
+    }
+    #p2-gmap-search {
+      width:100%;background:rgba(0,0,0,0.65);border:none;border-bottom:1px solid rgba(255,113,0,0.35);
+      color:#ffaa44;padding:9px 10px;font-family:inherit;font-size:12px;outline:none;letter-spacing:1px;
+    }
+    #p2-gmap-list { flex:1;overflow-y:auto;padding:6px; }
+    .p2-gi {
+      padding:6px 8px;margin-bottom:3px;font-size:11px;cursor:pointer;
+      border:1px solid rgba(255,113,0,0.18);background:rgba(0,0,0,0.38);
+      display:flex;justify-content:space-between;align-items:center;
+    }
+    .p2-gi:hover { background:rgba(255,113,0,0.22);border-color:#ff7100; }
+    .p2-gi.active { background:rgba(255,113,0,0.34);border-color:#ffaa44;color:#fff; }
+    .p2-gi.current { border-left:3px solid #38d9ff; }
+    .p2-gi .tag { font-size:9px;opacity:0.78;display:block; }
+    #p2-gmap-insp {
+      position:absolute;right:20px;top:60px;width:312px;z-index:34;
+      background:rgba(18,8,2,0.88);border:1px solid #ff7100;padding:14px 16px;
+    }
+    #p2-gmap-insp h2 { margin:0 0 4px 0;font-size:18px;letter-spacing:2px;color:#ffaa44; }
+    .p2-sub {
+      font-size:11px;color:#38d9ff;letter-spacing:1px;padding-bottom:9px;
+      margin-bottom:9px;border-bottom:1px solid rgba(255,113,0,0.35);
+    }
+    .p2-stat {
+      display:flex;justify-content:space-between;font-size:12px;padding:4px 0;
+      border-bottom:1px dashed rgba(255,113,0,0.2);
+    }
+    .p2-stat span:last-child { color:#ffaa44;font-weight:bold; }
+    #p2-route-box {
+      margin-top:11px;padding:8px 10px;font-size:11px;line-height:1.4;min-height:42px;
+      background:rgba(0,0,0,0.48);border:1px solid rgba(56,217,255,0.38);color:#38d9ff;
+    }
+    .p2-btns { display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:11px; }
+    .p2-btn {
+      background:rgba(255,113,0,0.16);color:#ffaa44;border:1px solid #ff7100;
+      padding:8px 9px;font-family:inherit;font-size:11px;letter-spacing:1.2px;cursor:pointer;
+    }
+    .p2-btn:hover { background:rgba(255,113,0,0.36);box-shadow:0 0 10px #ff7100; }
+    .p2-btn.pri { border-color:#38d9ff;color:#38d9ff;background:rgba(56,217,255,0.14); }
+    .p2-btn.pri:hover { background:rgba(56,217,255,0.32);box-shadow:0 0 10px #38d9ff; }
+    .p2-btn.full { grid-column:span 2; }
+    #p2-gmap-bot {
+      position:absolute;bottom:14px;left:50%;transform:translateX(-50%);z-index:34;
+      pointer-events:none;font-size:11px;letter-spacing:1.2px;color:#ffaa44;
+      background:rgba(12,6,2,0.8);border:1px solid rgba(255,113,0,0.35);padding:5px 14px;
+    }
+  `;
+  document.head.appendChild(styleEl);
+
+  const flashOverlay = document.createElement('div');
+  flashOverlay.id = 'p2-flash';
+  document.body.appendChild(flashOverlay);
+
+  const gmapOverlay = document.createElement('div');
+  gmapOverlay.id = 'p2-galaxy-overlay';
+  gmapOverlay.innerHTML = `
+    <canvas id="p2-gmap-canvas"></canvas>
+    <canvas id="p2-gmap-labels"></canvas>
+    <div id="p2-gmap-top">
+      <div class="t">GALAXY MAP // LOCAL BUBBLE SECTOR</div>
+      <div class="m" id="p2-gmap-meta">MAX JUMP: 7.80 LY &nbsp;|&nbsp; FUEL: 2.00 / 2.00 T</div>
+    </div>
+    <div id="p2-gmap-side">
+      <input type="text" id="p2-gmap-search" placeholder="FILTER STAR SYSTEMS..." autocomplete="off" />
+      <div id="p2-gmap-list"></div>
+    </div>
+    <div id="p2-gmap-insp">
+      <h2 id="p2-gi-name">ERAVATE</h2>
+      <div class="p2-sub" id="p2-gi-class">CLASS G STAR // FUEL SCOOPABLE</div>
+      <div class="p2-stat"><span>DISTANCE</span><span id="p2-gi-dist">0.00 LY</span></div>
+      <div class="p2-stat"><span>COORDINATES</span><span id="p2-gi-coords">0.0 / 0.0 / 0.0</span></div>
+      <div class="p2-stat"><span>ECONOMY</span><span id="p2-gi-econ">AGRICULTURE</span></div>
+      <div class="p2-stat"><span>SECURITY</span><span id="p2-gi-sec">HIGH</span></div>
+      <div class="p2-stat"><span>STARPORT</span><span id="p2-gi-port">TREVITHICK DOCK</span></div>
+      <div class="p2-stat"><span>EST. FUEL COST</span><span id="p2-gi-fuel">—</span></div>
+      <div id="p2-route-box">SELECT A SYSTEM TO LOCK OR PLOT A MULTI-HOP ROUTE.</div>
+      <div class="p2-btns">
+        <button class="p2-btn pri" id="p2-btn-lock">LOCK TARGET</button>
+        <button class="p2-btn pri" id="p2-btn-plot">PLOT ROUTE</button>
+        <button class="p2-btn" id="p2-btn-center">CENTER SHIP</button>
+        <button class="p2-btn" id="p2-btn-clear">CLEAR ROUTE</button>
+        <button class="p2-btn full" id="p2-btn-close">RETURN TO COCKPIT [B]</button>
+      </div>
+    </div>
+    <div id="p2-gmap-bot">
+      LEFT-DRAG: ORBIT &nbsp;|&nbsp; RIGHT-DRAG / WASD: PAN &nbsp;|&nbsp; SCROLL: ZOOM &nbsp;|&nbsp; CLICK STAR: INSPECT &nbsp;|&nbsp; [B / F5]: CLOSE
+    </div>
+  `;
+  document.body.appendChild(gmapOverlay);
+
+  const gmapHudBtn = document.createElement('button');
+  gmapHudBtn.id = 'p2-gmap-btn';
+  gmapHudBtn.textContent = '◈ GALAXY MAP [B]';
+  sysHeader?.appendChild(gmapHudBtn);
+
+  // Update launch modal text with Phase 2 bindings
+  const modalSub = overlay?.querySelector('.subtitle');
+  if (modalSub) {
+    modalSub.innerHTML =
+      'PHASE 2 PATCH ACTIVE &nbsp;•&nbsp; 36-STAR 3D GALAXY MAP & WITCHSPACE &nbsp;•&nbsp; KEYBOARD-FIRST FLIGHT';
+  }
+  const modalGrid = overlay?.querySelector('.controls-grid');
+  if (modalGrid) {
+    modalGrid.innerHTML = `
+      <div class="ctrl-row"><span>Pitch / Yaw</span><kbd>ARROWS (or I / K)</kbd></div>
+      <div class="ctrl-row"><span>Roll Left / Right</span><kbd>Q / E</kbd></div>
+      <div class="ctrl-row"><span>Throttle Forward / Reverse</span><kbd>W / S</kbd></div>
+      <div class="ctrl-row"><span>Stop / 50% / 75% / 100%</span><kbd>X / 5 / 7 / 0</kbd></div>
+      <div class="ctrl-row"><span>Strafe L/R &amp; Up/Down</span><kbd>A / D / R / F</kbd></div>
+      <div class="ctrl-row"><span>Boost / PIPs (SYS/ENG/WEP/RST)</span><kbd>SHIFT / F1-F4</kbd></div>
+      <div class="ctrl-row"><span>3D Galaxy Map</span><kbd>B (or F5)</kbd></div>
+      <div class="ctrl-row"><span>FSD Hyperjump / Supercruise</span><kbd>J (SHIFT+J: SC)</kbd></div>
+      <div class="ctrl-row"><span>Left Nav Panel / Next Route Hop</span><kbd>1 / 6</kbd></div>
+      <div class="ctrl-row"><span>Quick Refuel (Near Station)</span><kbd>U</kbd></div>
+      <div class="ctrl-row"><span>Target Ahead / Cycle Contacts</span><kbd>T / G</kbd></div>
+      <div class="ctrl-row"><span>Keyboard / Relative Mouse Mode</span><kbd>M (or Hold RMB)</kbd></div>
+      <div class="ctrl-row"><span>Invert Pitch / Swap Yaw-Roll</span><kbd>P / Y</kbd></div>
+      <div class="ctrl-row"><span>FA-Off / Gear / Silent Run</span><kbd>Z / L / V</kbd></div>
+      <div class="ctrl-row"><span>Radar Zoom / Mute / Hints</span><kbd>[ ] / N / H</kbd></div>
+      <div class="ctrl-row"><span>Pause / Controls</span><kbd>ESC</kbd></div>
+    `;
+  }
+
+  // Update existing Patch 1.1 hint bar if present, or create one
+  let hintBar = Array.from(document.body.children).find(
+    el => el.tagName === 'DIV' && el.textContent.includes('ARROWS: PITCH/YAW')
+  );
+  if (!hintBar) {
+    hintBar = document.createElement('div');
+    hintBar.style.cssText =
+      'position:fixed;bottom:8px;left:50%;transform:translateX(-50%);z-index:15;pointer-events:none;white-space:nowrap;font-size:10px;letter-spacing:1px;color:rgba(255,170,68,0.88);background:rgba(16,7,1,0.72);border:1px solid rgba(255,113,0,0.35);padding:4px 12px;';
+    document.body.appendChild(hintBar);
+  }
+  hintBar.textContent =
+    'ARROWS: PITCH/YAW | Q/E: ROLL | W/S: SPEED | 5/7/0: PRESETS | 1: NAV | B: GALAXY MAP | J: JUMP/SC | U: REFUEL | F1-F4: PIPS';
+
+  /* -------------------------------------------------------------------------
+     03. CONSTANTS, SIDEWINDER SPECS, SPECTRAL CLASSES & FLOAT64 MATH
+     ------------------------------------------------------------------------- */
+  const CONST = {
+    C: 299792458,
+    LS: 299792458,
+    LOCAL_RADIUS: 50000,
+    HORIZON_LOG_STEP: 20000,
+    MAX_RENDER_DIST: 300000
+  };
+
+  const SPEC = {
+    name: 'SIDEWINDER MK I',
+    maxSpeedMinPip: 165,
+    maxSpeedMaxPip: 250,
+    boostSpeed: 325,
+    boostDuration: 3.4,
+    boostCooldown: 5.5,
+    boostCapCost: 42,
+    reverseRatio: 0.65,
+    accelForward: 115,
+    accelLateral: 75,
+    accelVertical: 80,
+    pitchRate: 0.94,
+    rollRate: 2.05,
+    yawRate: 0.44,
+    angAccel: 4.2,
+    blueZoneCenter: 0.50,
+    blueZoneWidth: 0.14,
+    minAgilityFactor: 0.62,
+    maxShields: 100,
+    maxHull: 100,
+    maxFuel: 2.0,
+    maxJumpRange: 7.80,
+    maxFuelPerJump: 0.60,
+    fuelScoopMaxRate: 0.18,
+    baseHeat: 28,
+    massLockRadius: 3200
+  };
+
+  const STAR_CLASSES = {
+    O: { color: 0x7cb8ff, hex: '#7cb8ff', radius: 1.45e9, scoop: true,  label: 'CLASS O BLUE GIANT' },
+    B: { color: 0xaad2ff, hex: '#aad2ff', radius: 1.15e9, scoop: true,  label: 'CLASS B BLUE-WHITE' },
+    A: { color: 0xe6f0ff, hex: '#e6f0ff', radius: 9.20e8, scoop: true,  label: 'CLASS A WHITE STAR' },
+    F: { color: 0xfff5d6, hex: '#fff5d6', radius: 8.10e8, scoop: true,  label: 'CLASS F YELLOW-WHITE' },
+    G: { color: 0xffd27a, hex: '#ffd27a', radius: 6.96e8, scoop: true,  label: 'CLASS G YELLOW STAR' },
+    K: { color: 0xff9b4a, hex: '#ff9b4a', radius: 5.80e8, scoop: true,  label: 'CLASS K ORANGE STAR' },
+    M: { color: 0xff5a36, hex: '#ff5a36', radius: 4.30e8, scoop: true,  label: 'CLASS M RED DWARF' },
+    L: { color: 0xb8385c, hex: '#b8385c', radius: 2.80e8, scoop: false, label: 'CLASS L BROWN DWARF' },
+    T: { color: 0x843b8c, hex: '#843b8c', radius: 2.40e8, scoop: false, label: 'CLASS T BROWN DWARF' }
+  };
+
+  class Vec3D {
+    constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+    clone() { return new Vec3D(this.x, this.y, this.z); }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    addScaled(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+    sub(v) { return new Vec3D(this.x - v.x, this.y - v.y, this.z - v.z); }
+    length() { return Math.hypot(this.x, this.y, this.z); }
+    distTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
+  }
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+  function calcJumpFuel(ly) {
+    const r = ly / SPEC.maxJumpRange;
+    return clamp(0.05 + SPEC.maxFuelPerJump * r * r, 0.05, 99);
+  }
+  function fmtDist(m) {
+    if (m < 1000) return `${m.toFixed(0)} m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(2)} km`;
+    if (m < 0.1 * CONST.LS) return `${(m / 1e6).toFixed(2)} Mm`;
+    return `${(m / CONST.LS).toFixed(1)} Ls`;
+  }
+  function fmtSpd(mps, sc) {
+    if (!sc) return `${Math.round(mps)} m/s`;
+    if (mps < 100000) return `${(mps / 1000).toFixed(1)} km/s`;
+    if (mps < 0.1 * CONST.C) return `${(mps / 1e6).toFixed(2)} Mm/s`;
+    return `${(mps / CONST.C).toFixed(2)} c`;
+  }
+  function disposeObj(obj) {
+    obj.traverse(c => {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+        else c.material.dispose();
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------
+     04. PROCEDURAL 36-STAR GALAXY & A* MULTI-HOP ROUTE PLOTTER
+     ------------------------------------------------------------------------- */
+  function generateGalaxySector() {
+    const rng = createPRNG('ELITE-CORE-BUBBLE-P2');
+    const anchored = [
+      { name: 'ERAVATE',   coords: { x: 0.0,  y: 0.0,  z: 0.0  }, starClass: 'G', econ: 'Agriculture', sec: 'High',   port: 'TREVITHICK DOCK' },
+      { name: 'LHS 3447',  coords: { x: -4.2, y: 0.8,  z: 2.6  }, starClass: 'M', econ: 'Industrial',  sec: 'High',   port: 'DALTON GATEWAY' },
+      { name: 'KINI',      coords: { x: 4.8,  y: -1.1, z: 2.1  }, starClass: 'K', econ: 'Refinery',    sec: 'Medium', port: 'KREMENCHUG RING' },
+      { name: 'POTRITI',   coords: { x: 2.3,  y: 1.9,  z: -4.9 }, starClass: 'F', econ: 'High Tech',   sec: 'High',   port: 'PORT BRITTON' },
+      { name: 'CHAMUNDA',  coords: { x: -5.4, y: -1.4, z: -3.2 }, starClass: 'A', econ: 'Extraction',  sec: 'Medium', port: 'GERTY SILO' },
+      { name: 'FRIGHA',    coords: { x: 0.9,  y: -2.6, z: 5.5  }, starClass: 'K', econ: 'Industrial',  sec: 'Medium', port: 'ENGLE ORBITAL' },
+      { name: 'YAKABUGAI', coords: { x: -2.8, y: 2.4,  z: -6.1 }, starClass: 'G', econ: 'High Tech',   sec: 'High',   port: 'SEREBROV STATION' },
+      { name: 'CLEVE',     coords: { x: 7.4,  y: 1.6,  z: -3.8 }, starClass: 'B', econ: 'High Tech',   sec: 'High',   port: 'CLEVE HUB' },
+      { name: 'LAVE',      coords: { x: 11.2, y: 0.4,  z: -8.6 }, starClass: 'G', econ: 'Agriculture', sec: 'Medium', port: 'LAVE STATION' },
+      { name: 'LEESTI',    coords: { x: 14.5, y: 2.2,  z: -5.4 }, starClass: 'F', econ: 'High Tech',   sec: 'High',   port: 'GEORGE LUCAS' },
+      { name: 'DISO',      coords: { x: 13.8, y: -1.8, z: -11.9}, starClass: 'K', econ: 'Agriculture', sec: 'Medium', port: 'SHIFNALPORT' },
+      { name: 'ZAONCE',    coords: { x: 17.6, y: 0.9,  z: -9.8 }, starClass: 'A', econ: 'High Tech',   sec: 'High',   port: 'RIDLEY SCOTT' }
+    ];
+    const systems = anchored.map((s, i) => ({
+      id: `sys-${i}`, name: s.name, coords: s.coords, starClass: s.starClass,
+      economy: s.econ, security: s.sec, stationName: s.port
+    }));
+
+    const extras = [
+      'ROSS 154', 'WOLF 359', 'LALANDE 21185', 'EPSILON ERIDANI', 'TAU CETI',
+      'GLIESE 868', 'NGAIAWANG', 'KREMAINN', 'SOLATI', 'BHUJ', 'NANOMAM',
+      'ALTAIR', 'VEGA CORE', 'SIRIUS B', 'PROCION', 'ACHERNAR', 'ORERVE',
+      'ORRERE', 'USZAA', 'REORTE', 'RIEDQUAT', 'TIANVE', 'COL 285-A4', 'HIP 10716'
+    ];
+    const wClasses = ['M','M','M','K','K','G','G','F','A','B','O','L','T'];
+    const econs = ['Extraction', 'Refinery', 'Industrial', 'Agriculture', 'High Tech', 'Uninhabited'];
+    const secs = ['High', 'Medium', 'Low', 'Anarchy'];
+    const ports = ['ORBITAL', 'DOCK', 'STATION', 'GATEWAY', 'HUB', 'RING'];
+
+    extras.forEach((name, idx) => {
+      let coords = null;
+      for (let t = 0; t < 40; t++) {
+        const p = systems[Math.floor(rng() * systems.length)];
+        const th = rng() * Math.PI * 2, ph = (rng() - 0.5) * 1.1, r = 4.2 + rng() * 3.1;
+        const c = {
+          x: +(p.coords.x + Math.cos(th) * Math.cos(ph) * r).toFixed(1),
+          y: +(clamp(p.coords.y + Math.sin(ph) * r * 0.65, -7.5, 7.5)).toFixed(1),
+          z: +(p.coords.z + Math.sin(th) * Math.cos(ph) * r).toFixed(1)
+        };
+        if (!systems.some(o => Math.hypot(o.coords.x - c.x, o.coords.y - c.y, o.coords.z - c.z) < 3.2)) {
+          coords = c; break;
+        }
+      }
+      if (!coords) coords = { x: (rng() - 0.5) * 24, y: (rng() - 0.5) * 8, z: (rng() - 0.5) * 24 };
+      const econ = econs[Math.floor(rng() * econs.length)];
+      const unin = econ === 'Uninhabited';
+      systems.push({
+        id: `sys-${anchored.length + idx}`, name, coords,
+        starClass: wClasses[Math.floor(rng() * wClasses.length)],
+        economy: econ,
+        security: unin ? 'Anarchy' : secs[Math.floor(rng() * secs.length)],
+        stationName: unin ? null : `${name.split(' ')[0]} ${ports[Math.floor(rng() * ports.length)]}`
+      });
+    });
+    return systems;
+  }
+
+  function plotRoute(systems, startId, goalId, maxRange) {
+    if (startId === goalId) return [];
+    const byId = new Map(systems.map(s => [s.id, s]));
+    const start = byId.get(startId), goal = byId.get(goalId);
+    if (!start || !goal) return null;
+    const open = new Set([startId]), came = new Map();
+    const g = new Map([[startId, 0]]), f = new Map([[startId, distLy(start, goal)]]);
+    while (open.size) {
+      let curId = null, best = Infinity;
+      for (const id of open) { const v = f.get(id) ?? Infinity; if (v < best) { best = v; curId = id; } }
+      if (curId === goalId) {
+        const path = []; let c = goalId;
+        while (c && c !== startId) { path.unshift(byId.get(c)); c = came.get(c); }
+        return path;
+      }
+      open.delete(curId);
+      const cur = byId.get(curId);
+      for (const nb of systems) {
+        if (nb.id === curId) continue;
+        const d = distLy(cur, nb);
+        if (d > maxRange) continue;
+        const tg = (g.get(curId) ?? Infinity) + d + 2.5;
+        if (tg < (g.get(nb.id) ?? Infinity)) {
+          came.set(nb.id, curId); g.set(nb.id, tg); f.set(nb.id, tg + distLy(nb, goal)); open.add(nb.id);
+        }
+      }
+    }
+    return null;
+  }
+
+  /* -------------------------------------------------------------------------
+     05. SIMPLE GEOMETRY FACTORY, WITCHSPACE TUNNEL & SYSTEM GENERATOR
+     ------------------------------------------------------------------------- */
+  const Geo = {
+    star(r, col) {
+      const g = new THREE.Group();
+      g.add(new THREE.Mesh(new THREE.IcosahedronGeometry(r, 3), new THREE.MeshBasicMaterial({ color: col })));
+      g.add(new THREE.Mesh(new THREE.IcosahedronGeometry(r * 1.16, 2), new THREE.MeshBasicMaterial({
+        color: col, transparent: true, opacity: 0.24, side: THREE.BackSide, blending: THREE.AdditiveBlending, depthWrite: false
+      })));
+      return g;
+    },
+    planet(r, col, rings) {
+      const g = new THREE.Group();
+      g.add(new THREE.Mesh(new THREE.IcosahedronGeometry(r, 3), new THREE.MeshStandardMaterial({ color: col, roughness: 0.88, metalness: 0.05, flatShading: true })));
+      if (rings) {
+        const rm = new THREE.Mesh(new THREE.RingGeometry(r * 1.38, r * 2.35, 64), new THREE.MeshBasicMaterial({ color: 0xc9b08a, side: THREE.DoubleSide, transparent: true, opacity: 0.45 }));
+        rm.rotation.set(Math.PI * 0.44, 0.18, 0);
+        g.add(rm);
+      }
+      return g;
+    },
+    coriolis(r = 850) {
+      const g = new THREE.Group();
+      const hg = new THREE.OctahedronGeometry(r, 1);
+      g.add(new THREE.Mesh(hg, new THREE.MeshStandardMaterial({ color: 0x3b424c, roughness: 0.65, metalness: 0.55, flatShading: true })));
+      g.add(new THREE.LineSegments(new THREE.EdgesGeometry(hg, 15), new THREE.LineBasicMaterial({ color: 0x6f7e91, transparent: true, opacity: 0.45 })));
+      const sf = new THREE.Mesh(new THREE.BoxGeometry(260, 110, 140), new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.5, metalness: 0.7 }));
+      sf.position.z = r * 0.85;
+      const sg = new THREE.Mesh(new THREE.PlaneGeometry(180, 56), new THREE.MeshBasicMaterial({ color: 0x38d9ff, side: THREE.DoubleSide, transparent: true, opacity: 0.75 }));
+      sg.position.z = r * 0.935;
+      const gl = new THREE.Mesh(new THREE.BoxGeometry(10, 42, 10), new THREE.MeshBasicMaterial({ color: 0x38ff7a })); gl.position.set(110, 0, r * 0.94);
+      const rl = new THREE.Mesh(new THREE.BoxGeometry(10, 42, 10), new THREE.MeshBasicMaterial({ color: 0xff2e2e })); rl.position.set(-110, 0, r * 0.94);
+      g.add(sf, sg, gl, rl);
+      const wm = new THREE.MeshBasicMaterial({ color: 0xffffff }), rm = new THREE.MeshBasicMaterial({ color: 0xff2222 }), bg = new THREE.SphereGeometry(16, 6, 6);
+      [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([x, y]) => {
+        const fb = new THREE.Mesh(bg, wm); fb.position.set(x * r * 0.46, y * r * 0.46, r * 0.72);
+        const rb = new THREE.Mesh(bg, rm); rb.position.set(x * r * 0.46, y * r * 0.46, -r * 0.72);
+        g.add(fb, rb);
+      });
+      return g;
+    },
+    beacon() {
+      const g = new THREE.Group();
+      g.add(new THREE.Mesh(new THREE.OctahedronGeometry(12, 0), new THREE.MeshStandardMaterial({ color: 0x99aabb, metalness: 0.8, roughness: 0.3 })));
+      const gl = new THREE.Mesh(new THREE.SphereGeometry(4, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffaa33 })); gl.position.y = 14;
+      g.add(gl); return g;
+    },
+    ship(col) {
+      const g = new THREE.Group();
+      const h = new THREE.Mesh(new THREE.ConeGeometry(14, 24, 4), new THREE.MeshStandardMaterial({ color: col, flatShading: true, metalness: 0.6, roughness: 0.4 }));
+      h.rotation.x = -Math.PI / 2; h.scale.set(1.4, 1.0, 0.38);
+      const e = new THREE.Mesh(new THREE.BoxGeometry(10, 3, 2), new THREE.MeshBasicMaterial({ color: 0x55ccff })); e.position.z = 12;
+      g.add(h, e); return g;
+    },
+    asteroid(r, rng) {
+      const geo = new THREE.IcosahedronGeometry(r, 1), pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) { const j = 0.75 + rng() * 0.45; pos.setXYZ(i, pos.getX(i) * j, pos.getY(i) * j, pos.getZ(i) * j); }
+      geo.computeVertexNormals();
+      return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x6b6157, roughness: 0.95, metalness: 0.08, flatShading: true }));
+    },
+    cockpit() {
+      const g = new THREE.Group(), sm = new THREE.MeshStandardMaterial({ color: 0x16191e, roughness: 0.75, metalness: 0.45 });
+      const bar = (w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) => {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), sm); m.position.set(x, y, z); m.rotation.set(rx, ry, rz); g.add(m);
+      };
+      bar(1.8, 0.14, 0.7, 0, -0.58, -0.85, 0.25); bar(0.055, 1.35, 0.08, -0.95, 0.08, -0.78, 0, 0.15, -0.22);
+      bar(0.055, 1.35, 0.08, 0.95, 0.08, -0.78, 0, -0.15, 0.22); bar(1.85, 0.06, 0.08, 0, 0.68, -0.72, -0.2);
+      const gl = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.012, 0.02), new THREE.MeshBasicMaterial({ color: 0xff7100, transparent: true, opacity: 0.55 }));
+      gl.position.set(0, -0.49, -0.68); g.add(gl); return g;
+    }
+  };
+
+  class WitchspaceFX {
+    constructor(cam) {
+      this.group = new THREE.Group();
+      this.group.visible = false;
+      cam.add(this.group);
+
+      this.rings = [];
+      const cols = [0x1c7ed6, 0x38d9ff, 0x7950f2, 0xff8822, 0x12b886];
+      for (let i = 0; i < 28; i++) {
+        const m = new THREE.Mesh(
+          new THREE.RingGeometry(4.5 + (i % 3) * 2.2, 13.5 + (i % 4) * 3.5, 18),
+          new THREE.MeshBasicMaterial({
+            color: cols[i % cols.length], transparent: true, opacity: 0.19,
+            side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
+          })
+        );
+        m.position.z = -12 - i * 11; m.rotation.z = i * 0.65;
+        this.group.add(m); this.rings.push(m);
+      }
+
+      const n = 260, pos = new Float32Array(n * 6);
+      for (let i = 0; i < n; i++) {
+        const a = Math.random() * Math.PI * 2, r = 2.8 + Math.random() * 24, z = -Math.random() * 280;
+        const x = Math.cos(a) * r, y = Math.sin(a) * r;
+        pos[i * 6] = x; pos[i * 6 + 1] = y; pos[i * 6 + 2] = z;
+        pos[i * 6 + 3] = x; pos[i * 6 + 4] = y; pos[i * 6 + 5] = z - 22;
+      }
+      this.sGeo = new THREE.BufferGeometry();
+      this.sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      this.group.add(new THREE.LineSegments(this.sGeo, new THREE.LineBasicMaterial({
+        color: 0xd8f5ff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending
+      })));
+
+      this.destGlow = new THREE.Mesh(
+        new THREE.SphereGeometry(2.6, 16, 16),
+        new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending })
+      );
+      this.destGlow.position.set(0, 0, -260);
+      this.group.add(this.destGlow);
+    }
+    start(hex) { this.group.visible = true; this.destGlow.material.color.setHex(hex); this.destGlow.scale.setScalar(0.5); }
+    stop() { this.group.visible = false; }
+    update(dt, p) {
+      if (!this.group.visible) return;
+      const spd = 135 + p * 125;
+      for (let i = 0; i < this.rings.length; i++) {
+        const r = this.rings[i];
+        r.position.z += spd * dt; r.rotation.z += (i % 2 === 0 ? 1 : -1) * (0.85 + p) * dt;
+        if (r.position.z > 2) r.position.z -= 308;
+      }
+      const arr = this.sGeo.attributes.position.array, ss = 340 * dt;
+      for (let i = 0; i < arr.length; i += 6) {
+        arr[i + 2] += ss; arr[i + 5] += ss;
+        if (arr[i + 2] > 6) { arr[i + 2] -= 290; arr[i + 5] -= 290; }
+      }
+      this.sGeo.attributes.position.needsUpdate = true;
+      this.destGlow.scale.setScalar(0.6 + Math.pow(p, 3.2) * 24);
+    }
+  }
+
+  function buildStarSystem(sysData, worldGroup) {
+    const rng = createPRNG(`P2-SYS-${sysData.name}`);
+    const starSpec = STAR_CLASSES[sysData.starClass] || STAR_CLASSES.G;
+    const entities = [];
+
+    const starMesh = Geo.star(starSpec.radius, starSpec.color);
+    worldGroup.add(starMesh);
+    const primaryStar = {
+      id: 'star-0', name: `${sysData.name} A`, type: 'STAR', pos: new Vec3D(0, 0, 0),
+      radius: starSpec.radius, mesh: starMesh, navVisible: true, radarVisible: false, massWell: starSpec.radius / 6.96e8
+    };
+    entities.push(primaryStar);
+
+    const pal = [0xb8744b, 0x457ea8, 0xc29e74, 0x7b8c9e, 0x5c6896, 0x9b6e58, 0x678f78];
+    const pCount = 3 + Math.floor(rng() * 5);
+    let anchor = null, curLs = 150 + rng() * 90;
+    for (let i = 0; i < pCount; i++) {
+      const r = (3.4 + rng() * 22) * 1e6, rings = r > 1.3e7 && rng() > 0.35;
+      const ang = rng() * Math.PI * 2, d = curLs * CONST.LS;
+      const pos = new Vec3D(Math.cos(ang) * d, (rng() - 0.5) * d * 0.02, Math.sin(ang) * d);
+      const mesh = Geo.planet(r, pal[Math.floor(rng() * pal.length)], rings);
+      worldGroup.add(mesh);
+      const ent = {
+        id: `planet-${i}`, name: `${sysData.name} ${i + 1}`, type: 'PLANET', pos, radius: r, mesh,
+        navVisible: true, radarVisible: false, spinAxis: new THREE.Vector3(0, 1, 0), spinRate: 0.002, massWell: r / 1e7
+      };
+      entities.push(ent);
+      if (i === Math.min(2, pCount - 1)) anchor = ent;
+      curLs += 190 + rng() * 260;
+    }
+
+    let station = null;
+    if (sysData.stationName && anchor) {
+      const sp = new Vec3D(anchor.pos.x + anchor.radius * 2.85, anchor.pos.y + anchor.radius * 0.35, anchor.pos.z);
+      const sm = Geo.coriolis(850); sm.rotation.set(0.15, -Math.PI * 0.5, 0);
+      worldGroup.add(sm);
+      station = {
+        id: 'station-main', name: sysData.stationName, type: 'STATION', pos: sp, radius: 850, mesh: sm,
+        navVisible: true, radarVisible: true, radarColor: '#ffaa33', spinAxis: new THREE.Vector3(0, 0, 1), spinRate: 0.075, massWell: 0.05
+      };
+      entities.push(station);
+    }
+
+    const hub = station ? station.pos.clone() : new Vec3D(starSpec.radius * 5.8, 0, 0);
+    const bm = Geo.beacon(); worldGroup.add(bm);
+    entities.push({
+      id: 'nav-beacon', name: `${sysData.name} NAV BEACON`, type: 'BEACON',
+      pos: new Vec3D(hub.x + 11500, hub.y, hub.z - 6800), radius: 18, mesh: bm,
+      navVisible: true, radarVisible: true, radarColor: '#cccccc', massWell: 0
+    });
+
+    const bc = new Vec3D(hub.x + 6000, hub.y - 1100, hub.z + 5000);
+    for (let i = 0; i < 34; i++) {
+      const r = 35 + rng() * 130, am = Geo.asteroid(r, rng); am.rotation.set(rng() * 6, rng() * 6, rng() * 6);
+      worldGroup.add(am);
+      entities.push({
+        id: `ast-${i}`, name: `ASTEROID #${i + 1}`, type: 'ASTEROID',
+        pos: new Vec3D(bc.x + (rng() - 0.5) * 4400, bc.y + (rng() - 0.5) * 1400, bc.z + (rng() - 0.5) * 4400),
+        radius: r, mesh: am, navVisible: false, radarVisible: false, massWell: 0,
+        spinAxis: new THREE.Vector3(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize(), spinRate: 0.02 + rng() * 0.05
+      });
+    }
+
+    if (station) {
+      ['SYSTEM AUTHORITY VESSEL', 'HAULER // FREIGHT', 'COBRA MK III // TRADER', 'VIPER MK III // PATROL'].forEach((n, i) => {
+        const or = 2400 + i * 750, ang = (i / 4) * Math.PI * 2;
+        const nm = Geo.ship(i === 0 || i === 3 ? 0x55aa77 : 0x99aabb);
+        worldGroup.add(nm);
+        entities.push({
+          id: `npc-${i}`, name: n, type: 'SHIP', radius: 18, mesh: nm, navVisible: false, radarVisible: true,
+          radarColor: (i === 0 || i === 3) ? '#38ff7a' : '#ff8822', massWell: 0,
+          pos: new Vec3D(station.pos.x + Math.cos(ang) * or, station.pos.y + (i % 2 === 0 ? 420 : -380), station.pos.z + Math.sin(ang) * or),
+          ai: { center: station.pos.clone(), orbitR: or, angle: ang, speed: (0.045 + i * 0.008) * (i % 2 === 0 ? 1 : -1), yOff: i % 2 === 0 ? 420 : -380 }
+        });
+      });
+    }
+
+    return {
+      data: sysData, starSpec, primaryStar, name: sysData.name, entities, station,
+      starPos: new Vec3D(0, 0, 0),
+      stationSpawn: station ? new Vec3D(station.pos.x + 3600, station.pos.y + 180, station.pos.z + 220) : new Vec3D(starSpec.radius * 4.2, 0, 0)
+    };
+  }
+
+  /* -------------------------------------------------------------------------
+     06. PROCEDURAL AUDIO & COVAS VOICE (WITH FSD WHINE & WITCHSPACE DRONE)
+     ------------------------------------------------------------------------- */
+  class AudioEngine {
+    constructor() { this.ctx = null; this.muted = false; this.ready = false; }
+    init() {
+      if (this.ready) { if (this.ctx?.state === 'suspended') this.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain(); this.master.gain.value = 0.28; this.master.connect(this.ctx.destination);
+
+      this.engFilter = this.ctx.createBiquadFilter(); this.engFilter.type = 'lowpass'; this.engFilter.frequency.value = 160;
+      this.engGain = this.ctx.createGain(); this.engGain.gain.value = 0.08;
+      this.o1 = this.ctx.createOscillator(); this.o1.type = 'sawtooth'; this.o1.frequency.value = 48;
+      this.o2 = this.ctx.createOscillator(); this.o2.type = 'triangle'; this.o2.frequency.value = 96.5;
+      this.o1.connect(this.engFilter); this.o2.connect(this.engFilter);
+      this.engFilter.connect(this.engGain); this.engGain.connect(this.master);
+      this.o1.start(); this.o2.start();
+
+      this.fsdO = this.ctx.createOscillator(); this.fsdO.type = 'sawtooth'; this.fsdO.frequency.value = 60;
+      this.fsdF = this.ctx.createBiquadFilter(); this.fsdF.type = 'bandpass'; this.fsdF.frequency.value = 180; this.fsdF.Q.value = 3.2;
+      this.fsdG = this.ctx.createGain(); this.fsdG.gain.value = 0;
+      this.fsdO.connect(this.fsdF); this.fsdF.connect(this.fsdG); this.fsdG.connect(this.master);
+      this.fsdO.start();
+
+      const buf = this.ctx.createBuffer(1, this.ctx.sampleRate * 2, this.ctx.sampleRate);
+      const d = buf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      const ns = this.ctx.createBufferSource(); ns.buffer = buf; ns.loop = true;
+      this.tF = this.ctx.createBiquadFilter(); this.tF.type = 'bandpass'; this.tF.frequency.value = 440; this.tF.Q.value = 1.4;
+      this.tG = this.ctx.createGain(); this.tG.gain.value = 0;
+      ns.connect(this.tF); this.tF.connect(this.tG); this.tG.connect(this.master); ns.start();
+      this.ready = true;
+    }
+    setMuted(m) { this.muted = m; if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.28, this.ctx.currentTime, 0.05); }
+    update(sr, thr, sc, boost, fsdC, ws) {
+      if (!this.ready || this.muted) return;
+      const t = this.ctx.currentTime;
+      const bf = ws ? 108 : (sc ? 72 + sr * 95 : 44 + sr * 48 + (boost ? 24 : 0));
+      this.o1.frequency.setTargetAtTime(bf, t, 0.08);
+      this.o2.frequency.setTargetAtTime(bf * 2.01, t, 0.08);
+      this.engFilter.frequency.setTargetAtTime(ws ? 760 : (sc ? 380 + sr * 500 : 140 + sr * 230), t, 0.1);
+      this.engGain.gain.setTargetAtTime(ws ? 0.16 : 0.07 + sr * 0.11 + (boost ? 0.09 : 0), t, 0.08);
+      this.tG.gain.setTargetAtTime(clamp(thr * 0.14 + (boost ? 0.22 : 0) + (ws ? 0.18 : 0), 0, 0.35), t, 0.05);
+      this.tF.frequency.setTargetAtTime(ws ? 280 + Math.sin(t * 4) * 140 : (boost ? 240 : 480), t, 0.08);
+      if (ws) {
+        this.fsdO.frequency.setTargetAtTime(90 + Math.sin(t * 2.8) * 18, t, 0.06);
+        this.fsdF.frequency.setTargetAtTime(420 + Math.cos(t * 3.5) * 200, t, 0.08);
+        this.fsdG.gain.setTargetAtTime(0.24, t, 0.08);
+      } else if (fsdC > 0) {
+        this.fsdO.frequency.setTargetAtTime(55 + fsdC * 220, t, 0.06);
+        this.fsdF.frequency.setTargetAtTime(220 + fsdC * 950, t, 0.06);
+        this.fsdG.gain.setTargetAtTime(0.06 + fsdC * 0.16, t, 0.08);
+      } else {
+        this.fsdG.gain.setTargetAtTime(0, t, 0.12);
+      }
+    }
+    beep(f = 840, d = 0.05, v = 0.15) {
+      if (!this.ready || this.muted) return;
+      const t = this.ctx.currentTime, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+      o.connect(g); g.connect(this.master); o.start(t); o.stop(t + d);
+    }
+    roar(startF = 140, endF = 34, dur = 1.0, vol = 0.32, type = 'sawtooth') {
+      if (!this.ready || this.muted) return;
+      const t = this.ctx.currentTime, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type; o.frequency.setValueAtTime(startF, t); o.frequency.exponentialRampToValueAtTime(endF, t + dur);
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur + 0.15);
+      o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.2);
+    }
+    speak(txt) {
+      if (this.muted || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(txt); u.rate = 1.06; u.pitch = 0.92; u.volume = 0.72;
+        window.speechSynthesis.speak(u);
+      } catch (_) {}
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     07. PLAYER SHIP PHYSICS, FSD HYPERSPACE STATE MACHINE & FUEL SCOOP
+     ------------------------------------------------------------------------- */
+  class Ship {
+    constructor(pos) {
+      this.pos = pos.clone();
+      this.vel = new Vec3D(0, 0, 0);
+      this.quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI * 0.5, 0, 'YXZ'));
+      this.angVel = new THREE.Vector3();
+      this.throttle = 0; this.flightAssist = true; this.landingGear = false;
+      this.silentRunning = false; this.massLocked = false;
+      this.boostTimer = 0; this.boostCooldown = 0;
+      this.supercruise = false;
+      this.fsdState = 'IDLE'; // IDLE | CHARGING_SC | CHARGING_JUMP | ALIGN_WAIT | COUNTDOWN | WITCHSPACE
+      this.fsdCharge = 0; this.fsdCount = 0; this.lastCount = 5;
+      this.jumpDest = null; this.wsTimer = 0; this.wsDur = 5.0;
+      this.scooping = false; this.scoopRate = 0;
+      this.pips = { sys: 2, eng: 2, wep: 2 }; this.cap = { sys: 100, eng: 100, wep: 100 };
+      this.shields = SPEC.maxShields; this.shieldsOnline = true;
+      this.hull = SPEC.maxHull; this.heat = SPEC.baseHeat; this.fuel = SPEC.maxFuel;
+      this.gOffset = new THREE.Vector3(); this.prevLV = new THREE.Vector3();
+      this.inBlueZone = false; this.currentMaxSpeed = 220;
+    }
+    allocPip(ch) {
+      if (this.pips[ch] >= 4) return false;
+      const oth = ['sys', 'eng', 'wep'].filter(c => c !== ch);
+      let g = 0;
+      oth.forEach(o => { const t = Math.min(0.5, this.pips[o], 4 - this.pips[ch] - g); this.pips[o] -= t; g += t; });
+      if (g < 1 && this.pips[ch] + g < 4) oth.forEach(o => { const t = Math.min(1 - g, this.pips[o], 4 - this.pips[ch] - g); this.pips[o] -= t; g += t; });
+      this.pips[ch] = Math.round((this.pips[ch] + g) * 2) / 2;
+      oth.forEach(o => { this.pips[o] = Math.round(this.pips[o] * 2) / 2; });
+      return g > 0;
+    }
+    resetPips() { this.pips.sys = 2; this.pips.eng = 2; this.pips.wep = 2; }
+    localVel() { return new THREE.Vector3(this.vel.x, this.vel.y, this.vel.z).applyQuaternion(this.quat.clone().invert()); }
+    jumpDir(cur, dest) {
+      return new THREE.Vector3(dest.coords.x - cur.coords.x, dest.coords.y - cur.coords.y, dest.coords.z - cur.coords.z).normalize();
+    }
+    gravCap(sys) {
+      let cap = 200 * CONST.C;
+      for (const e of sys.entities) {
+        if (!e.massWell) continue;
+        const d = Math.max(e.radius * 1.15, this.pos.distTo(e.pos));
+        cap = Math.min(cap, Math.max(30000, (d * 0.14) / Math.sqrt(e.massWell)));
+      }
+      return clamp(cap, 30000, 200 * CONST.C);
+    }
+    update(dt, inp, sys, audio, info, cb) {
+      const wasML = this.massLocked;
+      this.massLocked = sys.station ? this.pos.distTo(sys.station.pos) < SPEC.massLockRadius : false;
+      if (this.massLocked !== wasML) info(this.massLocked ? 'MASS LOCKED' : 'MASS LOCK CLEARED', this.massLocked ? 'warn' : '');
+
+      this.cap.sys = clamp(this.cap.sys + (2.5 + this.pips.sys * 4.5) * dt, 0, 100);
+      this.cap.eng = clamp(this.cap.eng + (2.0 + this.pips.eng * 5.2) * dt, 0, 100);
+      this.cap.wep = clamp(this.cap.wep + (2.5 + this.pips.wep * 5.0) * dt, 0, 100);
+
+      if (this.silentRunning) { this.shields = 0; this.shieldsOnline = false; }
+      else {
+        if (this.shields < SPEC.maxShields && this.cap.sys > 5) {
+          const rg = (2.8 + this.pips.sys * 1.4) * dt;
+          this.shields = clamp(this.shields + rg, 0, SPEC.maxShields);
+          this.cap.sys = clamp(this.cap.sys - rg * 0.65, 0, 100);
+        }
+        if (!this.shieldsOnline && this.shields >= 50) { this.shieldsOnline = true; info('SHIELDS ONLINE', 'cyan'); audio.speak('Shields online'); }
+      }
+
+      // FSD Witchspace Active
+      if (this.fsdState === 'WITCHSPACE') {
+        this.wsTimer += dt;
+        const p = clamp(this.wsTimer / this.wsDur, 0, 1);
+        this.gOffset.set((Math.random() - 0.5) * 0.024, (Math.random() - 0.5) * 0.024, 0.03 + p * 0.04);
+        audio.update(1, 0.5, true, false, 0, true);
+        cb.onWsTick(dt, p);
+        if (this.wsTimer >= this.wsDur) { this.fsdState = 'IDLE'; this.wsTimer = 0; cb.onJumpDone(this.jumpDest); }
+        return;
+      }
+
+      if (this.fsdState === 'CHARGING_SC') {
+        this.fsdCharge += dt / 3.8; this.heat += 6 * dt;
+        if (this.fsdCharge >= 1) {
+          this.fsdState = 'IDLE'; this.fsdCharge = 0; this.supercruise = true; this.flightAssist = true;
+          this.throttle = Math.max(this.throttle, 0.5);
+          audio.roar(); audio.speak('Engage'); info('SUPERCRUISE ENGAGED', 'cyan');
+        }
+      } else if (this.fsdState === 'CHARGING_JUMP' || this.fsdState === 'ALIGN_WAIT') {
+        this.heat += 7.2 * dt;
+        if (this.fsdState === 'CHARGING_JUMP') {
+          this.fsdCharge = Math.min(1, this.fsdCharge + dt / 4.6);
+          if (this.fsdCharge >= 1) this.fsdState = 'ALIGN_WAIT';
+        }
+        if (this.fsdState === 'ALIGN_WAIT' && this.jumpDest) {
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quat);
+          const aligned = fwd.dot(this.jumpDir(sys.data, this.jumpDest)) > 0.96;
+          if (aligned && this.throttle >= 0.7) { this.fsdState = 'COUNTDOWN'; this.fsdCount = 4.2; this.lastCount = 5; }
+        }
+      } else if (this.fsdState === 'COUNTDOWN') {
+        this.heat += 9 * dt; this.fsdCount -= dt;
+        const n = Math.ceil(this.fsdCount);
+        if (n < this.lastCount && n >= 1) { this.lastCount = n; audio.beep(620 + (5 - n) * 90, 0.09, 0.22); audio.speak(String(n)); }
+        if (this.fsdCount <= 0) {
+          this.fsdState = 'WITCHSPACE'; this.fsdCharge = 0; this.wsTimer = 0;
+          audio.roar(); audio.speak('Engage'); cb.onWsStart(this.jumpDest); return;
+        }
+      }
+
+      if (this.supercruise) this.currentMaxSpeed = this.gravCap(sys);
+      else {
+        let ms = lerp(SPEC.maxSpeedMinPip, SPEC.maxSpeedMaxPip, this.pips.eng / 4);
+        if (this.landingGear) ms *= 0.5;
+        if (this.boostTimer > 0) ms = lerp(ms, SPEC.boostSpeed, Math.sin((this.boostTimer / SPEC.boostDuration) * Math.PI));
+        this.currentMaxSpeed = ms;
+      }
+      if (this.boostTimer > 0) this.boostTimer = Math.max(0, this.boostTimer - dt);
+      if (this.boostCooldown > 0) this.boostCooldown = Math.max(0, this.boostCooldown - dt);
+
+      const lv = this.localVel();
+      const sr = clamp(Math.abs(-lv.z) / Math.max(1, this.currentMaxSpeed), 0, 1.4);
+      const db = Math.abs(sr - SPEC.blueZoneCenter);
+      this.inBlueZone = db <= SPEC.blueZoneWidth;
+      let ag = (1 - clamp(db / 0.5, 0, 1) * (1 - SPEC.minAgilityFactor)) * (this.boostTimer > 0 ? 1.18 : 1) * (this.supercruise ? 0.68 : 1);
+
+      if (this.flightAssist || this.supercruise) {
+        const k = 1 - Math.exp(-SPEC.angAccel * 2.5 * dt);
+        this.angVel.x = lerp(this.angVel.x, inp.pitch * SPEC.pitchRate * ag, k);
+        this.angVel.y = lerp(this.angVel.y, -inp.yaw * SPEC.yawRate * ag, k);
+        this.angVel.z = lerp(this.angVel.z, -inp.roll * SPEC.rollRate * ag, k);
+      } else {
+        const a = SPEC.angAccel * 1.15 * dt;
+        this.angVel.x = clamp(this.angVel.x + inp.pitch * SPEC.pitchRate * a, -SPEC.pitchRate * 1.25, SPEC.pitchRate * 1.25);
+        this.angVel.y = clamp(this.angVel.y - inp.yaw * SPEC.yawRate * a, -SPEC.yawRate * 1.4, SPEC.yawRate * 1.4);
+        this.angVel.z = clamp(this.angVel.z - inp.roll * SPEC.rollRate * a, -SPEC.rollRate * 1.25, SPEC.rollRate * 1.25);
+      }
+      this.quat.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(this.angVel.x * dt, this.angVel.y * dt, this.angVel.z * dt, 'YXZ'))).normalize();
+
+      const sR = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
+      const sU = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quat);
+      const sF = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quat);
+
+      if (this.supercruise) {
+        this.throttle = clamp(this.throttle, 0, 1);
+        const spd = lerp(this.vel.length(), lerp(30000, this.currentMaxSpeed, Math.pow(this.throttle, 1.35)), 1 - Math.exp(-1.6 * dt));
+        this.vel.set(sF.x * spd, sF.y * spd, sF.z * spd);
+        audio.update(clamp(Math.log10(Math.max(30000, spd) / 30000) / 6, 0, 1), 0.15, true, false, this.fsdCharge, false);
+      } else {
+        if (this.flightAssist) {
+          const tf = this.throttle >= 0 ? this.throttle * this.currentMaxSpeed : this.throttle * this.currentMaxSpeed * SPEC.reverseRatio;
+          const dz = -Math.max(tf, this.boostTimer > 0 ? SPEC.boostSpeed : -9999);
+          const wv = new THREE.Vector3(
+            lerp(lv.x, inp.strafeX * this.currentMaxSpeed * 0.62, 1 - Math.exp(-3.4 * dt)),
+            lerp(lv.y, inp.strafeY * this.currentMaxSpeed * 0.65, 1 - Math.exp(-3.4 * dt)),
+            lerp(lv.z, dz, 1 - Math.exp(-2.8 * dt))
+          ).applyQuaternion(this.quat);
+          this.vel.set(wv.x, wv.y, wv.z);
+        } else {
+          this.vel.addScaled(sF, (this.throttle + (this.boostTimer > 0 ? 1.7 : 0)) * SPEC.accelForward * dt);
+          this.vel.addScaled(sR, inp.strafeX * SPEC.accelLateral * dt);
+          this.vel.addScaled(sU, inp.strafeY * SPEC.accelVertical * dt);
+          const spd = this.vel.length();
+          if (spd > this.currentMaxSpeed) { const d = lerp(spd, this.currentMaxSpeed, 1 - Math.exp(-2.2 * dt)) / spd; this.vel.x *= d; this.vel.y *= d; this.vel.z *= d; }
+        }
+        audio.update(clamp(sr, 0, 1), (Math.abs(inp.strafeX) + Math.abs(inp.strafeY) > 0 ? 0.7 : 0) + this.angVel.length() * 0.25, false, this.boostTimer > 0, this.fsdCharge, false);
+      }
+
+      this.pos.addScaled(this.vel, dt);
+
+      // Star Exclusion Zone & KGBFOAM Fuel Scooping
+      const starD = this.pos.distTo(sys.starPos), starR = sys.starSpec.radius;
+      if (this.supercruise && starD < starR * 1.45) {
+        this.supercruise = false; this.vel.set(sF.x * 80, sF.y * 80, sF.z * 80); this.throttle = 0;
+        this.heat = Math.min(115, this.heat + 22); this.hull = Math.max(5, this.hull - 3);
+        audio.roar(160, 26, 1.3, 0.42, 'triangle'); audio.speak('Dropping. Too close');
+        info('EMERGENCY DROP // STAR EXCLUSION ZONE', 'warn');
+      }
+      const wasSc = this.scooping; this.scooping = false; this.scoopRate = 0;
+      if (this.supercruise && starD < starR * 5.2 && sys.starSpec.scoop && this.fuel < SPEC.maxFuel - 0.001) {
+        const prox = clamp(1 - (starD - starR * 1.8) / (starR * 3.4), 0.1, 1);
+        this.scooping = true; this.scoopRate = SPEC.fuelScoopMaxRate * prox;
+        this.fuel = Math.min(SPEC.maxFuel, this.fuel + this.scoopRate * dt);
+        if (!wasSc) { audio.speak('Fuel scooping'); info('FUEL SCOOPING ACTIVE', 'cyan'); }
+        if (this.fuel >= SPEC.maxFuel - 0.001) { audio.speak('Fuel scooping complete'); info('FUEL TANK FULL', 'cyan'); this.scooping = false; }
+      }
+
+      // Local Normal-Space Collisions
+      if (!this.supercruise) {
+        for (const e of sys.entities) {
+          if (e.type !== 'ASTEROID' && e.type !== 'STATION') continue;
+          const d = this.pos.distTo(e.pos), minD = e.radius + 14;
+          if (d < minD && d > 0.001) {
+            const nx = (this.pos.x - e.pos.x) / d, ny = (this.pos.y - e.pos.y) / d, nz = (this.pos.z - e.pos.z) / d;
+            this.pos.set(e.pos.x + nx * minD, e.pos.y + ny * minD, e.pos.z + nz * minD);
+            const imp = this.vel.length(); this.vel.set(nx * imp * 0.35, ny * imp * 0.35, nz * imp * 0.35);
+            if (imp > 25) {
+              const dmg = imp * 0.18;
+              if (this.shields > 0) { this.shields = Math.max(0, this.shields - dmg); if (!this.shields) { this.shieldsOnline = false; info('SHIELDS OFFLINE', 'warn'); audio.speak('Shields offline'); } }
+              else { this.hull = Math.max(1, this.hull - dmg * 0.5); info('HULL INTEGRITY COMPROMISED', 'warn'); }
+              audio.beep(160, 0.22, 0.28);
+            }
+          }
+        }
+      }
+
+      const starH = starD < starR * 5.5 ? Math.pow(clamp(1 - (starD - starR * 1.4) / (starR * 4.1), 0, 1), 1.5) * 78 : 0;
+      const thrH = (this.boostTimer > 0 ? 18 : 0) + (this.supercruise ? 11 : sr * 7);
+      if (this.silentRunning) this.heat += (4.8 + thrH * 0.25) * dt;
+      else this.heat = lerp(this.heat, SPEC.baseHeat + thrH + starH, 1 - Math.exp(-0.55 * dt));
+      if (this.heat > 100) this.hull = Math.max(1, this.hull - (this.heat - 100) * 0.06 * dt);
+      this.fuel = Math.max(0.01, this.fuel - (this.supercruise ? 0.00035 : 0.00009) * dt);
+
+      const nlv = this.localVel(), acc = nlv.clone().sub(this.prevLV).divideScalar(Math.max(dt, 0.001));
+      this.prevLV.copy(nlv);
+      this.gOffset.lerp(new THREE.Vector3(
+        clamp(-acc.x * 0.00045 - this.angVel.y * 0.04, -0.055, 0.055),
+        clamp(-acc.y * 0.00045 - this.angVel.x * 0.04, -0.055, 0.055),
+        clamp(acc.z * 0.00035 + (this.boostTimer > 0 ? 0.045 : 0), -0.04, 0.07)
+      ), 1 - Math.exp(-7 * dt));
+    }
+    boost(audio, info) {
+      if (this.supercruise || this.fsdState === 'WITCHSPACE') return;
+      if (this.landingGear) { info('BOOST FAILED // LANDING GEAR DEPLOYED', 'warn'); audio.beep(240, 0.14, 0.2); return; }
+      if (this.boostCooldown > 0 || this.cap.eng < SPEC.boostCapCost) { audio.beep(220, 0.1, 0.15); return; }
+      this.cap.eng -= SPEC.boostCapCost; this.boostTimer = SPEC.boostDuration; this.boostCooldown = SPEC.boostCooldown;
+      this.heat += 9; audio.roar();
+    }
+    toggleFSD(forceSC, curSys, jumpSys, audio, info) {
+      if (this.fsdState === 'WITCHSPACE' || this.fsdState === 'COUNTDOWN') return;
+      if (this.fsdState !== 'IDLE') { this.fsdState = 'IDLE'; this.fsdCharge = 0; this.jumpDest = null; info('FSD CHARGE CANCELLED', ''); audio.beep(400, 0.08, 0.15); return; }
+      const wantJump = !forceSC && jumpSys && jumpSys.id !== curSys.id;
+      if (!wantJump && this.supercruise) {
+        this.supercruise = false;
+        const f = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quat);
+        this.vel.set(f.x * 110, f.y * 110, f.z * 110); this.throttle = 0.5;
+        audio.beep(520, 0.18, 0.22); audio.speak('Disengaging supercruise'); info('DROPPED TO NORMAL SPACE', 'cyan'); return;
+      }
+      if (this.massLocked) { info('FSD INHIBITED // MASS LOCKED', 'warn'); audio.speak('Frame shift drive inhibited by mass lock'); return; }
+      if (this.landingGear) { info('RETRACT LANDING GEAR TO ENGAGE FSD', 'warn'); audio.speak('Retract landing gear'); return; }
+      if (wantJump) {
+        const d = distLy(curSys, jumpSys), fc = calcJumpFuel(d);
+        if (d > SPEC.maxJumpRange) { info(`EXCEEDS MAX RANGE (${SPEC.maxJumpRange.toFixed(2)} LY) — PLOT ROUTE IN [B]`, 'warn'); audio.speak('Jump exceeds drive range'); return; }
+        if (this.fuel < fc) { info(`INSUFFICIENT FUEL (${fc.toFixed(2)} T) — SCOOP STAR OR REFUEL [U]`, 'warn'); audio.speak('Jump exceeds fuel limit'); return; }
+        this.jumpDest = jumpSys; this.fsdState = 'CHARGING_JUMP'; this.fsdCharge = 0;
+        audio.speak(`Frame shift drive charging. Destination ${jumpSys.name}`);
+        info(`HYPERSPACE CHARGING // ${jumpSys.name} (${d.toFixed(2)} LY)`, 'cyan');
+      } else {
+        this.fsdState = 'CHARGING_SC'; this.fsdCharge = 0;
+        audio.speak('Frame shift drive charging'); info('SUPERCRUISE CHARGING', 'cyan');
+      }
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     08. AMBER HUD RENDERER (LOCAL TARGETS + HYPERSPACE STAR RETICLE + SCOOP)
+     ------------------------------------------------------------------------- */
+  class HUD {
+    constructor(canvas) {
+      this.canvas = canvas; this.ctx = canvas.getContext('2d');
+      this.ranges = [1500, 3000, 6000, 12000, 25000]; this.rIdx = 2; this.range = 6000;
+      this.resize();
+    }
+    resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.w = window.innerWidth; this.h = window.innerHeight;
+      this.canvas.width = this.w * dpr; this.canvas.height = this.h * dpr;
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    zoom(d) { this.rIdx = clamp(this.rIdx + d, 0, this.ranges.length - 1); this.range = this.ranges[this.rIdx]; }
+    render(ship, sys, target, jumpSys, routeLen, cam, stick) {
+      const ctx = this.ctx, W = this.w, H = this.h, cx = W * 0.5, cy = H * 0.5;
+      ctx.clearRect(0, 0, W, H);
+      ctx.save(); ctx.translate(-ship.gOffset.x * 250, ship.gOffset.y * 250);
+
+      if (ship.fsdState === 'WITCHSPACE') {
+        ctx.fillStyle = 'rgba(56,217,255,0.82)'; ctx.font = 'bold 13px Consolas,monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`HYPERSPACE CONDUIT // ${ship.jumpDest?.name || ''}`, cx, H - 56);
+        ctx.restore(); return;
+      }
+
+      // Local Bracket
+      if (target && !target.isStarSystem) {
+        const rel = target.pos.sub(ship.pos), d = rel.length();
+        const p = new THREE.Vector3(rel.x, rel.y, rel.z);
+        if (d > CONST.LOCAL_RADIUS) p.multiplyScalar((CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP) / d);
+        const v = p.project(cam);
+        if (v.z <= 1) {
+          const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H, s = 22;
+          if (sx > -40 && sx < W + 40 && sy > -40 && sy < H + 40) {
+            ctx.strokeStyle = '#ff9933'; ctx.lineWidth = 1.6; ctx.beginPath();
+            ctx.moveTo(sx - s, sy - s + 8); ctx.lineTo(sx - s, sy - s); ctx.lineTo(sx - s + 8, sy - s);
+            ctx.moveTo(sx + s - 8, sy - s); ctx.lineTo(sx + s, sy - s); ctx.lineTo(sx + s, sy - s + 8);
+            ctx.moveTo(sx - s, sy + s - 8); ctx.lineTo(sx - s, sy + s); ctx.lineTo(sx - s + 8, sy + s);
+            ctx.moveTo(sx + s - 8, sy + s); ctx.lineTo(sx + s, sy + s); ctx.lineTo(sx + s, sy + s - 8);
+            ctx.stroke();
+            ctx.fillStyle = '#ffaa44'; ctx.font = '11px Consolas,monospace'; ctx.textAlign = 'center';
+            ctx.fillText(target.name, sx, sy - s - 8); ctx.fillText(fmtDist(d), sx, sy + s + 15);
+          }
+        }
+      }
+
+      // Locked Hyperspace Star Marker
+      if (jumpSys && jumpSys.id !== sys.data.id) {
+        const dir = ship.jumpDir(sys.data, jumpSys);
+        const v = dir.clone().multiplyScalar(200000).project(cam);
+        if (v.z <= 1) {
+          const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+          if (sx > -50 && sx < W + 50 && sy > -50 && sy < H + 50) {
+            ctx.save(); ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.6; ctx.setLineDash([5, 4]);
+            ctx.beginPath(); ctx.arc(sx, sy, 22, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+            ctx.beginPath(); ctx.arc(sx, sy, 4, 0, Math.PI * 2); ctx.stroke();
+            ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas,monospace'; ctx.textAlign = 'center';
+            ctx.fillText(`◈ ${jumpSys.name}`, sx, sy - 28);
+            ctx.font = '10px Consolas,monospace'; ctx.fillText(`${distLy(sys.data, jumpSys).toFixed(2)} LY`, sx, sy + 36);
+            ctx.restore();
+          }
+        }
+      }
+
+      // Reticle, Stick, FSD & Scoop Bars
+      ctx.fillStyle = '#ffaa44'; ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+      ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(cx, cy, 18, 0, Math.PI * 2); ctx.stroke();
+      const mx = stick.x * 60, my = stick.y * 60;
+      if (Math.hypot(mx, my) > 3) {
+        ctx.strokeStyle = '#ffaa44'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + mx, cy + my); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx + mx, cy + my, 3.2, 0, Math.PI * 2); ctx.fill();
+      }
+      if (ship.fsdState === 'CHARGING_SC' || ship.fsdState === 'CHARGING_JUMP' || ship.fsdState === 'ALIGN_WAIT') {
+        ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 105, cy + 56, 210, 8);
+        ctx.fillStyle = '#38d9ff'; ctx.fillRect(cx - 104, cy + 57, 208 * ship.fsdCharge, 6);
+      }
+      if (ship.scooping) {
+        ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas,monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`FUEL SCOOPING  ${(ship.scoopRate * 1000).toFixed(0)} KG/S`, cx, cy - 72);
+        ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 100, cy - 64, 200, 10);
+        ctx.fillRect(cx - 99, cy - 63, 198 * (ship.fuel / SPEC.maxFuel), 8);
+      }
+
+      // Speed & Heat Arcs
+      const r = 135, span = 0.52;
+      ctx.strokeStyle = 'rgba(255,113,0,0.25)'; ctx.lineWidth = 8;
+      ctx.beginPath(); ctx.arc(cx, cy, r, -span, span); ctx.stroke();
+      ctx.strokeStyle = ship.inBlueZone ? '#38d9ff' : 'rgba(56,217,255,0.45)'; ctx.lineWidth = 10;
+      ctx.beginPath(); ctx.arc(cx, cy, r, span - 1.28 * span, span - 0.72 * span); ctx.stroke();
+      const spd = ship.vel.length(), sr = clamp(spd / Math.max(1, ship.currentMaxSpeed), 0, 1);
+      ctx.strokeStyle = ship.boostTimer > 0 ? '#38d9ff' : '#ff8811'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(cx, cy, r - 8, span - sr * span * 2, span); ctx.stroke();
+      const ta = span - clamp(Math.max(0, ship.throttle), 0, 1) * span * 2;
+      ctx.fillStyle = '#ffbb55'; ctx.beginPath(); ctx.arc(cx + Math.cos(ta) * (r + 10), cy + Math.sin(ta) * (r + 10), 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 13px Consolas,monospace'; ctx.textAlign = 'left';
+      ctx.fillText(fmtSpd(spd, ship.supercruise), cx + r + 18, cy + 4);
+      ctx.font = '10px Consolas,monospace'; ctx.fillStyle = 'rgba(255,150,50,0.85)';
+      ctx.fillText(`THR ${Math.round(ship.throttle * 100)}%`, cx + r + 18, cy + 19);
+
+      ctx.strokeStyle = 'rgba(255,113,0,0.25)'; ctx.lineWidth = 8;
+      ctx.beginPath(); ctx.arc(cx, cy, r, Math.PI - span, Math.PI + span); ctx.stroke();
+      ctx.strokeStyle = ship.heat > 80 ? '#ff2e2e' : (ship.silentRunning ? '#38d9ff' : '#ff7100'); ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.arc(cx, cy, r, Math.PI - span, (Math.PI - span) + clamp(ship.heat / 100, 0, 1) * span * 2); ctx.stroke();
+      ctx.fillStyle = ship.heat > 80 ? '#ff2e2e' : '#ffaa44'; ctx.font = 'bold 13px Consolas,monospace'; ctx.textAlign = 'right';
+      ctx.fillText(`${Math.round(ship.heat)}%`, cx - r - 18, cy + 4);
+      ctx.font = '10px Consolas,monospace'; ctx.fillText(ship.silentRunning ? 'SILENT' : 'HEAT', cx - r - 18, cy + 19);
+
+      // 3D Radar
+      const rx = cx, ry = H - 122, radX = 138, radY = 56;
+      const g = ctx.createRadialGradient(rx, ry, 5, rx, ry, radX);
+      g.addColorStop(0, 'rgba(255,113,0,0.16)'); g.addColorStop(1, 'rgba(255,113,0,0.02)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(rx, ry, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,113,0,0.42)'; ctx.lineWidth = 1;
+      [0.33, 0.66, 1].forEach(s => { ctx.beginPath(); ctx.ellipse(rx, ry, radX * s, radY * s, 0, 0, Math.PI * 2); ctx.stroke(); });
+      ctx.strokeStyle = 'rgba(255,150,50,0.45)'; ctx.beginPath();
+      ctx.moveTo(rx, ry); ctx.lineTo(rx - radX * 0.42, ry - radY * 0.9);
+      ctx.moveTo(rx, ry); ctx.lineTo(rx + radX * 0.42, ry - radY * 0.9); ctx.stroke();
+      ctx.fillStyle = '#ffbb55'; ctx.beginPath(); ctx.moveTo(rx, ry - 5); ctx.lineTo(rx - 4, ry + 3); ctx.lineTo(rx + 4, ry + 3); ctx.closePath(); ctx.fill();
+
+      const invQ = ship.quat.clone().invert();
+      for (const e of sys.entities) {
+        if (!e.radarVisible) continue;
+        const rel = e.pos.sub(ship.pos); if (rel.length() > this.range) continue;
+        const loc = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(invQ);
+        const px = rx + (loc.x / this.range) * radX, py = ry + (loc.z / this.range) * radY;
+        const by = py - clamp((loc.y / this.range) * 75, -52, 52);
+        const lk = target && !target.isStarSystem && target.id === e.id;
+        ctx.strokeStyle = e.radarColor; ctx.fillStyle = e.radarColor; ctx.lineWidth = lk ? 1.8 : 1.1;
+        ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, by); ctx.stroke();
+        ctx.fillRect(px - 1.5, py - 1, 3, 2);
+        const sz = e.type === 'STATION' ? 5 : 3.5; ctx.fillRect(px - sz, by - sz, sz * 2, sz * 2);
+        if (lk) { ctx.strokeStyle = '#fff'; ctx.strokeRect(px - sz - 3, by - sz - 3, (sz + 3) * 2, (sz + 3) * 2); }
+      }
+      ctx.fillStyle = 'rgba(255,145,50,0.78)'; ctx.font = '10px Consolas,monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`SENSORS: ${(this.range / 1000).toFixed(1)} KM`, rx, ry + radY + 15);
+
+      // Spherical Nav Compass
+      const ncx = rx - 185, ncy = ry - 58, ncr = 24;
+      ctx.strokeStyle = 'rgba(255,113,0,0.55)'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.arc(ncx, ncy, ncr, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,113,0,0.25)'; ctx.beginPath(); ctx.moveTo(ncx - ncr, ncy); ctx.lineTo(ncx + ncr, ncy); ctx.moveTo(ncx, ncy - ncr); ctx.lineTo(ncx, ncy + ncr); ctx.stroke();
+      if (target) {
+        const dir = target.isStarSystem ? ship.jumpDir(sys.data, target.systemData) : new THREE.Vector3(target.pos.x - ship.pos.x, target.pos.y - ship.pos.y, target.pos.z - ship.pos.z).normalize();
+        dir.applyQuaternion(invQ);
+        ctx.strokeStyle = '#38d9ff'; ctx.fillStyle = '#38d9ff'; ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(ncx + clamp(dir.x, -1, 1) * (ncr - 4), ncy + clamp(-dir.y, -1, 1) * (ncr - 4), 4, 0, Math.PI * 2);
+        if (dir.z < 0) ctx.fill(); else ctx.stroke();
+      }
+
+      // Target Box (Bottom-Left)
+      const tx = rx - 385, ty = ry - 26;
+      ctx.strokeStyle = 'rgba(255,113,0,0.35)'; ctx.strokeRect(tx, ty, 185, 80);
+      ctx.fillStyle = 'rgba(20,9,2,0.58)'; ctx.fillRect(tx, ty, 185, 80);
+      ctx.font = 'bold 11px Consolas,monospace'; ctx.textAlign = 'left';
+      if (!target) {
+        ctx.fillStyle = '#ffaa44'; ctx.fillText('NO TARGET LOCKED', tx + 10, ty + 24);
+        ctx.font = '10px Consolas,monospace'; ctx.fillStyle = 'rgba(255,140,50,0.75)';
+        ctx.fillText('[1] NAV PANEL', tx + 10, ty + 44); ctx.fillText('[B] 3D GALAXY MAP', tx + 10, ty + 60);
+      } else if (target.isStarSystem) {
+        const s = target.systemData, d = distLy(sys.data, s), sp = STAR_CLASSES[s.starClass];
+        ctx.fillStyle = '#38d9ff'; ctx.fillText(`◈ ${s.name.slice(0, 19)}`, tx + 10, ty + 19);
+        ctx.font = '10px Consolas,monospace'; ctx.fillStyle = '#ffaa44';
+        ctx.fillText(`CLASS ${s.starClass} // ${sp.scoop ? 'FUEL STAR' : 'UNSCOOP'}`, tx + 10, ty + 35);
+        ctx.fillText(`DIST: ${d.toFixed(2)} LY (${calcJumpFuel(d).toFixed(2)}T)`, tx + 10, ty + 51);
+        ctx.fillStyle = routeLen > 0 ? '#38ff7a' : '#38d9ff';
+        ctx.fillText(routeLen > 0 ? `ROUTE HOPS LEFT: ${routeLen}` : 'PRESS [J] TO HYPERJUMP', tx + 10, ty + 67);
+      } else {
+        const d = ship.pos.distTo(target.pos);
+        ctx.fillStyle = '#ffaa44'; ctx.fillText(target.name.slice(0, 22), tx + 10, ty + 19);
+        ctx.font = '10px Consolas,monospace'; ctx.fillStyle = '#38d9ff'; ctx.fillText(`TYPE: ${target.type}`, tx + 10, ty + 35);
+        ctx.fillStyle = '#ff9933'; ctx.fillText(`DIST: ${fmtDist(d)}`, tx + 10, ty + 51);
+        const eta = d / Math.max(1, spd);
+        ctx.fillText(`ETA : ${eta < 3600 ? `${Math.floor(eta / 60)}:${String(Math.floor(eta % 60)).padStart(2, '0')}` : '>1 HR'}`, tx + 10, ty + 67);
+      }
+
+      // Shields & PIPs (Bottom-Right)
+      const ox = rx + 195, oy = ry - 36, sx = ox + 38, sy = oy + 32;
+      for (let i = 0; i < 3; i++) {
+        ctx.strokeStyle = ship.shieldsOnline && ship.shields > i * 33 ? '#38d9ff' : 'rgba(56,217,255,0.14)'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(sx, sy, 14 + i * 6, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.strokeStyle = '#ffaa44'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(sx, sy - 9); ctx.lineTo(sx - 9, sy + 7); ctx.lineTo(sx + 9, sy + 7); ctx.closePath(); ctx.stroke();
+      ctx.fillStyle = '#ffaa44'; ctx.font = '10px Consolas,monospace'; ctx.textAlign = 'center'; ctx.fillText(`HULL ${Math.round(ship.hull)}%`, sx, sy + 42);
+
+      [{ k: 'sys', l: 'SYS' }, { k: 'eng', l: 'ENG' }, { k: 'wep', l: 'WEP' }].forEach((c, idx) => {
+        const bx = ox + 92 + idx * 34, ch = 42;
+        ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.strokeRect(bx, oy, 22, ch);
+        const fh = (ship.cap[c.k] / 100) * (ch - 2); ctx.fillStyle = '#ff8811'; ctx.fillRect(bx + 1, oy + ch - 1 - fh, 20, fh);
+        const pv = ship.pips[c.k];
+        for (let p = 0; p < 4; p++) {
+          const py = oy + ch + 6 + (3 - p) * 6;
+          ctx.strokeStyle = 'rgba(255,113,0,0.5)'; ctx.strokeRect(bx + 2, py, 18, 4);
+          if (pv >= p + 1) { ctx.fillStyle = '#ffbb55'; ctx.fillRect(bx + 2, py, 18, 4); }
+          else if (pv >= p + 0.5) { ctx.fillStyle = '#ff8811'; ctx.fillRect(bx + 2, py, 9, 4); }
+        }
+        ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 10px Consolas,monospace'; ctx.textAlign = 'center'; ctx.fillText(c.l, bx + 11, oy + ch + 40);
+      });
+
+      // Fuel & Status Lamps (Far Bottom-Right)
+      const lx = W - 188, ly = H - 148;
+      ctx.fillStyle = ship.fuel < 0.45 ? '#ff2e2e' : '#ffaa44'; ctx.font = '10px Consolas,monospace'; ctx.textAlign = 'left';
+      ctx.fillText(`FUEL ${ship.fuel.toFixed(2)} / ${SPEC.maxFuel.toFixed(1)} T`, lx, ly);
+      ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.strokeRect(lx, ly + 5, 148, 7);
+      ctx.fillStyle = ship.fuel < 0.45 ? '#ff2e2e' : (ship.scooping ? '#38d9ff' : '#ff8811');
+      ctx.fillRect(lx + 1, ly + 6, 146 * clamp(ship.fuel / SPEC.maxFuel, 0, 1), 5);
+      const nearSt = sys.station && ship.pos.distTo(sys.station.pos) < 3500;
+      [
+        { l: nearSt ? 'STATION [U] REFUEL' : 'MASS LOCKED', on: nearSt || ship.massLocked, c: nearSt ? '#38ff7a' : '#38d9ff' },
+        { l: 'LANDING GEAR', on: ship.landingGear, c: '#38d9ff' },
+        { l: 'FLIGHT ASSIST', on: ship.flightAssist, c: '#ff9933' },
+        { l: 'SUPERCRUISE', on: ship.supercruise, c: '#38d9ff' },
+        { l: 'SILENT RUN', on: ship.silentRunning, c: '#ff2e2e' }
+      ].forEach((b, i) => {
+        const by = ly + 22 + i * 16;
+        ctx.fillStyle = b.on ? b.c : 'rgba(255,113,0,0.14)'; ctx.fillRect(lx, by, 9, 9);
+        ctx.fillStyle = b.on ? b.c : 'rgba(255,113,0,0.35)'; ctx.fillText(b.l, lx + 15, by + 8);
+      });
+      ctx.restore();
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     09. INTERACTIVE 3D GALAXY MAP CONTROLLER (USES POINTER EVENTS — PATCH 1.1 SAFE)
+     ------------------------------------------------------------------------- */
+  class GalaxyMap {
+    constructor(systems, cb) {
+      this.systems = systems; this.cb = cb; this.isOpen = false; this.sel = systems[0];
+      this.canvas = document.getElementById('p2-gmap-canvas');
+      this.lCanvas = document.getElementById('p2-gmap-labels');
+      this.lctx = this.lCanvas.getContext('2d');
+      this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true });
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.scene = new THREE.Scene();
+      this.camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.1, 400);
+
+      this.target = new THREE.Vector3(); this.desTarget = new THREE.Vector3();
+      this.yaw = 0.62; this.pitch = 0.48; this.dist = 24;
+      this.drag = null; this.last = { x: 0, y: 0 }; this.down = { x: 0, y: 0 }; this.pan = {};
+
+      this.build(); this.bind(); this.resize();
+    }
+    build() {
+      this.scene.add(new THREE.GridHelper(60, 12, 0x773608, 0x2b1607));
+      this.stars = [];
+      const stalks = [], dGeo = new THREE.RingGeometry(0.08, 0.16, 12);
+      const dMat = new THREE.MeshBasicMaterial({ color: 0xff7100, side: THREE.DoubleSide, transparent: true, opacity: 0.45 });
+
+      this.systems.forEach(s => {
+        const sp = STAR_CLASSES[s.starClass] || STAR_CLASSES.G;
+        const g = new THREE.Group(); g.position.set(s.coords.x, s.coords.y, s.coords.z);
+        g.add(new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 12), new THREE.MeshBasicMaterial({ color: sp.color })));
+        g.add(new THREE.Mesh(new THREE.SphereGeometry(0.55, 10, 10), new THREE.MeshBasicMaterial({
+          color: sp.color, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false
+        })));
+        this.scene.add(g); this.stars.push({ sys: s, group: g });
+        stalks.push(s.coords.x, s.coords.y, s.coords.z, s.coords.x, 0, s.coords.z);
+        const ft = new THREE.Mesh(dGeo, dMat); ft.rotation.x = -Math.PI / 2; ft.position.set(s.coords.x, 0.01, s.coords.z);
+        this.scene.add(ft);
+      });
+      const sg = new THREE.BufferGeometry(); sg.setAttribute('position', new THREE.Float32BufferAttribute(stalks, 3));
+      this.scene.add(new THREE.LineSegments(sg, new THREE.LineBasicMaterial({ color: 0xff7100, transparent: true, opacity: 0.28 })));
+
+      this.webGeo = new THREE.BufferGeometry();
+      this.scene.add(new THREE.LineSegments(this.webGeo, new THREE.LineBasicMaterial({ color: 0x38d9ff, transparent: true, opacity: 0.24 })));
+
+      this.rSolidGeo = new THREE.BufferGeometry();
+      this.scene.add(new THREE.LineSegments(this.rSolidGeo, new THREE.LineBasicMaterial({ color: 0xffaa33 })));
+      this.rDashGeo = new THREE.BufferGeometry();
+      this.rDashLine = new THREE.LineSegments(this.rDashGeo, new THREE.LineDashedMaterial({ color: 0xff4444, dashSize: 0.45, gapSize: 0.3 }));
+      this.scene.add(this.rDashLine);
+
+      this.selRing = new THREE.Mesh(new THREE.RingGeometry(0.62, 0.74, 24), new THREE.MeshBasicMaterial({ color: 0xffaa44, side: THREE.DoubleSide }));
+      this.curRing = new THREE.Mesh(new THREE.RingGeometry(0.76, 0.88, 24), new THREE.MeshBasicMaterial({ color: 0x38d9ff, side: THREE.DoubleSide }));
+      this.scene.add(this.selRing, this.curRing);
+    }
+    bind() {
+      const search = document.getElementById('p2-gmap-search');
+      search.addEventListener('input', () => this.refreshList(search.value));
+      document.getElementById('p2-btn-lock').onclick = () => { this.cb.onLock(this.sel); this.refreshInsp(); };
+      document.getElementById('p2-btn-plot').onclick = () => { this.cb.onPlot(this.sel); this.rebuildRoute(); this.refreshInsp(); };
+      document.getElementById('p2-btn-clear').onclick = () => { this.cb.onClear(); this.rebuildRoute(); this.refreshInsp(); };
+      document.getElementById('p2-btn-center').onclick = () => this.select(this.cb.curSys());
+      document.getElementById('p2-btn-close').onclick = () => this.close();
+
+      this.canvas.addEventListener('contextmenu', e => e.preventDefault());
+      this.canvas.addEventListener('pointerdown', e => {
+        this.down = { x: e.clientX, y: e.clientY }; this.last = { x: e.clientX, y: e.clientY };
+        this.drag = e.button === 2 ? 'pan' : 'orbit';
+        this.canvas.setPointerCapture?.(e.pointerId);
+      });
+      this.canvas.addEventListener('pointermove', e => {
+        if (!this.isOpen || !this.drag) return;
+        const dx = e.clientX - this.last.x, dy = e.clientY - this.last.y;
+        this.last = { x: e.clientX, y: e.clientY };
+        if (this.drag === 'orbit') { this.yaw -= dx * 0.006; this.pitch = clamp(this.pitch + dy * 0.006, -1.25, 1.35); }
+        else {
+          const r = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+          const f = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+          const ps = this.dist * 0.0022;
+          this.desTarget.addScaledVector(r, -dx * ps); this.desTarget.addScaledVector(f, dy * ps);
+        }
+      });
+      this.canvas.addEventListener('pointerup', e => {
+        if (!this.isOpen) return;
+        if (this.drag === 'orbit' && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) < 5) this.pick(e.clientX, e.clientY);
+        this.drag = null;
+      });
+      this.canvas.addEventListener('wheel', e => {
+        if (!this.isOpen) return; e.preventDefault();
+        this.dist = clamp(this.dist * (e.deltaY > 0 ? 1.12 : 0.89), 6, 75);
+      }, { passive: false });
+      window.addEventListener('keydown', e => { if (this.isOpen) this.pan[e.code] = true; });
+      window.addEventListener('keyup', e => { this.pan[e.code] = false; });
+    }
+    pick(mx, my) {
+      const W = window.innerWidth, H = window.innerHeight;
+      let best = null, bd = 26;
+      for (const it of this.stars) {
+        const v = it.group.position.clone().project(this.camera); if (v.z > 1) continue;
+        const d = Math.hypot((v.x * 0.5 + 0.5) * W - mx, (-v.y * 0.5 + 0.5) * H - my);
+        if (d < bd) { bd = d; best = it.sys; }
+      }
+      if (best) this.select(best);
+    }
+    select(sys) {
+      this.sel = sys; this.desTarget.set(sys.coords.x, sys.coords.y, sys.coords.z);
+      const verts = [];
+      for (const o of this.systems) {
+        if (o.id !== sys.id && distLy(sys, o) <= SPEC.maxJumpRange) {
+          verts.push(sys.coords.x, sys.coords.y, sys.coords.z, o.coords.x, o.coords.y, o.coords.z);
+        }
+      }
+      this.webGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      this.refreshInsp(); this.refreshList(document.getElementById('p2-gmap-search').value); this.cb.click();
+    }
+    rebuildRoute() {
+      const route = this.cb.route(), cur = this.cb.curSys();
+      let prev = cur, fuel = this.cb.fuel();
+      const sol = [], dsh = [];
+      if (route?.length) {
+        for (const h of route) {
+          const c = calcJumpFuel(distLy(prev, h));
+          (fuel >= c ? sol : dsh).push(prev.coords.x, prev.coords.y, prev.coords.z, h.coords.x, h.coords.y, h.coords.z);
+          fuel = Math.max(0, fuel - c); prev = h;
+        }
+      }
+      this.rSolidGeo.setAttribute('position', new THREE.Float32BufferAttribute(sol, 3));
+      this.rDashGeo.setAttribute('position', new THREE.Float32BufferAttribute(dsh, 3));
+      this.rDashLine.computeLineDistances();
+    }
+    refreshList(q = '') {
+      const cur = this.cb.curSys(), el = document.getElementById('p2-gmap-list'), u = q.trim().toUpperCase();
+      el.innerHTML = '';
+      this.systems.filter(s => !u || s.name.includes(u) || s.economy.toUpperCase().includes(u))
+        .sort((a, b) => distLy(cur, a) - distLy(cur, b))
+        .forEach(s => {
+          const d = distLy(cur, s), sp = STAR_CLASSES[s.starClass];
+          const div = document.createElement('div');
+          div.className = 'p2-gi' + (s.id === this.sel.id ? ' active' : '') + (s.id === cur.id ? ' current' : '');
+          div.innerHTML = `<div><div style="color:${sp.hex}">${s.name}</div><span class="tag">CLASS ${s.starClass} • ${s.economy.toUpperCase()}</span></div><div>${d === 0 ? 'HERE' : d.toFixed(1) + ' LY'}</div>`;
+          div.onclick = () => this.select(s); el.appendChild(div);
+        });
+    }
+    refreshInsp() {
+      const s = this.sel, cur = this.cb.curSys(), sp = STAR_CLASSES[s.starClass], d = distLy(cur, s), rt = this.cb.route();
+      document.getElementById('p2-gmap-meta').textContent = `MAX JUMP: ${SPEC.maxJumpRange.toFixed(2)} LY  |  FUEL: ${this.cb.fuel().toFixed(2)} / ${SPEC.maxFuel.toFixed(2)} T`;
+      document.getElementById('p2-gi-name').textContent = s.name;
+      document.getElementById('p2-gi-class').textContent = `${sp.label} // ${sp.scoop ? 'FUEL SCOOPABLE' : 'UNSCOOPABLE'}`;
+      document.getElementById('p2-gi-dist').textContent = d === 0 ? 'CURRENT SYSTEM' : `${d.toFixed(2)} LY`;
+      document.getElementById('p2-gi-coords').textContent = `${s.coords.x.toFixed(1)} / ${s.coords.y.toFixed(1)} / ${s.coords.z.toFixed(1)}`;
+      document.getElementById('p2-gi-econ').textContent = s.economy.toUpperCase();
+      document.getElementById('p2-gi-sec').textContent = s.security.toUpperCase();
+      document.getElementById('p2-gi-port').textContent = s.stationName || 'NONE (UNINHABITED)';
+      document.getElementById('p2-gi-fuel').textContent = d === 0 ? '—' : (d > SPEC.maxJumpRange ? 'MULTI-HOP REQ.' : `${calcJumpFuel(d).toFixed(2)} T`);
+      document.getElementById('p2-route-box').textContent = rt?.length
+        ? `ACTIVE ROUTE (${rt.length} ${rt.length === 1 ? 'JUMP' : 'JUMPS'}): ${rt.map(x => x.name).join(' → ')}`
+        : (d > SPEC.maxJumpRange ? 'BEYOND SINGLE-JUMP RANGE. CLICK [PLOT ROUTE] FOR MULTI-HOP PATH.' : 'CLICK [LOCK TARGET] OR [PLOT ROUTE], THEN PRESS [J] IN COCKPIT.');
+    }
+    open() {
+      if (this.isOpen) return;
+      this.isOpen = true; gmapOverlay.classList.add('open');
+      this.sel = this.cb.jumpTarget() || this.cb.curSys();
+      this.desTarget.set(this.sel.coords.x, this.sel.coords.y, this.sel.coords.z); this.target.copy(this.desTarget);
+      this.select(this.sel); this.rebuildRoute(); this.resize(); this.cb.onToggle(true);
+    }
+    close() {
+      if (!this.isOpen) return;
+      this.isOpen = false; gmapOverlay.classList.remove('open');
+      this.drag = null; this.pan = {}; document.getElementById('p2-gmap-search').blur(); this.cb.onToggle(false);
+    }
+    resize() {
+      const W = window.innerWidth, H = window.innerHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.renderer.setSize(W, H); this.camera.aspect = W / H; this.camera.updateProjectionMatrix();
+      this.lCanvas.width = W * dpr; this.lCanvas.height = H * dpr; this.lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    render(dt) {
+      if (!this.isOpen) return;
+      if (document.activeElement !== document.getElementById('p2-gmap-search')) {
+        const ps = this.dist * 0.75 * dt;
+        const r = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+        const f = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+        if (this.pan['KeyW']) this.desTarget.addScaledVector(f, ps);
+        if (this.pan['KeyS']) this.desTarget.addScaledVector(f, -ps);
+        if (this.pan['KeyD']) this.desTarget.addScaledVector(r, ps);
+        if (this.pan['KeyA']) this.desTarget.addScaledVector(r, -ps);
+      }
+      this.target.lerp(this.desTarget, 1 - Math.exp(-8 * dt));
+      this.camera.position.set(
+        this.target.x + Math.sin(this.yaw) * Math.cos(this.pitch) * this.dist,
+        this.target.y + Math.sin(this.pitch) * this.dist,
+        this.target.z + Math.cos(this.yaw) * Math.cos(this.pitch) * this.dist
+      );
+      this.camera.lookAt(this.target);
+      const cur = this.cb.curSys();
+      this.selRing.position.set(this.sel.coords.x, this.sel.coords.y, this.sel.coords.z); this.selRing.lookAt(this.camera.position);
+      this.curRing.position.set(cur.coords.x, cur.coords.y, cur.coords.z); this.curRing.lookAt(this.camera.position);
+      this.renderer.render(this.scene, this.camera);
+
+      const W = window.innerWidth, H = window.innerHeight, ctx = this.lctx;
+      ctx.clearRect(0, 0, W, H); ctx.font = '10px Consolas,monospace'; ctx.textAlign = 'center';
+      const rIds = new Set((this.cb.route() || []).map(x => x.id));
+      for (const it of this.stars) {
+        const imp = it.sys.id === cur.id || it.sys.id === this.sel.id || rIds.has(it.sys.id);
+        if (it.group.position.distanceTo(this.camera.position) > 36 && !imp) continue;
+        const v = it.group.position.clone().project(this.camera); if (v.z > 1) continue;
+        const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+        if (sx < 260 || sx > W - 325 || sy < 50 || sy > H - 40) continue;
+        ctx.fillStyle = it.sys.id === cur.id ? '#38d9ff' : (it.sys.id === this.sel.id ? '#fff' : 'rgba(255,185,110,0.85)');
+        ctx.fillText(it.sys.name, sx, sy - 14);
+      }
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     10. PHASE 2 FLIGHT RENDERER, SYSTEM LOADER & UNIFIED INPUT BRIDGE
+     ------------------------------------------------------------------------- */
+  const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.domElement.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:2;';
+  viewport.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene(); scene.background = new THREE.Color(0x020306);
+  const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.15, CONST.MAX_RENDER_DIST);
+  scene.add(camera);
+  const cockpit = Geo.cockpit(); camera.add(cockpit);
+  const wsFX = new WitchspaceFX(camera);
+  const worldGroup = new THREE.Group(); scene.add(worldGroup);
+
+  const starLight = new THREE.DirectionalLight(0xfff1dc, 2.2); scene.add(starLight);
+  scene.add(new THREE.AmbientLight(0x283044, 0.55));
+
+  // Infinite Skybox Stars
+  const sGeo = new THREE.BufferGeometry(), sPos = new Float32Array(3200 * 3), sCol = new Float32Array(3200 * 3), sRng = createPRNG('P2-SKY');
+  for (let i = 0; i < 3200; i++) {
+    const th = sRng() * Math.PI * 2, ph = Math.acos(2 * sRng() - 1), r = 240000;
+    sPos[i * 3] = r * Math.sin(ph) * Math.cos(th); sPos[i * 3 + 1] = r * Math.cos(ph); sPos[i * 3 + 2] = r * Math.sin(ph) * Math.sin(th);
+    const t = 0.7 + sRng() * 0.3; sCol[i * 3] = t; sCol[i * 3 + 1] = t * (0.88 + sRng() * 0.12); sCol[i * 3 + 2] = t * (0.8 + sRng() * 0.2);
+  }
+  sGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+  sGeo.setAttribute('color', new THREE.BufferAttribute(sCol, 3));
+  const skybox = new THREE.Points(sGeo, new THREE.PointsMaterial({ size: 1.7, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.9 }));
+  scene.add(skybox);
+
+  // Wrapping 3D Space Dust
+  const DBOX = 160, DCNT = 400, dGeo = new THREE.BufferGeometry(), dPos = new Float32Array(DCNT * 3);
+  for (let i = 0; i < DCNT * 3; i++) dPos[i] = (Math.random() - 0.5) * DBOX;
+  dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+  const dust = new THREE.Points(dGeo, new THREE.PointsMaterial({ color: 0xaab8cc, size: 0.35, transparent: true, opacity: 0.55 }));
+  scene.add(dust);
+
+  const audio = new AudioEngine();
+  const galaxy = generateGalaxySector();
+  let system = buildStarSystem(galaxy[0], worldGroup);
+  starLight.color.setHex(system.starSpec.color);
+  hudSysName.textContent = `${system.name} SYSTEM // CLASS ${system.data.starClass}`;
+
+  const ship = new Ship(system.stationSpawn);
+  const hud = new HUD(hudCanvas);
+
+  let currentTarget = system.station;
+  let lockedJumpSys = null;
+  let activeRoute = [];
+  let navOpen = false;
+  let isPlaying = false;
+  const tickHooks = [];
+
+  const mkSysTarget = s => ({ isStarSystem: true, id: s.id, name: s.name, systemData: s });
+
+  function pushInfo(msg, cls = '') {
+    const div = document.createElement('div');
+    div.className = `info-line ${cls}`; div.textContent = msg;
+    infoPanel.prepend(div);
+    while (infoPanel.children.length > 6) infoPanel.lastChild.remove();
+    setTimeout(() => { div.style.opacity = '0'; setTimeout(() => div.remove(), 450); }, 4200);
+  }
+
+  function loadStarSystem(dest) {
+    while (worldGroup.children.length) { const c = worldGroup.children[0]; worldGroup.remove(c); disposeObj(c); }
+    ship.fuel = Math.max(0.05, ship.fuel - calcJumpFuel(distLy(system.data, dest)));
+    system = buildStarSystem(dest, worldGroup);
+    starLight.color.setHex(system.starSpec.color);
+    hudSysName.textContent = `${system.name} SYSTEM // CLASS ${dest.starClass}`;
+
+    ship.pos.set(0, 0, system.starSpec.radius * 3.85);
+    ship.quat.identity();
+    ship.supercruise = true; ship.flightAssist = true; ship.throttle = 0;
+    ship.vel.set(0, 0, -30000); ship.angVel.set(0, 0, 0);
+
+    if (activeRoute.length && activeRoute[0].id === dest.id) activeRoute.shift();
+    if (activeRoute.length) {
+      lockedJumpSys = activeRoute[0]; currentTarget = mkSysTarget(lockedJumpSys);
+      pushInfo(`NEXT ROUTE HOP LOCKED // ${lockedJumpSys.name}`, 'cyan');
+    } else {
+      lockedJumpSys = null; currentTarget = system.station || system.primaryStar;
+      if (system.station) pushInfo(`STATION IN SYSTEM // ${system.station.name}`, 'cyan');
+    }
+
+    wsFX.stop(); worldGroup.visible = true; skybox.visible = true; dust.visible = true;
+    camera.fov = 68; camera.updateProjectionMatrix();
+
+    flashOverlay.style.transition = 'none'; flashOverlay.style.opacity = '0.92';
+    origRAF(() => { flashOverlay.style.transition = 'opacity 0.75s ease-out'; flashOverlay.style.opacity = '0'; });
+
+    audio.roar(160, 26, 1.35, 0.44, 'triangle');
+    audio.speak(`Arrived in ${dest.name}`);
+    pushInfo(`ARRIVED // ${dest.name} (${system.starSpec.scoop ? 'FUEL STAR' : 'UNSCOOPABLE'})`, 'cyan');
+    if (navOpen) refreshNav();
+  }
+
+  function refreshNav() {
+    if (!navOpen) return;
+    const local = system.entities.filter(e => e.navVisible).sort((a, b) => ship.pos.distTo(a.pos) - ship.pos.distTo(b.pos));
+    const nearbyStars = galaxy
+      .filter(s => s.id !== system.data.id && distLy(system.data, s) <= SPEC.maxJumpRange)
+      .sort((a, b) => distLy(system.data, a) - distLy(system.data, b))
+      .slice(0, 7);
+
+    navCountEl.textContent = `${local.length} LOCAL / ${nearbyStars.length} JUMPS`;
+    navListEl.innerHTML = '';
+
+    const addRow = (title, sub, right, isLocked, extraCls, onClick) => {
+      const row = document.createElement('div');
+      row.className = `nav-row ${extraCls}` + (isLocked ? ' locked' : '');
+      row.innerHTML = `<div><div>${title}</div><span class="type">${sub}</span></div><div>${right}</div>`;
+      row.onclick = onClick; navListEl.appendChild(row);
+    };
+
+    local.forEach(e => addRow(e.name, e.type, fmtDist(ship.pos.distTo(e.pos)), currentTarget?.id === e.id, '', () => {
+      currentTarget = e; audio.beep(780, 0.06, 0.16); pushInfo(`TARGET LOCKED // ${e.name}`, 'cyan'); refreshNav();
+    }));
+
+    nearbyStars.forEach(s => {
+      const d = distLy(system.data, s);
+      addRow(`◈ ${s.name}`, `JUMP STAR • CLASS ${s.starClass} • ${s.economy.toUpperCase()}`, `${d.toFixed(2)} LY`, lockedJumpSys?.id === s.id, 'p2-star-row', () => {
+        lockedJumpSys = s; currentTarget = mkSysTarget(s);
+        audio.beep(880, 0.07, 0.16); pushInfo(`HYPERSPACE LOCK // ${s.name} (${d.toFixed(2)} LY)`, 'cyan'); refreshNav();
+      });
+    });
+  }
+
+  const gmap = new GalaxyMap(galaxy, {
+    curSys: () => system.data,
+    jumpTarget: () => lockedJumpSys,
+    route: () => activeRoute,
+    fuel: () => ship.fuel,
+    click: () => audio.beep(740, 0.04, 0.12),
+    onLock: (s) => {
+      if (s.id === system.data.id) { pushInfo('ALREADY IN THIS SYSTEM', 'warn'); return; }
+      activeRoute = []; lockedJumpSys = s; currentTarget = mkSysTarget(s);
+      audio.beep(880, 0.07, 0.16); pushInfo(`TARGET LOCKED // ${s.name}`, 'cyan');
+    },
+    onPlot: (s) => {
+      if (s.id === system.data.id) { pushInfo('ALREADY AT DESTINATION', 'warn'); return; }
+      const rt = plotRoute(galaxy, system.data.id, s.id, SPEC.maxJumpRange);
+      if (!rt || !rt.length) { pushInfo('ROUTE PLOTTING FAILED // OUT OF RANGE', 'warn'); audio.beep(260, 0.15, 0.2); return; }
+      activeRoute = rt; lockedJumpSys = rt[0]; currentTarget = mkSysTarget(lockedJumpSys);
+      audio.beep(960, 0.08, 0.18); audio.speak(`Route plotted. ${rt.length} ${rt.length === 1 ? 'jump' : 'jumps'}`);
+      pushInfo(`ROUTE PLOTTED (${rt.length} JUMPS) // NEXT: ${lockedJumpSys.name}`, 'cyan');
+    },
+    onClear: () => { activeRoute = []; lockedJumpSys = null; audio.beep(480, 0.06, 0.14); pushInfo('ROUTE CLEARED', ''); },
+    onToggle: (open) => {
+      audio.beep(open ? 700 : 520, 0.06, 0.14);
+      if (open && document.pointerLockElement && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (_) {}
+      }
+      if (!open && navOpen) refreshNav();
+    }
+  });
+
+  gmapHudBtn.onclick = () => { if (isPlaying) { if (gmap.isOpen) gmap.close(); else gmap.open(); } };
+
+  // Input State (seamlessly bridges Patch 1.1 if present, or runs standalone keyboard-first if not)
+  const keys = {};
+  const stick = { x: 0, y: 0 };
+  const standalone = { invertPitch: false, rightDrag: false, kbX: 0, kbY: 0, mX: 0, mY: 0 };
+  // Matches Phase 1 default when Patch 1.1 is present so Patch 1.1's initial KeyM flip puts us in Yaw-on-Arrows + Q/E-Roll
+  let mouseRollMode = HAS_PATCH_11;
+
+  // Capture click on btnLaunch BEFORE Phase 1's bubble listener so Phase 1 stays dormant!
+  btnLaunch.addEventListener('click', (e) => {
+    e.stopImmediatePropagation();
+    audio.init();
+    overlay.classList.add('hidden');
+    isPlaying = true;
+  }, true);
+
+  // If Patch 1.1 is in Relative Mouse mode and user clicks our canvas, forward lock to oldCanvas
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (!isPlaying || gmap.isOpen) return;
+    if (!HAS_PATCH_11 && e.button === 2) standalone.rightDrag = true;
+    if (HAS_PATCH_11 && e.button === 0 && !document.pointerLockElement && oldCanvas) {
+      oldCanvas.requestPointerLock?.();
+    }
+  });
+  window.addEventListener('pointerup', e => { if (e.button === 2) standalone.rightDrag = false; });
+  window.addEventListener('pointermove', e => {
+    if (HAS_PATCH_11 || !isPlaying || gmap.isOpen || !standalone.rightDrag) return;
+    const ps = standalone.invertPitch ? -1 : 1;
+    standalone.mX = clamp(standalone.mX + e.movementX * 0.006, -1, 1);
+    standalone.mY = clamp(standalone.mY + e.movementY * 0.006 * ps, -1, 1);
+  });
+
+  // Receive Patch 1.1's smoothed virtual stick events when Patch 1.1 is active
+  window.addEventListener('mousemove', (e) => {
+    if (!HAS_PATCH_11 || !e._elitePatch || !isPlaying || gmap.isOpen) return;
+    stick.x = clamp(e.movementX * 0.0022, -1, 1);
+    stick.y = clamp(e.movementY * 0.0022, -1, 1);
+  });
+
+  document.addEventListener('pointerlockchange', () => {
+    if (!document.pointerLockElement && isPlaying && !gmap.isOpen) {
+      isPlaying = false;
+      overlay.classList.remove('hidden');
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    // Allow Galaxy Map toggle anytime during play (except while typing in search box)
+    const typing = document.activeElement?.id === 'p2-gmap-search';
+    if (isPlaying && !typing && (e.code === 'KeyB' || e.code === 'F5')) {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (gmap.isOpen) gmap.close(); else gmap.open();
+      return;
+    }
+
+    if (!isPlaying || gmap.isOpen) return;
+
+    // Handle Patch 1.1's KeyC stick reset
+    if (HAS_PATCH_11 && e._elitePatch && e.code === 'KeyC') { stick.x = 0; stick.y = 0; return; }
+
+    keys[e.code] = true;
+    if (['Tab', 'Space', 'F5'].includes(e.code)) e.preventDefault();
+    if (e.repeat) return;
+
+    // Standalone keyboard-first shortcuts (when Patch 1.1 is NOT installed)
+    if (!HAS_PATCH_11) {
+      if (e.code === 'Escape') { isPlaying = false; overlay.classList.remove('hidden'); return; }
+      if (e.code === 'ShiftLeft') { ship.boost(audio, pushInfo); return; }
+      if (e.code === 'F1') { e.preventDefault(); if (ship.allocPip('sys')) audio.beep(820, 0.04, 0.12); return; }
+      if (e.code === 'F2') { e.preventDefault(); if (ship.allocPip('eng')) audio.beep(920, 0.04, 0.12); return; }
+      if (e.code === 'F3') { e.preventDefault(); if (ship.allocPip('wep')) audio.beep(1020, 0.04, 0.12); return; }
+      if (e.code === 'F4') { e.preventDefault(); ship.resetPips(); audio.beep(600, 0.06, 0.12); return; }
+      if (e.code === 'KeyP') { standalone.invertPitch = !standalone.invertPitch; pushInfo(standalone.invertPitch ? 'PITCH: INVERTED' : 'PITCH: NORMAL', 'cyan'); return; }
+      if (e.code === 'KeyY') { mouseRollMode = !mouseRollMode; pushInfo(mouseRollMode ? 'X-AXIS: ROLL' : 'X-AXIS: YAW (Q/E ROLL)', 'cyan'); return; }
+      if (e.code === 'KeyH') { hintBar.style.display = hintBar.style.display === 'none' ? 'block' : 'none'; return; }
+    }
+
+    switch (e.code) {
+      case 'Tab': ship.boost(audio, pushInfo); break;
+      case 'KeyZ':
+        if (ship.supercruise) pushInfo('FA-OFF UNAVAILABLE IN SUPERCRUISE', 'warn');
+        else {
+          ship.flightAssist = !ship.flightAssist;
+          audio.beep(ship.flightAssist ? 740 : 480, 0.08, 0.16);
+          audio.speak(ship.flightAssist ? 'Flight assist on' : 'Flight assist off');
+          pushInfo(ship.flightAssist ? 'FLIGHT ASSIST ON' : 'FLIGHT ASSIST OFF', ship.flightAssist ? '' : 'warn');
+        }
+        break;
+      case 'KeyJ':
+        ship.toggleFSD(e.shiftKey, system.data, lockedJumpSys, audio, pushInfo);
+        break;
+      case 'KeyL':
+        if (ship.supercruise) { pushInfo('LANDING GEAR LOCKED IN SUPERCRUISE', 'warn'); break; }
+        ship.landingGear = !ship.landingGear; audio.beep(520, 0.09, 0.16);
+        audio.speak(ship.landingGear ? 'Landing gear deployed' : 'Landing gear retracted');
+        pushInfo(ship.landingGear ? 'LANDING GEAR DEPLOYED' : 'LANDING GEAR RETRACTED', 'cyan');
+        break;
+      case 'KeyV':
+        ship.silentRunning = !ship.silentRunning; audio.beep(360, 0.12, 0.18);
+        audio.speak(ship.silentRunning ? 'Silent running' : 'Silent running disengaged');
+        pushInfo(ship.silentRunning ? 'SILENT RUNNING ACTIVE' : 'SILENT RUNNING OFF', ship.silentRunning ? 'warn' : '');
+        break;
+      case 'KeyM':
+        // Synthetic KeyM from Patch 1.1's Y key (or initial flip)
+        if (HAS_PATCH_11 && e._elitePatch) mouseRollMode = !mouseRollMode;
+        break;
+      case 'KeyX': ship.throttle = 0; audio.beep(440, 0.04, 0.1); break;
+      case 'Digit5': ship.throttle = 0.5; audio.beep(560, 0.04, 0.1); break;
+      case 'Digit6':
+        if (activeRoute.length) {
+          lockedJumpSys = activeRoute[0]; currentTarget = mkSysTarget(lockedJumpSys);
+          audio.beep(880, 0.06, 0.15); pushInfo(`NEXT ROUTE HOP // ${lockedJumpSys.name}`, 'cyan');
+        } else pushInfo('NO ACTIVE ROUTE PLOTTED', 'warn');
+        break;
+      case 'Digit7': ship.throttle = 0.75; audio.beep(640, 0.04, 0.1); break;
+      case 'Digit0': ship.throttle = 1.0; audio.beep(720, 0.04, 0.1); break;
+      case 'KeyU':
+        if (system.station && ship.pos.distTo(system.station.pos) < 3500) {
+          ship.fuel = SPEC.maxFuel; ship.hull = SPEC.maxHull; ship.shields = SPEC.maxShields; ship.shieldsOnline = true;
+          audio.beep(980, 0.12, 0.2); audio.speak('Ship refueled and repaired');
+          pushInfo('STATION SERVICES // FUEL & HULL RESTORED', 'cyan');
+        } else pushInfo('APPROACH WITHIN 3.5 KM OF A STATION TO REFUEL', 'warn');
+        break;
+      // PIPs (synthetic Arrow keys from Patch 1.1's F1-F4 / 2-4)
+      case 'ArrowLeft':  if (HAS_PATCH_11 && e._elitePatch && ship.allocPip('sys')) audio.beep(820, 0.04, 0.12); break;
+      case 'ArrowUp':    if (HAS_PATCH_11 && e._elitePatch && ship.allocPip('eng')) audio.beep(920, 0.04, 0.12); break;
+      case 'ArrowRight': if (HAS_PATCH_11 && e._elitePatch && ship.allocPip('wep')) audio.beep(1020, 0.04, 0.12); break;
+      case 'ArrowDown':  if (HAS_PATCH_11 && e._elitePatch) { ship.resetPips(); audio.beep(600, 0.06, 0.12); } break;
+      case 'BracketLeft':  hud.zoom(-1); audio.beep(700, 0.04, 0.1); break;
+      case 'BracketRight': hud.zoom(1);  audio.beep(780, 0.04, 0.1); break;
+      case 'KeyT': {
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat);
+        let best = null, bd = 0.92;
+        for (const ent of system.entities) {
+          if (ent.type === 'ASTEROID') continue;
+          const rel = ent.pos.sub(ship.pos), dot = new THREE.Vector3(rel.x, rel.y, rel.z).normalize().dot(fwd);
+          if (dot > bd) { bd = dot; best = ent; }
+        }
+        if (best) { currentTarget = best; audio.beep(880, 0.06, 0.15); pushInfo(`TARGET LOCKED // ${best.name}`, 'cyan'); }
+        break;
+      }
+      case 'KeyG': {
+        const pool = system.entities.filter(ent => ent.type !== 'ASTEROID');
+        const idx = currentTarget && !currentTarget.isStarSystem ? pool.findIndex(ent => ent.id === currentTarget.id) : -1;
+        currentTarget = pool[(idx + 1) % pool.length];
+        audio.beep(840, 0.05, 0.14); pushInfo(`TARGET // ${currentTarget.name}`, 'cyan');
+        break;
+      }
+      case 'Digit1':
+        navOpen = !navOpen; navPanelEl.classList.toggle('open', navOpen);
+        audio.beep(navOpen ? 680 : 520, 0.06, 0.12);
+        if (navOpen) refreshNav();
+        break;
+      case 'KeyN':
+        audio.setMuted(!audio.muted); pushInfo(audio.muted ? 'AUDIO MUTED' : 'AUDIO ENABLED', '');
+        break;
+    }
+  });
+
+  window.addEventListener('keyup', e => { keys[e.code] = false; });
+  window.addEventListener('blur', () => { Object.keys(keys).forEach(k => { keys[k] = false; }); standalone.rightDrag = false; });
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    hud.resize(); gmap.resize();
+  });
+
+  /* -------------------------------------------------------------------------
+     11. MAIN SIMULATION & FLOATING-ORIGIN RENDER LOOP
+     ------------------------------------------------------------------------- */
+  let lastT = performance.now(), navAccum = 0;
+
+  function updateWorld(dt) {
+    for (const e of system.entities) {
+      if (e.spinAxis && e.spinRate) e.mesh.rotateOnAxis(e.spinAxis, e.spinRate * dt);
+      if (e.ai) {
+        e.ai.angle += e.ai.speed * dt;
+        const nx = e.ai.center.x + Math.cos(e.ai.angle) * e.ai.orbitR;
+        const nz = e.ai.center.z + Math.sin(e.ai.angle) * e.ai.orbitR;
+        const ny = e.ai.center.y + e.ai.yOff + Math.sin(e.ai.angle * 2) * 90;
+        const dx = nx - e.pos.x, dy = ny - e.pos.y, dz = nz - e.pos.z;
+        e.pos.set(nx, ny, nz);
+        e.mesh.lookAt(e.mesh.position.x + dx, e.mesh.position.y + dy, e.mesh.position.z + dz);
+      }
+      const rel = e.pos.sub(ship.pos), d = rel.length();
+      if (d <= CONST.LOCAL_RADIUS) { e.mesh.position.set(rel.x, rel.y, rel.z); e.mesh.scale.setScalar(1); }
+      else {
+        const pd = CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP, sc = pd / d;
+        e.mesh.position.set(rel.x * sc, rel.y * sc, rel.z * sc); e.mesh.scale.setScalar(sc);
+      }
+    }
+    const ts = system.starPos.sub(ship.pos), sd = Math.max(1, ts.length());
+    starLight.position.set(ts.x / sd, ts.y / sd, ts.z / sd);
+
+    const arr = dGeo.attributes.position.array, half = DBOX * 0.5;
+    const ds = ship.supercruise ? (180 / Math.max(1, ship.vel.length())) : 1;
+    const vx = ship.vel.x * ds * dt, vy = ship.vel.y * ds * dt, vz = ship.vel.z * ds * dt;
+    for (let i = 0; i < DCNT; i++) {
+      let x = arr[i * 3] - vx, y = arr[i * 3 + 1] - vy, z = arr[i * 3 + 2] - vz;
+      if (x < -half) x += DBOX; else if (x > half) x -= DBOX;
+      if (y < -half) y += DBOX; else if (y > half) y -= DBOX;
+      if (z < -half) z += DBOX; else if (z > half) z -= DBOX;
+      arr[i * 3] = x; arr[i * 3 + 1] = y; arr[i * 3 + 2] = z;
+    }
+    dGeo.attributes.position.needsUpdate = true;
+  }
+
+  function phase2Loop(now) {
+    origRAF(phase2Loop);
+    const dt = Math.min((now - lastT) / 1000, 0.05);
+    lastT = now;
+
+    if (gmap.isOpen) { gmap.render(dt); return; }
+
+    if (isPlaying) {
+      if (keys['KeyW']) ship.throttle = clamp(ship.throttle + 0.72 * dt, -1, 1);
+      if (keys['KeyS']) ship.throttle = clamp(ship.throttle - 0.72 * dt, ship.supercruise ? 0 : -1, 1);
+
+      if (!HAS_PATCH_11) {
+        const rp = (keys['ArrowUp'] || keys['KeyI'] ? 1 : 0) - (keys['ArrowDown'] || keys['KeyK'] ? 1 : 0);
+        const pd = standalone.invertPitch ? -rp : rp;
+        const yd = (keys['ArrowRight'] ? 1 : 0) - (keys['ArrowLeft'] ? 1 : 0);
+        const mv = (c, t, r) => Math.abs(t - c) <= r ? t : c + Math.sign(t - c) * r;
+        standalone.kbY = mv(standalone.kbY, pd, (pd ? 6.5 : 14) * dt);
+        standalone.kbX = mv(standalone.kbX, yd, (yd ? 6.5 : 14) * dt);
+        const dec = Math.exp(-(standalone.rightDrag ? 5.5 : 8.5) * dt);
+        standalone.mX = Math.abs(standalone.mX) < 0.004 ? 0 : standalone.mX * dec;
+        standalone.mY = Math.abs(standalone.mY) < 0.004 ? 0 : standalone.mY * dec;
+        stick.x = clamp(standalone.kbX + standalone.mX, -1, 1);
+        stick.y = clamp(-standalone.kbY + standalone.mY, -1, 1);
+      }
+
+      const dead = 0.035;
+      const sx = Math.abs(stick.x) < dead ? 0 : stick.x;
+      const sy = Math.abs(stick.y) < dead ? 0 : stick.y;
+      const qe = (keys['KeyE'] ? 1 : 0) - (keys['KeyQ'] ? 1 : 0);
+
+      const inp = {
+        pitch: -sy,
+        roll: mouseRollMode ? sx : qe,
+        yaw: mouseRollMode ? qe : sx,
+        strafeX: (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0),
+        strafeY: (keys['KeyR'] ? 1 : 0) - (keys['KeyF'] ? 1 : 0)
+      };
+
+      ship.update(dt, inp, system, audio, pushInfo, {
+        onWsStart: (dest) => {
+          worldGroup.visible = false; skybox.visible = false; dust.visible = false;
+          camera.fov = 82; camera.updateProjectionMatrix();
+          wsFX.start((STAR_CLASSES[dest.starClass] || STAR_CLASSES.G).color);
+        },
+        onWsTick: (d, p) => wsFX.update(d, p),
+        onJumpDone: (dest) => loadStarSystem(dest)
+      });
+    }
+
+    camera.position.set(0, 0, 0);
+    camera.quaternion.copy(ship.quat);
+    cockpit.position.copy(ship.gOffset);
+
+    if (ship.fsdState !== 'WITCHSPACE') updateWorld(dt);
+    renderer.render(scene, camera);
+    hud.render(ship, system, currentTarget, lockedJumpSys, activeRoute.length, camera, stick);
+
+    // Status Header & Center Prompts
+    hudLocStatus.textContent = `${ship.fsdState === 'WITCHSPACE' ? 'WITCHSPACE' : (ship.supercruise ? 'SUPERCRUISE' : 'NORMAL SPACE')} // ${SPEC.name} // ${ship.flightAssist ? 'FA-ON' : 'FA-OFF'}`;
+
+    let alertTxt = '', alertCol = '#38d9ff';
+    if (ship.fsdState === 'WITCHSPACE') {
+      alertTxt = '';
+    } else if (ship.fsdState === 'COUNTDOWN') {
+      alertTxt = `HYPERSPACE ENGAGE IN ${Math.max(1, Math.ceil(ship.fsdCount))}`;
+    } else if (ship.fsdState === 'ALIGN_WAIT' && ship.jumpDest) {
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat);
+      const aligned = fwd.dot(ship.jumpDir(system.data, ship.jumpDest)) > 0.96;
+      alertTxt = !aligned ? 'ALIGN WITH TARGET DESTINATION' : (ship.throttle < 0.7 ? 'THROTTLE UP TO ENGAGE [PRESS 0]' : 'ENGAGING...');
+    } else if (ship.fsdState === 'CHARGING_JUMP') {
+      alertTxt = `FSD CHARGING // ${ship.jumpDest?.name || ''}`;
+    } else if (ship.fsdState === 'CHARGING_SC') {
+      alertTxt = 'FRAME SHIFT DRIVE CHARGING';
+    } else if (ship.heat > 95) {
+      alertCol = '#ff2e2e'; alertTxt = 'WARNING // TEMPERATURE CRITICAL';
+    } else if (ship.supercruise && currentTarget && !currentTarget.isStarSystem && currentTarget.type === 'STATION' && ship.pos.distTo(currentTarget.pos) < 1e6) {
+      alertTxt = 'SAFE DISENGAGE READY [PRESS SHIFT+J]';
+    }
+    centerAlert.style.color = alertCol;
+    centerAlert.textContent = alertTxt;
+
+    if (navOpen) {
+      navAccum += dt;
+      if (navAccum >= 0.45) { navAccum = 0; refreshNav(); }
+    }
+    for (const fn of tickHooks) fn(dt);
+  }
+
+  // Expose clean API for future Phase 3 & Phase 4 append-only patches
+  window.ELITE_PHASE2 = {
+    scene, camera, renderer, worldGroup, ship, galaxy, audio, hud, gmap,
+    getSystem: () => system,
+    getTarget: () => currentTarget,
+    setTarget: (t) => { currentTarget = t; },
+    pushInfo,
+    addTickHook: (fn) => tickHooks.push(fn)
+  };
+
+  pushInfo('PHASE 2 ONLINE // PRESS [B] FOR 3D GALAXY MAP', 'cyan');
+  origRAF(phase2Loop);
+})();
+</script>
   
 </body>
 </html>
