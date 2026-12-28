@@ -13847,6 +13847,2283 @@
   );
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 7 — PART 1 OF 2 (APPEND-ONLY): TRUE-TO-GAME DIEGETIC COCKPIT UI
+     Core 4-Panel Engine, External Panel [1], Comms Panel [2], Sub-Targeting & UTC Clock
+     Requires ELITE_PHASE2 (auto-integrates Patch 1.1 & Phases 3–6.4).
+     Paste directly before </body>. Part 2 of 2 appends directly after this block.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE TRUE UI P1] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P4  = window.ELITE_PHASE4 || null;
+  const P5  = window.ELITE_PHASE5 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+
+  const { ship, audio, galaxy, hud, gmap } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const fmtCr = (n) => `${Math.round(n).toLocaleString()} CR`;
+  const CONST_LS = 299792458;
+
+  function fmtDist(m) {
+    if (m < 1000) return `${Math.round(m)} m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(2)} km`;
+    if (m < 0.1 * CONST_LS) return `${(m / 1e6).toFixed(2)} Mm`;
+    return `${(m / CONST_LS).toFixed(1)} Ls`;
+  }
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+  function getMaxJumpRange() {
+    return P5 ? P5.getActiveSpec().jumpRange : 7.80;
+  }
+  function isDocked() {
+    return P61 ? P61.odock.status === 'DOCKED' : (P3?.dock?.status === 'DOCKED');
+  }
+  function isFlightUIAvailable() {
+    const ov = document.getElementById('overlay');
+    if (ov && !ov.classList.contains('hidden')) return false;
+    if (gmap?.isOpen || P6?.smap?.isOpen || isDocked()) return false;
+    if (document.getElementById('p4-rebuy')?.classList.contains('open')) return false;
+    if (ship.fsdState === 'WITCHSPACE') return false;
+    return true;
+  }
+  function utcStamp() {
+    const d = new Date();
+    return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
+  }
+  function eliteDateStr() {
+    const d = new Date();
+    const mon = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'][d.getUTCMonth()];
+    return `${String(d.getUTCDate()).padStart(2, '0')} ${mon} ${d.getUTCFullYear() + 1286}`;
+  }
+
+  /* =========================================================================
+     01. DIEGETIC COCKPIT UI STYLES (THEME-AWARE AMBER HOLOGRAMS)
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'edui-style-p1';
+  style.textContent = `
+    /* Retire Phase 1/2's basic single-list nav panel */
+    #nav-panel { display: none !important; }
+
+    /* Authentic Elite Top-Right Info Panel Galactic Clock */
+    #edui-utc-clock {
+      font-size: 11px; letter-spacing: 1.8px; font-weight: bold;
+      color: var(--amber-bright, #ffaa44);
+      padding: 4px 9px; margin-bottom: 6px;
+      background: rgba(12, 7, 2, 0.72);
+      border-right: 3px solid var(--amber, #ff7100);
+      border-bottom: 1px solid rgba(255, 113, 0, 0.35);
+      text-shadow: 0 0 8px var(--amber, #ff7100);
+    }
+
+    /* Compact Top-Center Cockpit Panel Switcher Bar [1] [2] [3] [4] */
+    #edui-dock-strip {
+      position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+      z-index: 26; display: flex; gap: 6px; align-items: center;
+      font-family: Consolas, 'Courier New', monospace;
+    }
+    .edui-dock-key {
+      background: rgba(10, 12, 18, 0.78);
+      border: 1px solid rgba(255, 113, 0, 0.48);
+      color: var(--amber-bright, #ffaa44);
+      padding: 4px 10px; font-family: inherit; font-size: 10px;
+      letter-spacing: 1.4px; cursor: pointer; backdrop-filter: blur(4px);
+      transition: all 0.14s ease; position: relative;
+    }
+    .edui-dock-key:hover {
+      background: rgba(255, 113, 0, 0.28); color: #fff;
+      border-color: var(--amber-bright, #ffaa44);
+    }
+    .edui-dock-key.active {
+      background: rgba(255, 113, 0, 0.42); color: #fff;
+      border-color: #38d9ff; box-shadow: 0 0 12px rgba(56, 217, 255, 0.45);
+    }
+    .edui-dock-key .badge {
+      display: inline-block; margin-left: 5px; padding: 0 4px;
+      background: #38d9ff; color: #000; font-weight: bold; font-size: 9px;
+      border-radius: 2px;
+    }
+
+    /* Hide overlapping HUD columns when a full side panel is focused */
+    body.edui-left-open #qol-left-stack,
+    body.edui-left-open #p61-dock-bar,
+    body.edui-left-open #p4-combat-pills { opacity: 0.08; pointer-events: none; }
+    body.edui-right-open #qol-tracker { opacity: 0.08; pointer-events: none; }
+    body.qol-clean-hud #edui-dock-strip,
+    body.qol-clean-hud .edui-panel { opacity: 0 !important; pointer-events: none !important; }
+
+    /* Base Holographic Diegetic Panel Frame */
+    .edui-panel {
+      position: fixed; z-index: 29; display: none; flex-direction: column;
+      font-family: Consolas, 'Courier New', monospace;
+      color: var(--amber-bright, #ffaa44);
+      border: 1px solid var(--amber, #ff7100);
+      background:
+        repeating-linear-gradient(0deg, rgba(255,140,40,0.03) 0px, rgba(255,140,40,0.03) 1px, transparent 1px, transparent 4px),
+        linear-gradient(160deg, rgba(16, 8, 2, 0.88) 0%, rgba(10, 12, 18, 0.90) 100%);
+      backdrop-filter: blur(7px);
+      box-shadow: 0 0 34px rgba(0, 0, 0, 0.82), inset 0 0 28px rgba(255, 113, 0, 0.14);
+      overflow: hidden;
+    }
+    .edui-panel.open { display: flex; }
+
+    /* Authentic 3D Cockpit Angled Placements */
+    #edui-panel-external {
+      left: 24px; top: 58px; bottom: 56px; width: 670px; max-width: calc(100vw - 48px);
+      transform: perspective(1200px) rotateY(7deg); transform-origin: left center;
+    }
+    #edui-panel-comms {
+      left: 24px; top: 54px; width: 470px; max-width: calc(100vw - 48px); height: 390px;
+      transform: perspective(1200px) rotateY(5deg) rotateX(-3deg); transform-origin: left top;
+    }
+    #edui-panel-role {
+      left: 50%; bottom: 44px; width: 640px; max-width: calc(100vw - 48px); min-height: 215px;
+      transform: translateX(-50%) perspective(1100px) rotateX(10deg); transform-origin: bottom center;
+    }
+    #edui-panel-internal {
+      right: 24px; top: 58px; bottom: 56px; width: 670px; max-width: calc(100vw - 48px);
+      transform: perspective(1200px) rotateY(-7deg); transform-origin: right center;
+    }
+
+    /* Panel Header & Tab Strip */
+    .edui-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 8px 14px; background: rgba(255, 113, 0, 0.16);
+      border-bottom: 1px solid var(--amber, #ff7100);
+      font-size: 12px; font-weight: bold; letter-spacing: 2.2px;
+    }
+    .edui-head .sub { font-size: 10px; color: #38d9ff; font-weight: normal; letter-spacing: 1.2px; }
+    .edui-tabs {
+      display: flex; gap: 3px; padding: 6px 10px 0 10px;
+      background: rgba(6, 9, 14, 0.72);
+      border-bottom: 1px solid rgba(255, 113, 0, 0.45);
+      overflow-x: auto;
+    }
+    .edui-tab {
+      background: rgba(255, 113, 0, 0.08);
+      border: 1px solid rgba(255, 113, 0, 0.35); border-bottom: none;
+      color: var(--amber-bright, #ffaa44); padding: 7px 13px;
+      font-family: inherit; font-size: 10.5px; letter-spacing: 1.5px;
+      cursor: pointer; white-space: nowrap; transition: background 0.12s;
+    }
+    .edui-tab:hover { background: rgba(255, 113, 0, 0.22); color: #fff; }
+    .edui-tab.active {
+      background: rgba(255, 113, 0, 0.36); color: #fff;
+      border-color: var(--amber-bright, #ffaa44);
+      box-shadow: inset 0 2px 0 #38d9ff;
+    }
+    .edui-body { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+    .edui-foot {
+      padding: 5px 12px; font-size: 10px; opacity: 0.85;
+      border-top: 1px solid rgba(255, 113, 0, 0.32);
+      background: rgba(6, 8, 12, 0.72);
+      display: flex; justify-content: space-between; letter-spacing: 0.8px;
+    }
+
+    /* Split Pane Layout inside External & Internal Panels */
+    .edui-split { display: flex; flex: 1; min-height: 0; }
+    .edui-col-side {
+      width: 170px; flex-shrink: 0; padding: 10px;
+      border-right: 1px solid rgba(255, 113, 0, 0.32);
+      background: rgba(8, 10, 16, 0.55);
+      display: flex; flex-direction: column; gap: 6px; overflow-y: auto;
+    }
+    .edui-col-list {
+      flex: 1; padding: 8px 10px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .edui-col-detail {
+      width: 235px; flex-shrink: 0; padding: 11px 12px;
+      border-left: 1px solid rgba(255, 113, 0, 0.32);
+      background: rgba(8, 10, 16, 0.58);
+      display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
+    }
+
+    /* Reusable Holographic Rows, Chips & Buttons */
+    .edui-btn {
+      background: rgba(255, 113, 0, 0.14); color: var(--amber-bright, #ffaa44);
+      border: 1px solid var(--amber, #ff7100); padding: 6px 9px;
+      font-family: inherit; font-size: 10.5px; letter-spacing: 1.2px;
+      cursor: pointer; text-align: center; transition: background 0.12s;
+    }
+    .edui-btn:hover:not(:disabled) { background: rgba(255, 113, 0, 0.36); color: #fff; }
+    .edui-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .edui-btn.cyan { border-color: #38d9ff; color: #38d9ff; background: rgba(56, 217, 255, 0.12); }
+    .edui-btn.cyan:hover:not(:disabled) { background: rgba(56, 217, 255, 0.32); color: #fff; }
+    .edui-btn.green { border-color: #38ff7a; color: #38ff7a; background: rgba(56, 255, 122, 0.12); font-weight: bold; }
+    .edui-btn.green:hover:not(:disabled) { background: rgba(56, 255, 122, 0.32); color: #fff; }
+    .edui-btn.red { border-color: #ff3b3b; color: #ff6666; background: rgba(255, 46, 46, 0.12); }
+    .edui-btn.red:hover:not(:disabled) { background: rgba(255, 46, 46, 0.34); color: #fff; }
+
+    .edui-filter {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 5px 8px; font-size: 10px; cursor: pointer;
+      border: 1px solid rgba(255, 113, 0, 0.28); background: rgba(0,0,0,0.35);
+    }
+    .edui-filter.on { border-color: #38d9ff; color: #38d9ff; background: rgba(56,217,255,0.12); }
+
+    .edui-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 6px 9px; font-size: 11px; cursor: pointer;
+      border: 1px solid rgba(255, 113, 0, 0.22); background: rgba(0, 0, 0, 0.42);
+    }
+    .edui-row:hover { background: rgba(255, 113, 0, 0.18); border-color: var(--amber, #ff7100); }
+    .edui-row.selected { background: rgba(255, 113, 0, 0.34); border-color: #fff; color: #fff; }
+    .edui-row.locked { border-left: 3px solid #38d9ff; }
+    .edui-row.hostile { border-left: 3px solid #ff3b3b; }
+    .edui-row.star { border-left: 3px solid #38d9ff; background: rgba(8, 22, 34, 0.48); }
+    .edui-row .meta { font-size: 9.5px; opacity: 0.78; display: block; margin-top: 1px; }
+
+    .edui-kv {
+      display: flex; justify-content: space-between; font-size: 10.5px;
+      padding: 3px 0; border-bottom: 1px dashed rgba(255, 113, 0, 0.2);
+    }
+    .edui-kv span:last-child { color: #fff; font-weight: bold; }
+
+    .edui-bar-wrap { width: 100%; height: 7px; background: rgba(255,113,0,0.18); margin-top: 3px; }
+    .edui-bar-fill { height: 100%; background: var(--amber, #ff7100); transition: width 0.2s; }
+    .edui-bar-fill.cyan { background: #38d9ff; }
+    .edui-bar-fill.green { background: #38ff7a; }
+    .edui-bar-fill.red { background: #ff3b3b; }
+
+    /* Comms Feed Specifics */
+    .edui-chat-log {
+      flex: 1; overflow-y: auto; padding: 8px 10px; font-size: 11px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .edui-msg {
+      padding: 5px 8px; background: rgba(0, 0, 0, 0.42);
+      border-left: 2px solid var(--amber, #ff7100); line-height: 1.38;
+    }
+    .edui-msg.atc { border-color: #38d9ff; color: #9be9ff; }
+    .edui-msg.pirate { border-color: #ff3b3b; color: #ff8e8e; }
+    .edui-msg.player { border-color: #38ff7a; color: #9bffbe; }
+    .edui-msg .hdr { font-size: 9.5px; opacity: 0.75; margin-bottom: 2px; display: flex; justify-content: space-between; }
+    .edui-chat-input-bar {
+      display: flex; gap: 6px; padding: 7px 10px;
+      border-top: 1px solid rgba(255, 113, 0, 0.35); background: rgba(0,0,0,0.55);
+    }
+    #edui-comms-input {
+      flex: 1; background: rgba(18, 12, 6, 0.85); border: 1px solid rgba(255, 113, 0, 0.5);
+      color: #fff; font-family: inherit; font-size: 11px; padding: 5px 8px; outline: none;
+    }
+    #edui-comms-input:focus { border-color: #38d9ff; }
+  `;
+  document.head.appendChild(style);
+
+  /* =========================================================================
+     02. CREATE 4 DIEGETIC PANEL SHELLS, TOP SWITCHER & GALACTIC UTC CLOCK
+     ========================================================================= */
+  // Galactic UTC Clock inside Top-Right Info Panel
+  const infoPanel = document.getElementById('info-panel');
+  const utcEl = document.createElement('div');
+  utcEl.id = 'edui-utc-clock';
+  utcEl.textContent = `${eliteDateStr()} // ${utcStamp()} UTC`;
+  if (infoPanel) infoPanel.parentElement.insertBefore(utcEl, infoPanel);
+  // Keep clock neatly anchored right above #info-panel
+  utcEl.style.cssText = 'position:fixed;top:12px;right:22px;z-index:16;pointer-events:none;font-family:Consolas,monospace;';
+  if (infoPanel) infoPanel.style.top = '44px';
+
+  // Compact Top-Center Diegetic Panel Dock Strip
+  const dockStrip = document.createElement('div');
+  dockStrip.id = 'edui-dock-strip';
+  dockStrip.innerHTML = `
+    <button class="edui-dock-key" data-panel="external">[1] EXTERNAL</button>
+    <button class="edui-dock-key" data-panel="comms">[2] COMMS<span class="badge" id="edui-comms-badge" style="display:none;">0</span></button>
+    <button class="edui-dock-key" data-panel="role">[3] ROLE</button>
+    <button class="edui-dock-key" data-panel="internal">[4] INTERNAL</button>
+  `;
+  document.body.appendChild(dockStrip);
+
+  function createPanelShell(id, title, subtitle) {
+    const el = document.createElement('div');
+    el.className = 'edui-panel';
+    el.id = `edui-panel-${id}`;
+    el.innerHTML = `
+      <div class="edui-head">
+        <span>${title}</span>
+        <span class="sub" id="edui-sub-${id}">${subtitle}</span>
+      </div>
+      <div class="edui-tabs" id="edui-tabs-${id}"></div>
+      <div class="edui-body" id="edui-body-${id}"></div>
+      <div class="edui-foot" id="edui-foot-${id}">
+        <span>CLICK TABS OR PRESS [1-4] TO SWITCH PANELS</span>
+        <span>[ESC] CLOSE PANEL</span>
+      </div>
+    `;
+    document.body.appendChild(el);
+    return el;
+  }
+
+  const panelEls = {
+    external: createPanelShell('external', 'EXTERNAL PANEL // LEFT', 'NAVIGATION & TARGETING'),
+    comms:    createPanelShell('comms',    'COMMS PANEL // TOP-LEFT', 'LOCAL & SYSTEM CHANNELS'),
+    role:     createPanelShell('role',     'ROLE PANEL // HELM', 'PART 2 MODULE SLOT'),
+    internal: createPanelShell('internal', 'INTERNAL PANEL // RIGHT', 'PART 2 MODULE SLOT')
+  };
+
+  /* =========================================================================
+     03. CORE PANEL STATE, SUB-TARGETING ENGINE & COMMS / INBOX LOGGER
+     ========================================================================= */
+  const state = {
+    activePanel: null, // 'external' | 'comms' | 'role' | 'internal' | null
+    activeTab: { external: 'nav', comms: 'local', role: 'helm', internal: 'home' },
+    navFilters: { STAR: true, PLANET: true, STATION: true, SIGNAL: true, SYSTEM: true },
+    selectedNavId: null,
+    selectedContactId: null,
+    selectedSubKey: 'powerPlant',
+    commsOpt: { showNpc: true, autoFlash: true },
+    commsLog: [
+      { time: utcStamp(), sender: 'PILOTS FEDERATION', text: 'Cockpit holographic interface online. Use [1]-[4] to focus panels; [F1]-[F4] for Power Distributor PIPs.', cls: 'atc' }
+    ],
+    inbox: [
+      { id: 'inb-welcome', time: utcStamp(), sender: 'PILOTS FEDERATION', title: 'WELCOME COMMANDER', body: 'All four diegetic cockpit panels are active. Use External [1] -> Contacts to request docking within 7.5 km of any Starport, or External [1] -> Target to pinpoint hostile ship subsystems.', unread: true }
+    ],
+    history: [],
+    unreadComms: 1
+  };
+
+  const registry = {};
+
+  function updateBadges() {
+    const badge = document.getElementById('edui-comms-badge');
+    if (!badge) return;
+    const n = state.unreadComms;
+    badge.style.display = n > 0 ? 'inline-block' : 'none';
+    badge.textContent = n > 9 ? '9+' : String(n);
+  }
+
+  function addCommsMessage(sender, text, cls = '') {
+    if (cls === 'pirate' && !state.commsOpt.showNpc) return;
+    state.commsLog.push({ time: utcStamp(), sender, text, cls });
+    if (state.commsLog.length > 60) state.commsLog.shift();
+    if (state.activePanel === 'comms' && state.activeTab.comms === 'local') {
+      renderActivePanel();
+    } else if (state.commsOpt.autoFlash && (cls === 'pirate' || cls === 'atc')) {
+      state.unreadComms = Math.min(99, state.unreadComms + 1);
+      updateBadges();
+    }
+  }
+
+  function addInboxMessage(title, sender, body) {
+    state.inbox.unshift({
+      id: `inb-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      time: utcStamp(), sender, title, body, unread: true
+    });
+    if (state.inbox.length > 25) state.inbox.pop();
+    state.unreadComms = state.inbox.filter(m => m.unread).length;
+    updateBadges();
+    if (state.activePanel === 'comms' && state.activeTab.comms === 'inbox') renderActivePanel();
+  }
+
+  function recordHistory(name, role, location) {
+    if (state.history.some(h => h.name === name && h.location === location)) return;
+    state.history.unshift({ time: utcStamp(), name, role, location });
+    if (state.history.length > 25) state.history.pop();
+  }
+
+  // Hook E.pushInfo so every ATC clearance, pirate taunt, bounty & mission update feeds Comms + Inbox!
+  const origPushInfo = E.pushInfo.bind(E);
+  E.pushInfo = function (msg, cls = '') {
+    origPushInfo(msg, cls);
+    const upper = String(msg || '').toUpperCase();
+    if (upper.includes('DOCKING') || upper.includes('DOCKED') || upper.includes('TRESPASS') || upper.includes('NO-FIRE')) {
+      addCommsMessage('STARPORT ATC', msg, 'atc');
+    } else if (upper.includes('RAIDER') || upper.includes('CORSAIR') || upper.includes('REAVER') || upper.includes('VULTURE') || upper.includes('BANDIT')) {
+      addCommsMessage('DIRECT COMMS', msg, 'pirate');
+    } else if (upper.includes('BOUNTY AWARDED') || upper.includes('MISSION COMPLETE') || upper.includes('CONTRACT ACCEPTED') || upper.includes('SHIP DELIVERED') || upper.includes('TRANSFER DELIVERED')) {
+      addCommsMessage('SYSTEM LOG', msg, 'atc');
+      addInboxMessage(msg.split('//')[0].trim(), 'STARPORT NETWORK', msg);
+    } else if (upper.includes('ARRIVED')) {
+      const sys = E.getSystem();
+      addCommsMessage('NAV COMPUTER', msg, 'atc');
+      if (sys?.station) recordHistory(sys.station.name, 'CORIOLIS STARPORT', sys.name);
+    }
+  };
+
+  /* =========================================================================
+     04. REAL COMBAT SUB-TARGETING SYSTEM (POWERED BY PANEL [1] -> TARGET)
+     ========================================================================= */
+  const SUBSYSTEMS = [
+    { key: 'powerPlant', label: 'POWER PLANT',      effect: '0% triggers critical reactor damage (2x hull dmg).' },
+    { key: 'thrusters',  label: 'THRUSTERS',        effect: '0% cripples target engines (-70% speed).' },
+    { key: 'shields',    label: 'SHIELD GENERATOR', effect: '0% disables enemy shield regeneration.' },
+    { key: 'weapons',    label: 'HARDPOINTS',       effect: '0% disables hostile weapon fire.' },
+    { key: 'fsd',        label: 'FRAME SHIFT DRIVE',effect: '0% prevents target escape.' }
+  ];
+
+  function ensureSubsystems(ent) {
+    if (!ent || !ent._p4Pirate) return null;
+    if (!ent._eduiSub) {
+      ent._eduiSub = { powerPlant: 100, thrusters: 100, shields: 100, weapons: 100, fsd: 100 };
+    }
+    return ent._eduiSub;
+  }
+
+  // Wrap ship.update cleanly to apply live subsystem damage & disable effects on locked pirates
+  const prevShipUpdate = ship.update.bind(ship);
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    const tgt = E.getTarget();
+    const prevHull = (tgt && tgt._p4Pirate) ? tgt._p4Pirate.hull : null;
+    const prevShd  = (tgt && tgt._p4Pirate) ? tgt._p4Pirate.shields : null;
+
+    prevShipUpdate(dt, inp, sys, aud, info, cb);
+
+    if (!P4?.pirates) return;
+
+    // Apply targeted subsystem damage whenever locked pirate takes hull damage
+    if (tgt && tgt._p4Pirate && prevHull !== null) {
+      const p = tgt._p4Pirate;
+      const sub = ensureSubsystems(tgt);
+      const hullLost = prevHull - p.hull;
+      if (hullLost > 0 && sub && state.selectedSubKey) {
+        const subDmg = hullLost * (100 / Math.max(1, p.maxHull)) * 1.9;
+        const before = sub[state.selectedSubKey];
+        sub[state.selectedSubKey] = Math.max(0, before - subDmg);
+        if (before > 0 && sub[state.selectedSubKey] === 0) {
+          const meta = SUBSYSTEMS.find(s => s.key === state.selectedSubKey);
+          audio.beep(980, 0.12, 0.2);
+          E.pushInfo(`TARGET ${meta?.label || 'MODULE'} DISABLED!`, 'cyan');
+        }
+        // Destroyed Power Plant inflicts heavy extra reactor damage on subsequent hits!
+        if (state.selectedSubKey === 'powerPlant' && sub.powerPlant <= 0 && p.hull > 1) {
+          p.hull = Math.max(1, p.hull - hullLost * 0.85);
+        }
+      }
+    }
+
+    // Enforce ongoing crippled subsystem penalties across all active pirates
+    for (const pir of P4.pirates) {
+      const sub = pir._eduiSub;
+      const p = pir._p4Pirate;
+      if (!sub || !p) continue;
+      if (sub.thrusters <= 0 && pir.vel) {
+        pir.vel.set(pir.vel.x * 0.35, pir.vel.y * 0.35, pir.vel.z * 0.35);
+      }
+      if (sub.weapons <= 0) {
+        p.fireCooldown = Math.max(p.fireCooldown, 1.5);
+      }
+      if (sub.shields <= 0) {
+        p.shieldRegenDelay = 5.0;
+      }
+      if (p.hostile) recordHistory(pir.name, `WANTED PIRATE (${fmtCr(p.bounty)})`, sys.name);
+    }
+  };
+
+  /* =========================================================================
+     05. PANEL [1] EXTERNAL PANEL — 4 TRUE-TO-GAME TABS
+     ========================================================================= */
+  function renderExternalNav(body) {
+    const sys = E.getSystem();
+    const curTarget = E.getTarget();
+    const route = gmap?.cb?.route ? gmap.cb.route() : [];
+    const maxRange = getMaxJumpRange();
+
+    // Assemble filterable Navigation list (Local System Bodies + Jumpable Nearby Star Systems)
+    const items = [];
+    sys.entities.forEach(e => {
+      if (!e.navVisible) return;
+      const cat = (e.type === 'BEACON') ? 'SIGNAL' : e.type;
+      if (!state.navFilters[cat]) return;
+      items.push({
+        id: e.id,
+        name: e.name,
+        sub: e.type,
+        cat,
+        dist: ship.pos.distTo(e.pos),
+        distTxt: fmtDist(ship.pos.distTo(e.pos)),
+        isStar: false,
+        entity: e
+      });
+    });
+
+    // Include Asteroid Cluster shortcut if SIGNALS enabled
+    if (state.navFilters.SIGNAL) {
+      const ast = sys.entities.find(e => e.type === 'ASTEROID');
+      if (ast) {
+        items.push({
+          id: 'nav-res-belt',
+          name: `${sys.name} ASTEROID BELT [RES]`,
+          sub: 'RESOURCE EXTRACTION / MINING',
+          cat: 'SIGNAL',
+          dist: ship.pos.distTo(ast.pos),
+          distTxt: fmtDist(ship.pos.distTo(ast.pos)),
+          isStar: false,
+          entity: ast
+        });
+      }
+    }
+    items.sort((a, b) => a.dist - b.dist);
+
+    if (state.navFilters.SYSTEM) {
+      const stars = galaxy
+        .filter(s => s.id !== sys.data.id && distLy(sys.data, s) <= maxRange)
+        .sort((a, b) => distLy(sys.data, a) - distLy(sys.data, b))
+        .slice(0, 8);
+      stars.forEach(s => {
+        const ly = distLy(sys.data, s);
+        items.push({
+          id: s.id,
+          name: `◈ ${s.name}`,
+          sub: `CLASS ${s.starClass} STAR • ${s.economy.toUpperCase()}`,
+          cat: 'SYSTEM',
+          dist: ly * 1e16,
+          distTxt: `${ly.toFixed(2)} LY`,
+          isStar: true,
+          sysData: s
+        });
+      });
+    }
+
+    if (!state.selectedNavId || !items.some(i => i.id === state.selectedNavId)) {
+      state.selectedNavId = curTarget?.id || items[0]?.id || null;
+    }
+    const sel = items.find(i => i.id === state.selectedNavId) || items[0];
+
+    body.innerHTML = `
+      <div style="padding:7px 12px;background:rgba(0,0,0,0.45);border-bottom:1px solid rgba(255,113,0,0.3);display:flex;justify-content:space-between;font-size:11px;">
+        <span>SYSTEM: <b style="color:#fff">${sys.name}</b> (${sys.data.economy.toUpperCase()} • ${sys.data.security.toUpperCase()} SEC)</span>
+        <span style="color:#38d9ff">${route.length ? `ROUTE: ${route.length} HOPS → ${route[route.length - 1].name}` : `JUMP RANGE: ${maxRange.toFixed(2)} LY`}</span>
+      </div>
+      <div class="edui-split">
+        <div class="edui-col-side">
+          <button class="edui-btn cyan" id="edui-nav-gmap">◈ GALAXY MAP [B]</button>
+          <button class="edui-btn cyan" id="edui-nav-smap">◈ SYSTEM MAP [\\]</button>
+          ${route.length ? `<button class="edui-btn" id="edui-nav-hop">NEXT HOP [6]</button>` : ''}
+          <div style="font-size:9.5px;color:#38d9ff;letter-spacing:1.4px;margin-top:6px;">SET FILTERS</div>
+          ${[
+            ['STAR', 'STARS'], ['PLANET', 'PLANETS'], ['STATION', 'STATIONS'],
+            ['SIGNAL', 'SIGNALS / RES'], ['SYSTEM', 'STAR SYSTEMS']
+          ].map(([k, lbl]) => `
+            <div class="edui-filter ${state.navFilters[k] ? 'on' : ''}" data-flt="${k}">
+              <span>${lbl}</span><span>${state.navFilters[k] ? 'ON' : 'OFF'}</span>
+            </div>
+          `).join('')}
+        </div>
+        <div class="edui-col-list" id="edui-nav-rows"></div>
+        <div class="edui-col-detail" id="edui-nav-detail"></div>
+      </div>
+    `;
+
+    document.getElementById('edui-nav-gmap').onclick = () => { closePanel(); gmap.open(); };
+    document.getElementById('edui-nav-smap').onclick = () => { closePanel(); P6 ? P6.openSysMap(null) : E.pushInfo('SYSTEM MAP NOT INSTALLED', 'warn'); };
+    document.getElementById('edui-nav-hop')?.addEventListener('click', () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit6', key: '6', bubbles: true }));
+      renderActivePanel();
+    });
+    body.querySelectorAll('[data-flt]').forEach(el => {
+      el.onclick = () => {
+        const k = el.dataset.flt;
+        state.navFilters[k] = !state.navFilters[k];
+        audio.beep(720, 0.04, 0.1);
+        renderActivePanel();
+      };
+    });
+
+    const listEl = document.getElementById('edui-nav-rows');
+    items.forEach(it => {
+      const isLocked = curTarget && curTarget.id === it.id;
+      const row = document.createElement('div');
+      row.className = 'edui-row' +
+        (it.id === state.selectedNavId ? ' selected' : '') +
+        (isLocked ? ' locked' : '') +
+        (it.isStar ? ' star' : '');
+      row.innerHTML = `
+        <div>
+          <div>${isLocked ? '◈ ' : ''}${it.name}</div>
+          <span class="meta">${it.sub}</span>
+        </div>
+        <div style="white-space:nowrap;font-weight:bold;">${it.distTxt}</div>
+      `;
+      row.onclick = () => {
+        state.selectedNavId = it.id;
+        audio.beep(660, 0.03, 0.09);
+        renderActivePanel();
+      };
+      row.ondblclick = () => { lockNavItem(it); };
+      listEl.appendChild(row);
+    });
+
+    const det = document.getElementById('edui-nav-detail');
+    if (sel) {
+      det.innerHTML = `
+        <div style="font-size:13px;font-weight:bold;color:#fff;">${sel.name}</div>
+        <div style="font-size:10px;color:#38d9ff;">${sel.sub}</div>
+        <div class="edui-kv"><span>DISTANCE</span><span>${sel.distTxt}</span></div>
+        ${sel.isStar ? `
+          <div class="edui-kv"><span>SECURITY</span><span>${sel.sysData.security.toUpperCase()}</span></div>
+          <div class="edui-kv"><span>STARPORT</span><span>${sel.sysData.stationName || 'UNINHABITED'}</span></div>
+          <button class="edui-btn cyan" id="edui-nav-lock">◈ LOCK DESTINATION</button>
+          <button class="edui-btn green" id="edui-nav-lock-jump">▲ LOCK &amp; ENGAGE FSD</button>
+          <button class="edui-btn" id="edui-nav-scout">VIEW IN SYSTEM MAP</button>
+        ` : `
+          <div class="edui-kv"><span>TYPE</span><span>${sel.entity.type}</span></div>
+          <button class="edui-btn cyan" id="edui-nav-lock">◈ LOCK TARGET</button>
+          <button class="edui-btn green" id="edui-nav-sc">▲ LOCK &amp; SUPERCRUISE</button>
+        `}
+      `;
+      document.getElementById('edui-nav-lock').onclick = () => lockNavItem(sel);
+      document.getElementById('edui-nav-lock-jump')?.addEventListener('click', () => {
+        lockNavItem(sel);
+        closePanel();
+        ship.toggleFSD(false, sys.data, sel.sysData, audio, E.pushInfo);
+      });
+      document.getElementById('edui-nav-scout')?.addEventListener('click', () => {
+        closePanel();
+        if (P6) P6.openSysMap(sel.sysData);
+      });
+      document.getElementById('edui-nav-sc')?.addEventListener('click', () => {
+        lockNavItem(sel);
+        closePanel();
+        ship.toggleFSD(true, sys.data, null, audio, E.pushInfo);
+      });
+    }
+  }
+
+  function lockNavItem(it) {
+    if (it.isStar) {
+      gmap.cb.onLock(it.sysData);
+    } else {
+      E.setTarget(it.entity);
+      audio.beep(840, 0.06, 0.15);
+      E.pushInfo(`TARGET LOCKED // ${it.name}`, 'cyan');
+    }
+    renderActivePanel();
+  }
+
+  function renderExternalTransactions(body) {
+    const missions = P3?.cmdr?.missions || [];
+    const bounties = P3?.cmdr?.bounties || 0;
+    const kills = P3?.cmdr?.kills || 0;
+    const curSys = E.getSystem().data;
+
+    body.innerHTML = `
+      <div class="edui-split">
+        <div class="edui-col-list" style="flex:1.4;">
+          <div style="font-size:10px;color:#38d9ff;letter-spacing:1.6px;margin-bottom:4px;">ACTIVE MISSIONS (${missions.length} / 5)</div>
+          <div id="edui-tx-missions" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+        <div class="edui-col-detail" style="width:245px;">
+          <div style="font-size:11px;color:#38ff7a;letter-spacing:1.6px;font-weight:bold;">BOUNTY VOUCHERS</div>
+          <div style="font-size:18px;color:#38ff7a;font-weight:bold;">${fmtCr(bounties)}</div>
+          <div style="font-size:10px;opacity:0.8;">Redeem at any Starport via Starport Services → Contacts.</div>
+          <div class="edui-kv"><span>CONFIRMED KILLS</span><span>${kills}</span></div>
+          <div class="edui-kv"><span>ACTIVE FINES</span><span>0 CR</span></div>
+          <div class="edui-kv"><span>NOTORIETY</span><span>0</span></div>
+        </div>
+      </div>
+    `;
+
+    const mWrap = document.getElementById('edui-tx-missions');
+    if (!missions.length) {
+      mWrap.innerHTML = `<div style="font-size:11px;opacity:0.68;padding:12px;">No active contracts. Dock at any Starport and open the Mission Board.</div>`;
+      return;
+    }
+
+    missions.forEach((m, idx) => {
+      const ready = m.destId === curSys.id;
+      const card = document.createElement('div');
+      card.className = 'edui-row' + (ready ? ' locked' : '');
+      card.style.flexDirection = 'column';
+      card.style.alignItems = 'stretch';
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <b style="color:${ready ? '#38ff7a' : '#fff'}">${m.title}</b>
+          <span style="color:#38ff7a;font-weight:bold;">${fmtCr(m.reward)}</span>
+        </div>
+        <div class="meta">DESTINATION: ${m.destName} (${m.destPort}) ${m.cargoQty ? `• ${m.cargoQty}T CARGO` : '• DATA'}</div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          ${ready
+            ? `<button class="edui-btn green" data-a="dock" style="flex:1;">DOCK AT ${m.destPort} TO CLAIM</button>`
+            : `<button class="edui-btn cyan" data-a="map" style="flex:1;">OPEN IN GALAXY MAP</button>`
+          }
+          <button class="edui-btn red" data-a="drop">ABANDON</button>
+        </div>
+      `;
+      card.querySelector('[data-a="map"]')?.addEventListener('click', () => {
+        const s = galaxy.find(x => x.id === m.destId);
+        closePanel(); gmap.open(); if (s) gmap.select(s);
+      });
+      card.querySelector('[data-a="dock"]')?.addEventListener('click', () => {
+        if (E.getSystem().station) E.setTarget(E.getSystem().station);
+        state.activeTab.external = 'contacts';
+        renderActivePanel();
+      });
+      card.querySelector('[data-a="drop"]').onclick = () => {
+        P3.cmdr.missions.splice(idx, 1); P3.saveCmdr();
+        audio.beep(420, 0.08, 0.14); renderActivePanel();
+      };
+      mWrap.appendChild(card);
+    });
+  }
+
+  function renderExternalContacts(body) {
+    const sys = E.getSystem();
+    const curTarget = E.getTarget();
+    const contacts = sys.entities
+      .filter(e => e.radarVisible || e.type === 'STATION' || e.type === 'BEACON')
+      .map(e => ({ e, d: ship.pos.distTo(e.pos) }))
+      .filter(x => x.d <= 25000 || x.e.type === 'STATION')
+      .sort((a, b) => a.d - b.d);
+
+    if (!state.selectedContactId || !contacts.some(c => c.e.id === state.selectedContactId)) {
+      state.selectedContactId = (curTarget && contacts.some(c => c.e.id === curTarget.id))
+        ? curTarget.id : contacts[0]?.e.id || null;
+    }
+    const sel = contacts.find(c => c.e.id === state.selectedContactId) || contacts[0];
+
+    body.innerHTML = `
+      <div class="edui-split">
+        <div class="edui-col-list" id="edui-con-list"></div>
+        <div class="edui-col-detail" id="edui-con-detail"></div>
+      </div>
+    `;
+
+    const listEl = document.getElementById('edui-con-list');
+    if (!contacts.length) {
+      listEl.innerHTML = `<div style="font-size:11px;opacity:0.65;padding:12px;">No contacts within sensor range (25 km).</div>`;
+      return;
+    }
+
+    contacts.forEach(({ e, d }) => {
+      const isPirate = !!e._p4Pirate;
+      const isLocked = curTarget && curTarget.id === e.id;
+      const row = document.createElement('div');
+      row.className = 'edui-row' +
+        (e.id === state.selectedContactId ? ' selected' : '') +
+        (isPirate ? ' hostile' : (isLocked ? ' locked' : ''));
+      const tag = isPirate
+        ? `<span style="color:#ff4444">WANTED • ${fmtCr(e._p4Pirate.bounty)}</span>`
+        : (e.type === 'STATION' ? 'CORIOLIS STARPORT' : (e.type === 'CARGO' ? 'SCOOPABLE OBJECT' : 'CLEAN VESSEL'));
+      row.innerHTML = `
+        <div>
+          <div>${isLocked ? '◈ ' : ''}${e.name}</div>
+          <span class="meta">${tag}</span>
+        </div>
+        <div style="font-weight:bold;white-space:nowrap;">${fmtDist(d)}</div>
+      `;
+      row.onclick = () => {
+        state.selectedContactId = e.id;
+        audio.beep(660, 0.03, 0.09);
+        renderActivePanel();
+      };
+      listEl.appendChild(row);
+    });
+
+    const det = document.getElementById('edui-con-detail');
+    if (!sel) return;
+    const e = sel.e;
+    const dockObj = P61 ? P61.odock : P3?.dock;
+
+    let extraHtml = '';
+    if (e.type === 'STATION' && P3) {
+      const inRange = sel.d <= 7500 && !ship.supercruise;
+      const cleared = dockObj?.status === 'CLEARED';
+      extraHtml = `
+        <div class="edui-kv"><span>CLEARANCE RANGE</span><span style="color:${inRange ? '#38ff7a' : '#ff6666'}">${inRange ? 'IN RANGE (<7.5KM)' : 'TOO FAR'}</span></div>
+        <div class="edui-kv"><span>DOCK STATUS</span><span>${dockObj?.status || 'NONE'}</span></div>
+        <button class="edui-btn ${cleared ? '' : 'green'}" id="edui-con-dock" ${(!inRange && !cleared) ? 'disabled' : ''}>
+          ${cleared ? `CANCEL PAD ${dockObj.pad?.label || '01'} [8]` : 'REQUEST DOCKING [8]'}
+        </button>
+        ${cleared ? `<button class="edui-btn cyan" id="edui-con-auto">${dockObj.autoMode === 'DOCK' ? 'CANCEL AUTO-DOCK [9]' : 'ENGAGE AUTO-DOCK [9]'}</button>` : ''}
+      `;
+    } else if (e._p4Pirate) {
+      const p = e._p4Pirate;
+      extraHtml = `
+        <div class="edui-kv"><span>LEGAL STATUS</span><span style="color:#ff4444">WANTED</span></div>
+        <div class="edui-kv"><span>BOUNTY</span><span style="color:#38ff7a">${fmtCr(p.bounty)}</span></div>
+        <div class="edui-kv"><span>SHIELDS / HULL</span><span>${Math.round((p.shields / p.maxShields) * 100)}% / ${Math.round((p.hull / p.maxHull) * 100)}%</span></div>
+        <button class="edui-btn red" id="edui-con-sub">INSPECT SUB-TARGETS</button>
+      `;
+    } else if (e.type === 'CARGO' && P4) {
+      extraHtml = `
+        <button class="edui-btn cyan" id="edui-con-scoop">${P4.combat.cargoScoop ? 'CLOSE CARGO SCOOP [O]' : 'DEPLOY CARGO SCOOP [O]'}</button>
+      `;
+    }
+
+    det.innerHTML = `
+      <div style="font-size:13px;font-weight:bold;color:#fff;">${e.name}</div>
+      <div style="font-size:10px;color:#38d9ff;">${e.type}</div>
+      <div class="edui-kv"><span>DISTANCE</span><span>${fmtDist(sel.d)}</span></div>
+      <button class="edui-btn cyan" id="edui-con-lock">◈ LOCK TARGET</button>
+      ${extraHtml}
+    `;
+
+    document.getElementById('edui-con-lock').onclick = () => {
+      E.setTarget(e); audio.beep(840, 0.06, 0.15);
+      E.pushInfo(`TARGET LOCKED // ${e.name}`, 'cyan'); renderActivePanel();
+    };
+    document.getElementById('edui-con-dock')?.addEventListener('click', () => {
+      P3.requestOrCancelDocking(); renderActivePanel();
+    });
+    document.getElementById('edui-con-auto')?.addEventListener('click', () => {
+      P3.toggleAutoDock(); closePanel();
+    });
+    document.getElementById('edui-con-sub')?.addEventListener('click', () => {
+      E.setTarget(e); state.activeTab.external = 'target'; renderActivePanel();
+    });
+    document.getElementById('edui-con-scoop')?.addEventListener('click', () => {
+      P4.toggleCargoScoop(); renderActivePanel();
+    });
+  }
+
+  function renderExternalTarget(body) {
+    const tgt = E.getTarget();
+    if (!tgt || tgt.isStarSystem || tgt.type !== 'SHIP') {
+      body.innerHTML = `
+        <div style="padding:26px;text-align:center;opacity:0.8;font-size:12px;">
+          <div style="font-size:14px;color:#38d9ff;margin-bottom:8px;">NO VESSEL TARGETED</div>
+          <div>Lock any ship via <b>CONTACTS</b>, <b>[T] Target Ahead</b>, or <b>[/] Target Pirate</b> to inspect &amp; pinpoint internal subsystems.</div>
+        </div>
+      `;
+      return;
+    }
+
+    const p = tgt._p4Pirate;
+    const sub = ensureSubsystems(tgt) || { powerPlant: 100, thrusters: 100, shields: 100, weapons: 100, fsd: 100 };
+    const shdPct = p ? Math.round((p.shields / p.maxShields) * 100) : 100;
+    const hullPct = p ? Math.round((p.hull / p.maxHull) * 100) : 100;
+    const activeMeta = SUBSYSTEMS.find(s => s.key === state.selectedSubKey) || SUBSYSTEMS[0];
+
+    body.innerHTML = `
+      <div class="edui-split">
+        <div class="edui-col-list" id="edui-sub-list"></div>
+        <div class="edui-col-detail">
+          <div style="font-size:13px;font-weight:bold;color:#fff;">${tgt.name}</div>
+          <div style="font-size:10px;color:${p ? '#ff4444' : '#38ff7a'};font-weight:bold;">
+            ${p ? `WANTED // ${fmtCr(p.bounty)}` : 'CLEAN VESSEL'}
+          </div>
+          <div>
+            <div class="edui-kv"><span>SHIELDS</span><span>${shdPct}%</span></div>
+            <div class="edui-bar-wrap"><div class="edui-bar-fill cyan" style="width:${shdPct}%"></div></div>
+          </div>
+          <div>
+            <div class="edui-kv"><span>HULL INTEGRITY</span><span>${hullPct}%</span></div>
+            <div class="edui-bar-wrap"><div class="edui-bar-fill" style="width:${hullPct}%"></div></div>
+          </div>
+          <div style="margin-top:6px;padding:8px;background:rgba(56,217,255,0.08);border:1px solid rgba(56,217,255,0.35);font-size:10px;line-height:1.45;">
+            <div style="color:#38d9ff;font-weight:bold;">TARGETED SUBSYSTEM:</div>
+            <div style="color:#fff;margin:2px 0;">${activeMeta.label} (${Math.round(sub[activeMeta.key])}%)</div>
+            <div style="opacity:0.85;">${activeMeta.effect}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const listEl = document.getElementById('edui-sub-list');
+    SUBSYSTEMS.forEach(s => {
+      const hp = Math.round(sub[s.key]);
+      const isSel = state.selectedSubKey === s.key;
+      const statusCol = hp <= 0 ? '#ff3b3b' : (hp < 50 ? '#ffaa44' : '#38ff7a');
+      const row = document.createElement('div');
+      row.className = 'edui-row' + (isSel ? ' selected locked' : '');
+      row.innerHTML = `
+        <div style="flex:1;">
+          <div>${isSel ? '⊕ ' : ''}${s.label}</div>
+          <div class="edui-bar-wrap" style="height:5px;"><div class="edui-bar-fill ${hp <= 0 ? 'red' : (hp < 50 ? '' : 'green')}" style="width:${hp}%"></div></div>
+        </div>
+        <div style="min-width:64px;text-align:right;color:${statusCol};font-weight:bold;">${hp <= 0 ? 'OFFLINE' : hp + '%'}</div>
+      `;
+      row.onclick = () => {
+        state.selectedSubKey = s.key;
+        audio.beep(860, 0.05, 0.14);
+        E.pushInfo(`SUB-TARGET LOCKED // ${s.label}`, 'cyan');
+        renderActivePanel();
+      };
+      listEl.appendChild(row);
+    });
+  }
+
+  /* =========================================================================
+     06. PANEL [2] COMMS PANEL — 4 TRUE-TO-GAME TABS
+     ========================================================================= */
+  function renderCommsLocal(body) {
+    body.innerHTML = `
+      <div class="edui-chat-log" id="edui-chat-log"></div>
+      <div class="edui-chat-input-bar">
+        <input type="text" id="edui-comms-input" placeholder="TRANSMIT ON [LOCAL] (TRY /o7, /help, /clear)..." autocomplete="off" />
+        <button class="edui-btn cyan" id="edui-comms-send">SEND</button>
+      </div>
+    `;
+    const logEl = document.getElementById('edui-chat-log');
+    state.commsLog.forEach(m => {
+      const div = document.createElement('div');
+      div.className = `edui-msg ${m.cls}`;
+      div.innerHTML = `<div class="hdr"><span>${m.sender}</span><span>${m.time}</span></div><div>${m.text}</div>`;
+      logEl.appendChild(div);
+    });
+    logEl.scrollTop = logEl.scrollHeight;
+
+    const inp = document.getElementById('edui-comms-input');
+    const send = () => {
+      const txt = inp.value.trim();
+      if (!txt) return;
+      inp.value = '';
+      if (txt === '/clear') {
+        state.commsLog.length = 0;
+        addCommsMessage('COMMS', 'Channel buffer cleared.', 'atc');
+      } else if (txt === '/o7') {
+        addCommsMessage('CMDR (LOCAL)', 'o7 Fly safe, Commanders!', 'player');
+        audio.beep(880, 0.05, 0.12);
+      } else if (txt === '/help') {
+        addCommsMessage('COMMS HELP', 'Commands: /o7 (salute), /clear (clear feed), /time (Galactic UTC). Use [1-4] for cockpit panels.', 'atc');
+      } else if (txt === '/time') {
+        addCommsMessage('GALACTIC CLOCK', `${eliteDateStr()} // ${utcStamp()} UTC`, 'atc');
+      } else {
+        addCommsMessage('CMDR (LOCAL)', txt, 'player');
+        audio.beep(760, 0.04, 0.1);
+      }
+      renderActivePanel();
+    };
+    document.getElementById('edui-comms-send').onclick = send;
+    inp.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.code === 'Enter') { e.preventDefault(); send(); }
+      if (e.code === 'Escape') { e.preventDefault(); inp.blur(); closePanel(); }
+    });
+  }
+
+  function renderCommsInbox(body) {
+    state.inbox.forEach(m => { m.unread = false; });
+    state.unreadComms = 0;
+    updateBadges();
+
+    body.innerHTML = `<div class="edui-chat-log" id="edui-inb-list"></div>`;
+    const wrap = document.getElementById('edui-inb-list');
+    if (!state.inbox.length) {
+      wrap.innerHTML = `<div style="opacity:0.65;padding:12px;">Inbox empty.</div>`;
+      return;
+    }
+    state.inbox.forEach((m, idx) => {
+      const div = document.createElement('div');
+      div.className = 'edui-msg atc';
+      div.innerHTML = `
+        <div class="hdr"><span>${m.sender} // <b>${m.title}</b></span><span>${m.time}</span></div>
+        <div style="color:#fff;margin-bottom:5px;">${m.body}</div>
+        <button class="edui-btn" data-del="${idx}" style="padding:2px 7px;font-size:9.5px;">DELETE</button>
+      `;
+      div.querySelector('[data-del]').onclick = () => {
+        state.inbox.splice(idx, 1); audio.beep(480, 0.04, 0.1); renderActivePanel();
+      };
+      wrap.appendChild(div);
+    });
+  }
+
+  function renderCommsHistory(body) {
+    body.innerHTML = `<div class="edui-chat-log" id="edui-hist-list"></div>`;
+    const wrap = document.getElementById('edui-hist-list');
+    if (!state.history.length) {
+      wrap.innerHTML = `<div style="opacity:0.65;padding:12px;">No recent vessel or starport contacts logged this session.</div>`;
+      return;
+    }
+    state.history.forEach(h => {
+      const div = document.createElement('div');
+      div.className = 'edui-row';
+      div.innerHTML = `
+        <div><div>${h.name}</div><span class="meta">${h.role} • ${h.location}</span></div>
+        <div style="font-size:10px;opacity:0.8;">${h.time}</div>
+      `;
+      wrap.appendChild(div);
+    });
+  }
+
+  function renderCommsOptions(body) {
+    body.innerHTML = `
+      <div style="padding:12px;display:flex;flex-direction:column;gap:8px;">
+        <div class="edui-filter ${state.commsOpt.showNpc ? 'on' : ''}" id="edui-opt-npc">
+          <span>SHOW NPC PIRATE &amp; TRAFFIC CHATTER</span><span>${state.commsOpt.showNpc ? 'ENABLED' : 'MUTED'}</span>
+        </div>
+        <div class="edui-filter ${state.commsOpt.autoFlash ? 'on' : ''}" id="edui-opt-flash">
+          <span>UNREAD BADGE ON INCOMING MESSAGES</span><span>${state.commsOpt.autoFlash ? 'ON' : 'OFF'}</span>
+        </div>
+        <div class="edui-filter ${!audio.muted ? 'on' : ''}" id="edui-opt-audio">
+          <span>COVAS &amp; SHIP AUDIO OUTPUT [N]</span><span>${audio.muted ? 'MUTED' : 'ACTIVE'}</span>
+        </div>
+      </div>
+    `;
+    document.getElementById('edui-opt-npc').onclick = () => { state.commsOpt.showNpc = !state.commsOpt.showNpc; audio.beep(720, 0.04, 0.1); renderActivePanel(); };
+    document.getElementById('edui-opt-flash').onclick = () => { state.commsOpt.autoFlash = !state.commsOpt.autoFlash; audio.beep(720, 0.04, 0.1); renderActivePanel(); };
+    document.getElementById('edui-opt-audio').onclick = () => { audio.setMuted(!audio.muted); renderActivePanel(); };
+  }
+
+  /* =========================================================================
+     07. PANEL REGISTRY & OPEN / CLOSE / RENDER ENGINE
+     ========================================================================= */
+  function registerPanel(id, config) {
+    registry[id] = config;
+    if (config.tabs?.length && !config.tabs.some(t => t.id === state.activeTab[id])) {
+      state.activeTab[id] = config.tabs[0].id;
+    }
+    if (state.activePanel === id) renderActivePanel();
+  }
+
+  registerPanel('external', {
+    title: 'EXTERNAL PANEL // LEFT',
+    tabs: [
+      { id: 'nav',          label: 'NAVIGATION',   render: renderExternalNav },
+      { id: 'transactions', label: 'TRANSACTIONS', render: renderExternalTransactions },
+      { id: 'contacts',     label: 'CONTACTS',     render: renderExternalContacts },
+      { id: 'target',       label: 'TARGET',       render: renderExternalTarget }
+    ]
+  });
+
+  registerPanel('comms', {
+    title: 'COMMS PANEL // TOP-LEFT',
+    tabs: [
+      { id: 'local',   label: 'LOCAL',   render: renderCommsLocal },
+      { id: 'inbox',   label: 'INBOX',   render: renderCommsInbox },
+      { id: 'history', label: 'HISTORY', render: renderCommsHistory },
+      { id: 'options', label: 'OPTIONS', render: renderCommsOptions }
+    ]
+  });
+
+  // Clean fallback placeholders for Part 2 of 2 (replaced automatically when Part 2 loads)
+  const makePart2Placeholder = (name) => (body) => {
+    body.innerHTML = `
+      <div style="padding:26px;text-align:center;font-size:12px;">
+        <div style="color:#38d9ff;font-size:14px;font-weight:bold;margin-bottom:8px;">${name} READY</div>
+        <div style="opacity:0.85;">Append <b>Part 2 of 2</b> directly after this script block to activate the Role Panel [3] and the 7-tab Internal/Ship Panel [4].</div>
+      </div>
+    `;
+  };
+  registerPanel('role', {
+    title: 'ROLE PANEL // HELM',
+    tabs: [{ id: 'helm', label: 'HELM', render: makePart2Placeholder('ROLE PANEL [3]') }]
+  });
+  registerPanel('internal', {
+    title: 'INTERNAL PANEL // RIGHT',
+    tabs: [{ id: 'home', label: 'HOME', render: makePart2Placeholder('INTERNAL / SHIP PANEL [4]') }]
+  });
+
+  function renderActivePanel() {
+    const id = state.activePanel;
+    if (!id || !registry[id]) return;
+    const cfg = registry[id];
+    const tabsEl = document.getElementById(`edui-tabs-${id}`);
+    const bodyEl = document.getElementById(`edui-body-${id}`);
+    const subEl  = document.getElementById(`edui-sub-${id}`);
+
+    const curTabId = state.activeTab[id] || cfg.tabs[0].id;
+    const activeTabObj = cfg.tabs.find(t => t.id === curTabId) || cfg.tabs[0];
+    state.activeTab[id] = activeTabObj.id;
+
+    if (subEl) subEl.textContent = activeTabObj.label;
+
+    tabsEl.innerHTML = '';
+    cfg.tabs.forEach(t => {
+      const b = document.createElement('button');
+      b.className = 'edui-tab' + (t.id === activeTabObj.id ? ' active' : '');
+      b.textContent = t.label;
+      b.onclick = () => {
+        state.activeTab[id] = t.id;
+        audio.beep(780, 0.04, 0.11);
+        renderActivePanel();
+      };
+      tabsEl.appendChild(b);
+    });
+
+    bodyEl.innerHTML = '';
+    activeTabObj.render(bodyEl);
+  }
+
+  function openPanel(id, tabId = null) {
+    if (!isFlightUIAvailable()) return;
+    if (tabId) state.activeTab[id] = tabId;
+    state.activePanel = id;
+
+    Object.entries(panelEls).forEach(([k, el]) => el.classList.toggle('open', k === id));
+    dockStrip.querySelectorAll('.edui-dock-key').forEach(b => b.classList.toggle('active', b.dataset.panel === id));
+    document.body.classList.toggle('edui-left-open', id === 'external' || id === 'comms');
+    document.body.classList.toggle('edui-right-open', id === 'internal');
+
+    if (id === 'comms') { state.unreadComms = 0; updateBadges(); }
+    audio.beep(720, 0.05, 0.13);
+    renderActivePanel();
+  }
+
+  function closePanel() {
+    if (!state.activePanel) return;
+    state.activePanel = null;
+    Object.values(panelEls).forEach(el => el.classList.remove('open'));
+    dockStrip.querySelectorAll('.edui-dock-key').forEach(b => b.classList.remove('active'));
+    document.body.classList.remove('edui-left-open', 'edui-right-open');
+    audio.beep(500, 0.05, 0.11);
+  }
+
+  function togglePanel(id) {
+    if (state.activePanel === id) closePanel();
+    else openPanel(id);
+  }
+
+  dockStrip.querySelectorAll('.edui-dock-key').forEach(btn => {
+    btn.onclick = () => togglePanel(btn.dataset.panel);
+  });
+
+  /* =========================================================================
+     08. CLEAN [1] [2] [3] [4] KEYBIND RECLAIM (PATCH 1.1 SAFE; F1-F4 KEEP PIPS)
+     ========================================================================= */
+  const PANEL_KEYS = { Digit1: 'external', Digit2: 'comms', Digit3: 'role', Digit4: 'internal' };
+  let blockNextSyntheticPip = false;
+
+  // Intercept Patch 1.1's early capture listener on Digit2/3/4 cleanly without breaking F1-F4 PIPs
+  const origStopImm = Event.prototype.stopImmediatePropagation;
+  Event.prototype.stopImmediatePropagation = function () {
+    if (
+      this instanceof KeyboardEvent &&
+      this.type === 'keydown' &&
+      !this._elitePatch &&
+      !this._eduiHandled &&
+      (this.code === 'Digit2' || this.code === 'Digit3' || this.code === 'Digit4') &&
+      document.activeElement?.tagName !== 'INPUT' &&
+      document.activeElement?.tagName !== 'TEXTAREA' &&
+      isFlightUIAvailable()
+    ) {
+      this._eduiHandled = true;
+      blockNextSyntheticPip = true;
+      setTimeout(() => { blockNextSyntheticPip = false; }, 20);
+      if (!this.repeat) togglePanel(PANEL_KEYS[this.code]);
+      return origStopImm.call(this);
+    }
+    return origStopImm.call(this);
+  };
+
+  const origAllocPip = ship.allocPip.bind(ship);
+  ship.allocPip = function (ch) {
+    if (blockNextSyntheticPip) { blockNextSyntheticPip = false; return false; }
+    return origAllocPip(ch);
+  };
+
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch || e._eduiHandled) return;
+    if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') return;
+    if (!isFlightUIAvailable()) return;
+
+    if (PANEL_KEYS[e.code]) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e._eduiHandled = true;
+      if (!e.repeat) togglePanel(PANEL_KEYS[e.code]);
+      return;
+    }
+
+    if (e.code === 'Escape' && state.activePanel) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closePanel();
+    }
+  }, true);
+
+  /* =========================================================================
+     09. SUB-TARGET HUD READOUT & PERIODIC CLOCK / LIVE PANEL REFRESH
+     ========================================================================= */
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (!target || !target._p4Pirate || !target._eduiSub || s.fsdState === 'WITCHSPACE' || gmap?.isOpen || isDocked()) return;
+    const subMeta = SUBSYSTEMS.find(x => x.key === state.selectedSubKey);
+    if (!subMeta) return;
+    const hp = Math.round(target._eduiSub[subMeta.key]);
+    const ctx = hud.ctx;
+    ctx.save();
+    ctx.fillStyle = hp <= 0 ? '#ff3b3b' : '#38d9ff';
+    ctx.font = 'bold 9.5px Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`SUB: ${subMeta.label} ${hp <= 0 ? 'OFFLINE' : hp + '%'}`, hud.w * 0.5 - 377, hud.h - 203);
+    ctx.restore();
+  };
+
+  let tickAccum = 0;
+  E.addTickHook((dt) => {
+    tickAccum += dt;
+    if (tickAccum < 0.5) return;
+    tickAccum = 0;
+
+    utcEl.textContent = `${eliteDateStr()} // ${utcStamp()} UTC`;
+    const avail = isFlightUIAvailable();
+    dockStrip.style.display = avail ? 'flex' : 'none';
+    if (!avail && state.activePanel) closePanel();
+
+    // Auto-refresh live distance/integrity panels (skip while typing in Comms input)
+    if (state.activePanel && document.activeElement?.id !== 'edui-comms-input') {
+      if (state.activePanel === 'external') renderActivePanel();
+    }
+  });
+
+  updateBadges();
+
+  // Public API consumed by Part 2 of 2 (Role Panel [3] & 7-Tab Internal Panel [4])
+  window.ELITE_TRUE_UI = {
+    state, panelEls, registerPanel,
+    openPanel, closePanel, togglePanel, renderActivePanel,
+    addCommsMessage, addInboxMessage, recordHistory,
+    isFlightUIAvailable, fmtDist, fmtCr, distLy, getMaxJumpRange, utcStamp, eliteDateStr
+  };
+
+  E.pushInfo('TRUE-TO-GAME UI PART 1 ONLINE // [1] EXTERNAL • [2] COMMS • [F1-F4] PIPS', 'cyan');
+})();
+</script>
+  <!-- =========================================================================
+     PHASE 7 — PART 2 OF 2 (APPEND-ONLY): ROLE PANEL [3] & 7-TAB INTERNAL PANEL [4]
+     Requires Part 1 (window.ELITE_TRUE_UI) & ELITE_PHASE2 (auto-integrates Phases 3–6.4).
+     Paste directly after Part 1, immediately before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E  = window.ELITE_PHASE2;
+  const UI = window.ELITE_TRUE_UI;
+  if (!E || !UI || typeof THREE === 'undefined') {
+    console.warn('[ELITE TRUE UI P2] Requires window.ELITE_PHASE2 and Part 1 (window.ELITE_TRUE_UI).');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P4  = window.ELITE_PHASE4 || null;
+  const P5  = window.ELITE_PHASE5 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const P62 = window.ELITE_VISUAL_OVERHAUL || null;
+  const QOL = window.ELITE_UI_QOL || null;
+  const SK  = window.ELITE_SIMPLE_KEYS || null;
+
+  const { scene, camera, ship, audio, gmap } = E;
+  const { fmtCr, utcStamp, eliteDateStr, registerPanel, renderActivePanel, closePanel } = UI;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  /* =========================================================================
+     01. PART 2 STYLES (POWER BARS, FIRE GROUP MATRIX, NIGHT VISION & ROLE GRID)
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'edui-style-p2';
+  style.textContent = `
+    .edui-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .edui-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+    .edui-card {
+      padding: 9px 11px; border: 1px solid rgba(255, 113, 0, 0.34);
+      background: rgba(0, 0, 0, 0.44); display: flex; flex-direction: column; gap: 5px;
+    }
+    .edui-card h4 {
+      margin: 0 0 2px 0; font-size: 10.5px; letter-spacing: 1.6px; color: #38d9ff;
+      border-bottom: 1px solid rgba(56, 217, 255, 0.25); padding-bottom: 3px;
+    }
+    .edui-scroll { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+
+    /* Module Priority Table */
+    .edui-mod-row {
+      display: grid; grid-template-columns: 32px 1fr 56px 68px 54px;
+      align-items: center; gap: 6px; padding: 5px 8px; font-size: 10.5px;
+      border: 1px solid rgba(255, 113, 0, 0.22); background: rgba(0, 0, 0, 0.42);
+    }
+    .edui-mod-row.off { opacity: 0.48; border-style: dashed; }
+    .edui-mod-row.shed { border-color: #ff3b3b; background: rgba(55, 10, 10, 0.45); }
+    .edui-prio-btn {
+      background: rgba(56, 217, 255, 0.14); color: #38d9ff; border: 1px solid rgba(56, 217, 255, 0.55);
+      padding: 2px 0; width: 100%; font-family: inherit; font-size: 10px; font-weight: bold; cursor: pointer;
+    }
+    .edui-prio-btn:hover { background: rgba(56, 217, 255, 0.35); color: #fff; }
+    .edui-pwr-footer {
+      padding: 8px 12px; border-top: 1px solid rgba(255, 113, 0, 0.38);
+      background: rgba(6, 9, 14, 0.82); font-size: 10px; display: flex; flex-direction: column; gap: 5px;
+    }
+
+    /* Fire Group Matrix */
+    .edui-fg-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .edui-fg-table th {
+      padding: 7px 8px; border-bottom: 1px solid var(--amber, #ff7100);
+      color: #38d9ff; font-size: 10px; letter-spacing: 1.4px; text-align: center;
+    }
+    .edui-fg-table th:first-child { text-align: left; }
+    .edui-fg-table td {
+      padding: 6px 8px; border-bottom: 1px dashed rgba(255, 113, 0, 0.22); text-align: center;
+    }
+    .edui-fg-table td:first-child { text-align: left; }
+    .edui-fg-cell {
+      width: 58px; padding: 4px 0; font-family: inherit; font-size: 10.5px; font-weight: bold;
+      cursor: pointer; border: 1px solid rgba(255, 113, 0, 0.35);
+      background: rgba(0, 0, 0, 0.45); color: rgba(255, 170, 68, 0.55);
+    }
+    .edui-fg-cell.p1 { border-color: #ffaa44; color: #fff; background: rgba(255, 113, 0, 0.42); }
+    .edui-fg-cell.p2 { border-color: #38d9ff; color: #fff; background: rgba(56, 217, 255, 0.35); }
+    .edui-fg-col-active { background: rgba(56, 217, 255, 0.08); }
+
+    /* Ship Switches Grid */
+    .edui-switch {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 7px 10px; font-size: 10.5px; cursor: pointer;
+      border: 1px solid rgba(255, 113, 0, 0.32); background: rgba(0, 0, 0, 0.45);
+    }
+    .edui-switch:hover { border-color: var(--amber-bright, #ffaa44); background: rgba(255, 113, 0, 0.16); }
+    .edui-switch.on { border-color: #38d9ff; background: rgba(14, 34, 48, 0.65); color: #fff; }
+    .edui-switch .state { font-weight: bold; color: #ffaa44; }
+    .edui-switch.on .state { color: #38ff7a; }
+
+    /* Tactical Night Vision Screen Overlay */
+    #edui-nv-overlay {
+      position: fixed; inset: 0; z-index: 9; pointer-events: none; display: none;
+      background:
+        repeating-linear-gradient(0deg, rgba(40, 255, 130, 0.035) 0px, rgba(40, 255, 130, 0.035) 1px, transparent 1px, transparent 3px),
+        radial-gradient(circle at center, rgba(20, 255, 130, 0.03) 40%, rgba(10, 90, 50, 0.24) 100%);
+      box-shadow: inset 0 0 60px rgba(40, 255, 130, 0.22);
+    }
+    #edui-nv-overlay.on { display: block; }
+
+    /* Editable Commander Name Input */
+    .edui-inline-inp {
+      background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 113, 0, 0.45);
+      color: #fff; font-family: inherit; font-size: 11px; padding: 3px 6px; width: 135px;
+      text-transform: uppercase; outline: none;
+    }
+    .edui-inline-inp:focus { border-color: #38d9ff; }
+  `;
+  document.head.appendChild(style);
+
+  /* =========================================================================
+     02. PERSISTENT CMDR PROFILE, MODULE POWER & FIRE GROUPS STATE
+     ========================================================================= */
+  const LOCAL_FALLBACK_KEY = 'elite_core_trueui_p2_v1';
+  const store = P3?.cmdr || (() => {
+    try { return JSON.parse(localStorage.getItem(LOCAL_FALLBACK_KEY) || '{}'); } catch (_) { return {}; }
+  })();
+
+  function saveStore() {
+    if (P3?.saveCmdr) P3.saveCmdr();
+    else { try { localStorage.setItem(LOCAL_FALLBACK_KEY, JSON.stringify(store)); } catch (_) {} }
+  }
+
+  if (!store.cmdrName) store.cmdrName = 'CMDR JAMESON';
+  if (!store.shipId) store.shipId = 'ED-01A';
+  if (!Array.isArray(store.visitedSystems)) store.visitedSystems = [E.getSystem().name];
+  if (typeof store.jumpsMade !== 'number') store.jumpsMade = 0;
+  if (typeof store.salvageMats !== 'number') store.salvageMats = 4; // Starter synthesis mats
+
+  const DEFAULT_MODULES = [
+    { id: 'thrusters',   name: 'THRUSTERS',         cls: 'CORE', draw: 2.40, prio: 1, on: true, deployOnly: false },
+    { id: 'fsd',         name: 'FRAME SHIFT DRIVE', cls: 'CORE', draw: 1.15, prio: 1, on: true, deployOnly: false },
+    { id: 'lifesupport', name: 'LIFE SUPPORT',      cls: 'CORE', draw: 0.45, prio: 1, on: true, deployOnly: false },
+    { id: 'distributor', name: 'POWER DISTRIBUTOR', cls: 'CORE', draw: 0.70, prio: 1, on: true, deployOnly: false },
+    { id: 'sensors',     name: 'SENSORS',           cls: 'CORE', draw: 0.42, prio: 2, on: true, deployOnly: false },
+    { id: 'shields',     name: 'SHIELD GENERATOR',  cls: 'OPT',  draw: 1.85, prio: 2, on: true, deployOnly: false },
+    { id: 'scoop',       name: 'FUEL SCOOP',        cls: 'OPT',  draw: 0.55, prio: 4, on: true, deployOnly: false },
+    { id: 'cargohatch',  name: 'CARGO HATCH',       cls: 'UTIL', draw: 0.50, prio: 5, on: true, deployOnly: false },
+    { id: 'pulse',       name: '1F PULSE LASERS',   cls: 'WEP',  draw: 1.30, prio: 3, on: true, deployOnly: true },
+    { id: 'mc',          name: '1G MULTICANNONS',   cls: 'WEP',  draw: 0.95, prio: 3, on: true, deployOnly: true },
+    { id: 'mining',      name: '1D MINING LASER',   cls: 'WEP',  draw: 0.85, prio: 4, on: true, deployOnly: true }
+  ];
+
+  if (!Array.isArray(store.uiModules) || store.uiModules.length !== DEFAULT_MODULES.length) {
+    store.uiModules = DEFAULT_MODULES.map(m => ({ ...m }));
+  }
+
+  // Fire Group Matrix: 3 groups (A=0, B=1, C=2); values: 0 = Off, 1 = Primary, 2 = Secondary
+  if (!store.fireMatrix) {
+    store.fireMatrix = {
+      pulse:  [1, 0, 1],
+      mc:     [2, 0, 0],
+      mining: [0, 1, 2]
+    };
+  }
+  if (typeof store.activeMatrixGroup !== 'number') store.activeMatrixGroup = 0;
+
+  const sysState = {
+    lightsOn: false,
+    nightVision: false,
+    rebootTimer: 0,
+    ejectArmed: false,
+    ejectCountdown: 0,
+    powerPlantCap: 10.60,
+    shedIds: new Set(),
+    lastSysName: E.getSystem().name,
+    volume: 0.30,
+    galnetReading: null
+  };
+
+  function getMod(id) {
+    return store.uiModules.find(m => m.id === id);
+  }
+  function isModPowered(id) {
+    const m = getMod(id);
+    return !!(m && m.on && !sysState.shedIds.has(id) && sysState.rebootTimer <= 0);
+  }
+
+  function evaluatePowerGrid() {
+    const spec = P5 ? P5.getActiveSpec() : null;
+    // Higher-tier ships carry larger Power Plants
+    sysState.powerPlantCap = spec ? +(9.8 + spec.firepowerMult * 2.2).toFixed(2) : 10.60;
+    const deployed = !!(P4?.combat?.hardpoints);
+
+    let retractedDraw = 0;
+    let deployedDraw = 0;
+    store.uiModules.forEach(m => {
+      if (!m.on) return;
+      deployedDraw += m.draw;
+      if (!m.deployOnly) retractedDraw += m.draw;
+    });
+
+    // Authentic Priority Power Shedding if active draw exceeds 100% of Power Plant!
+    sysState.shedIds.clear();
+    let activeDraw = deployed ? deployedDraw : retractedDraw;
+    if (activeDraw > sysState.powerPlantCap) {
+      for (let prio = 5; prio >= 2 && activeDraw > sysState.powerPlantCap; prio--) {
+        store.uiModules.forEach(m => {
+          if (activeDraw <= sysState.powerPlantCap) return;
+          if (m.on && m.prio === prio && (!m.deployOnly || deployed)) {
+            sysState.shedIds.add(m.id);
+            activeDraw -= m.draw;
+          }
+        });
+      }
+    }
+    return { retractedDraw, deployedDraw, cap: sysState.powerPlantCap, activeDraw };
+  }
+
+  /* =========================================================================
+     03. REAL 3D SHIP HEADLIGHTS, NIGHT VISION & REBOOT/REPAIR ENGINE
+     ========================================================================= */
+  // Real 3D Cockpit Floodlight attached to camera
+  const shipLight = new THREE.SpotLight(0xdcf2ff, 0, 2800, Math.PI / 5.2, 0.45, 1.15);
+  shipLight.position.set(0, -1.2, -0.5);
+  const shipLightTarget = new THREE.Object3D();
+  shipLightTarget.position.set(0, -1.2, -120);
+  camera.add(shipLight);
+  camera.add(shipLightTarget);
+  shipLight.target = shipLightTarget;
+
+  // Tactical Night Vision Ambient Light + Emerald Overlay
+  const nvLight = new THREE.AmbientLight(0x28ff88, 0);
+  scene.add(nvLight);
+  const nvOverlay = document.createElement('div');
+  nvOverlay.id = 'edui-nv-overlay';
+  document.body.appendChild(nvOverlay);
+
+  function toggleShipLights() {
+    sysState.lightsOn = !sysState.lightsOn;
+    shipLight.intensity = sysState.lightsOn ? 3.8 : 0;
+    audio.beep(sysState.lightsOn ? 880 : 480, 0.06, 0.14);
+    E.pushInfo(`SHIP LIGHTS ${sysState.lightsOn ? 'ON' : 'OFF'}`, sysState.lightsOn ? 'cyan' : '');
+    if (UI.state.activePanel) renderActivePanel();
+  }
+
+  function toggleNightVision() {
+    sysState.nightVision = !sysState.nightVision;
+    nvLight.intensity = sysState.nightVision ? 0.72 : 0;
+    nvOverlay.classList.toggle('on', sysState.nightVision);
+    audio.beep(sysState.nightVision ? 960 : 520, 0.08, 0.15);
+    E.pushInfo(`NIGHT VISION ${sysState.nightVision ? 'ENGAGED' : 'OFF'}`, sysState.nightVision ? 'cyan' : '');
+    if (UI.state.activePanel) renderActivePanel();
+  }
+
+  function startRebootRepair() {
+    if (sysState.rebootTimer > 0) return;
+    if (ship.supercruise || ship.fsdState !== 'IDLE') {
+      E.pushInfo('DROP FROM SUPERCRUISE TO REBOOT / REPAIR', 'warn');
+      return;
+    }
+    sysState.rebootTimer = 4.2;
+    ship.throttle = 0;
+    closePanel();
+    audio.beep(260, 0.25, 0.25);
+    audio.speak('Initiating reboot and repair sequence');
+    E.pushInfo('REBOOT / REPAIR IN PROGRESS (4 SECONDS)...', 'warn');
+  }
+
+  function syncActiveFireGroupToPhase4() {
+    if (!P4?.combat) return;
+    const g = store.activeMatrixGroup;
+    const hasMining = store.fireMatrix.mining[g] > 0;
+    const hasCombat = store.fireMatrix.pulse[g] > 0 || store.fireMatrix.mc[g] > 0;
+    P4.combat.fireGroup = (hasMining && !hasCombat) ? 1 : 0;
+  }
+
+  // Wrap ship.update to enforce Module Power states, Fire Group Matrix, Reboot/Repair & Visit Tracking
+  const prevShipUpdate = ship.update.bind(ship);
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    // Track visited star systems & jumps
+    if (sys.name !== sysState.lastSysName) {
+      sysState.lastSysName = sys.name;
+      store.jumpsMade = (store.jumpsMade || 0) + 1;
+      if (!store.visitedSystems.includes(sys.name)) {
+        store.visitedSystems.push(sys.name);
+        UI.addInboxMessage('SYSTEM DISCOVERED', 'UNIVERSAL CARTOGRAPHICS', `First logged visit to ${sys.name} (${sys.data.starClass}-Class). Explorer progress updated.`);
+      }
+      saveStore();
+    }
+
+    evaluatePowerGrid();
+
+    // 1. Reboot / Repair Power-Down Sequence
+    if (sysState.rebootTimer > 0) {
+      sysState.rebootTimer -= dt;
+      ship.throttle = 0;
+      ship.vel.set(ship.vel.x * (1 - 1.5 * dt), ship.vel.y * (1 - 1.5 * dt), ship.vel.z * (1 - 1.5 * dt));
+      ship.heat = Math.max(22, ship.heat - 8 * dt);
+      if (sysState.rebootTimer <= 0) {
+        sysState.rebootTimer = 0;
+        store.uiModules.forEach(m => { m.on = true; });
+        if (!ship.shieldsOnline || ship.shields < 50) {
+          ship.shields = 50;
+          ship.shieldsOnline = true;
+        }
+        ship.hull = Math.min(100, ship.hull + 5);
+        saveStore();
+        audio.beep(880, 0.14, 0.22);
+        audio.speak('Reboot complete. Systems online');
+        E.pushInfo('REBOOT COMPLETE // SHIELDS RESTORED TO 50%', 'cyan');
+      }
+      return;
+    }
+
+    // 2. Emergency Eject Countdown
+    if (sysState.ejectCountdown > 0) {
+      sysState.ejectCountdown -= dt;
+      if (sysState.ejectCountdown <= 0) {
+        sysState.ejectCountdown = 0;
+        sysState.ejectArmed = false;
+        ship.hull = 0;
+        // Trigger Phase 4 rebuy flow safely via a tiny hull hit or direct fallback
+        const rebuyModal = document.getElementById('p4-rebuy');
+        if (rebuyModal) rebuyModal.classList.add('open');
+        audio.speak('Escape pod launched');
+        E.pushInfo('EMERGENCY ESCAPE POD LAUNCHED', 'warn');
+        return;
+      }
+    }
+
+    // 3. Enforce Module ON/OFF states (Thrusters, Shields, Weapons, Scoop, Cargo Hatch)
+    const thrOn = isModPowered('thrusters');
+    const effInp = thrOn ? inp : { pitch: 0, roll: 0, yaw: 0, strafeX: 0, strafeY: 0 };
+    if (!thrOn && !ship.supercruise) ship.throttle = 0;
+
+    // Mask P4 firing if weapon module is unpowered or unassigned in active Fire Group
+    let savedP = false, savedS = false;
+    if (P4?.combat) {
+      savedP = P4.combat.firingPrimary;
+      savedS = P4.combat.firingSecondary;
+      const g = store.activeMatrixGroup;
+      if (P4.combat.fireGroup === 0) {
+        if (!isModPowered('pulse') || store.fireMatrix.pulse[g] === 0) P4.combat.firingPrimary = false;
+        if (!isModPowered('mc') || store.fireMatrix.mc[g] === 0) P4.combat.firingSecondary = false;
+      } else {
+        if (!isModPowered('mining') || store.fireMatrix.mining[g] === 0) P4.combat.firingPrimary = false;
+      }
+      if (!isModPowered('cargohatch') && P4.combat.cargoScoop) {
+        P4.combat.cargoScoop = false;
+      }
+    }
+
+    const prevFuel = ship.fuel;
+    prevShipUpdate(dt, effInp, sys, aud, info, cb);
+
+    if (P4?.combat) {
+      P4.combat.firingPrimary = savedP;
+      P4.combat.firingSecondary = savedS;
+    }
+
+    if (!isModPowered('shields')) {
+      ship.shields = 0;
+      ship.shieldsOnline = false;
+    }
+    if (!isModPowered('scoop') && ship.scooping) {
+      ship.scooping = false;
+      ship.scoopRate = 0;
+      ship.fuel = Math.min(ship.fuel, prevFuel);
+    }
+    // Slight heat reduction when optional modules are shut down
+    const offCount = store.uiModules.filter(m => !m.on).length;
+    if (offCount > 0 && !ship.silentRunning) {
+      ship.heat = Math.max(18, ship.heat - offCount * 0.45 * dt);
+    }
+  };
+
+  /* =========================================================================
+     04. PILOTS FEDERATION RANKS & GALNET NEWS GENERATOR
+     ========================================================================= */
+  const COMBAT_RANKS   = ['HARMLESS', 'MOSTLY HARMLESS', 'NOVICE', 'COMPETENT', 'EXPERT', 'MASTER', 'DANGEROUS', 'DEADLY', 'ELITE'];
+  const TRADE_RANKS    = ['PENNILESS', 'MOSTLY PENNILESS', 'PEDDLER', 'DEALER', 'MERCHANT', 'BROKER', 'ENTREPRENEUR', 'TYCOON', 'ELITE'];
+  const EXPLORE_RANKS  = ['AIMLESS', 'MOSTLY AIMLESS', 'SCOUT', 'SURVEYOR', 'TRAILBLAZER', 'PATHFINDER', 'RANGER', 'PIONEER', 'ELITE'];
+
+  function getRanks() {
+    const kills = store.kills || 0;
+    const netWorth = (store.credits || 0) + (store.fleet || []).reduce((s, f) => s + (f.paidPrice || 0), 0);
+    const visited = (store.visitedSystems || []).length;
+
+    const cIdx = clamp(Math.floor(Math.sqrt(kills * 1.4)), 0, COMBAT_RANKS.length - 1);
+    const tIdx = clamp(Math.floor(Math.log10(Math.max(1000, netWorth)) * 2.1 - 6.2), 0, TRADE_RANKS.length - 1);
+    const eIdx = clamp(Math.floor(visited / 2), 0, EXPLORE_RANKS.length - 1);
+    return {
+      combat: COMBAT_RANKS[cIdx],
+      trade: TRADE_RANKS[tIdx],
+      explorer: EXPLORE_RANKS[eIdx]
+    };
+  }
+
+  function getGalNetArticles() {
+    const sys = E.getSystem();
+    const spec = P5 ? P5.getActiveSpec().name : 'SIDEWINDER MK I';
+    const kills = store.kills || 0;
+    return [
+      {
+        id: 'gn-1', date: eliteDateStr(), title: `LOCAL TRAFFIC ADVISORY // ${sys.name} SECTOR`,
+        body: `Starport authorities in ${sys.name} report steady trade activity across its ${sys.data.economy} markets. Pilots operating near local asteroid extraction clusters are advised to maintain active shield power and report pirate activity to System Security.`
+      },
+      {
+        id: 'gn-2', date: eliteDateStr(), title: 'LAKON & FAULCON DELACY SHIPYARD DEMAND SURGES',
+        body: `High Tech and Industrial starports across Potriti, Cleve, and Leesti report increased deliveries of Cobra Mk III, Asp Explorer, and Python hulls as independent commanders expand multi-hop trade routes across the bubble.`
+      },
+      {
+        id: 'gn-3', date: eliteDateStr(), title: 'PILOTS FEDERATION BOUNTY BRIEFING',
+        body: `Independent commander ${store.cmdrName} piloting a ${spec} has logged ${kills} confirmed pirate takedowns and visited ${(store.visitedSystems || []).length} star systems. Bounty vouchers remain redeemable at any Coriolis Starport Contacts office.`
+      },
+      {
+        id: 'gn-4', date: eliteDateStr(), title: 'OLD WORLDS RARE COMMODITIES OUTLOOK',
+        body: `Agricultural exports from Lave, Diso, and Eravate continue to command strong margins in High Tech hubs. Traders flying Medium-pad freighters report record profits hauling Gold, Silver, and Superconductors.`
+      }
+    ];
+  }
+
+  /* =========================================================================
+     05. PANEL [3] — ROLE PANEL (BOTTOM-CENTER COCKPIT, 2 TABS)
+     ========================================================================= */
+  function renderRoleHelm(body) {
+    const spec = P5 ? P5.getActiveSpec() : { name: 'SIDEWINDER MK I', role: 'STARTER MULTIROLE', pad: 'S' };
+    const dockObj = P61 ? P61.odock : P3?.dock;
+    const hpOn = !!P4?.combat?.hardpoints;
+    const scOn = !!P4?.combat?.cargoScoop;
+    const scAssistOn = !!QOL?.qol?.scAssist;
+    const cleanOn = !!QOL?.qol?.cleanHud;
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;padding-bottom:4px;border-bottom:1px dashed rgba(255,113,0,0.3);">
+          <span>HELM SEAT: <b style="color:#fff">${store.cmdrName}</b></span>
+          <span style="color:#38d9ff">${spec.name} • ${spec.role} • PAD ${spec.pad}</span>
+        </div>
+        <div class="edui-grid-3">
+          <button class="edui-btn ${hpOn ? 'cyan' : ''}" id="p2r-hp">HARDPOINTS: ${hpOn ? 'DEPLOYED' : 'STOWED'}</button>
+          <button class="edui-btn ${scOn ? 'cyan' : ''}" id="p2r-scoop">CARGO SCOOP: ${scOn ? 'OPEN' : 'SHUT'}</button>
+          <button class="edui-btn ${ship.landingGear ? 'cyan' : ''}" id="p2r-gear">LANDING GEAR: ${ship.landingGear ? 'DOWN' : 'UP'}</button>
+          <button class="edui-btn ${sysState.lightsOn ? 'cyan' : ''}" id="p2r-lights">SHIP LIGHTS: ${sysState.lightsOn ? 'ON' : 'OFF'}</button>
+          <button class="edui-btn ${sysState.nightVision ? 'green' : ''}" id="p2r-nv">NIGHT VISION: ${sysState.nightVision ? 'ON' : 'OFF'}</button>
+          <button class="edui-btn ${scAssistOn ? 'cyan' : ''}" id="p2r-sca">SC ASSIST: ${scAssistOn ? 'ON' : 'OFF'}</button>
+          <button class="edui-btn ${dockObj?.status === 'CLEARED' ? 'green' : ''}" id="p2r-dock">
+            ${dockObj?.status === 'CLEARED' ? 'AUTO-DOCK [9]' : 'REQUEST DOCK [8]'}
+          </button>
+          <button class="edui-btn" id="p2r-gmap">◈ GALAXY MAP [B]</button>
+          <button class="edui-btn ${cleanOn ? 'cyan' : ''}" id="p2r-cam">CAMERA / CLEAN [F10]</button>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('p2r-hp').onclick = () => { if (P4) P4.toggleHardpoints(); renderActivePanel(); };
+    document.getElementById('p2r-scoop').onclick = () => { if (P4) P4.toggleCargoScoop(); renderActivePanel(); };
+    document.getElementById('p2r-gear').onclick = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyL', key: 'l', bubbles: true }));
+      renderActivePanel();
+    };
+    document.getElementById('p2r-lights').onclick = toggleShipLights;
+    document.getElementById('p2r-nv').onclick = toggleNightVision;
+    document.getElementById('p2r-sca').onclick = () => { if (QOL) QOL.toggleScAssist(); renderActivePanel(); };
+    document.getElementById('p2r-dock').onclick = () => {
+      if (!P3) return;
+      if (dockObj?.status === 'CLEARED') { P3.toggleAutoDock(); closePanel(); }
+      else { P3.requestOrCancelDocking(); renderActivePanel(); }
+    };
+    document.getElementById('p2r-gmap').onclick = () => { closePanel(); gmap.open(); };
+    document.getElementById('p2r-cam').onclick = () => { closePanel(); if (QOL) QOL.toggleCleanHud(); };
+  }
+
+  function renderRoleUtilities(body) {
+    const simpleOn = !!SK?.cfg?.enabled;
+    const ultraOn = P62 ? P62.vState.ultra : true;
+    const orbOn = P6 ? P6.orbitState.enabled : false;
+    const themeName = QOL ? QOL.THEMES[QOL.qol.themeIdx].name : 'AMBER';
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-grid-2">
+          <div class="edui-switch ${simpleOn ? 'on' : ''}" id="p2u-simple">
+            <span>SIMPLIFIED KEYBOARD [']</span><span class="state">${simpleOn ? 'EASY' : 'CLASSIC'}</span>
+          </div>
+          <div class="edui-switch ${orbOn ? 'on' : ''}" id="p2u-orb">
+            <span>SUPERCRUISE ORBIT LINES [=]</span><span class="state">${orbOn ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${ultraOn ? 'on' : ''}" id="p2u-fx">
+            <span>VISUAL SHADERS [F7]</span><span class="state">${ultraOn ? 'ULTRA' : 'SIMPLE'}</span>
+          </div>
+          <div class="edui-switch on" id="p2u-theme">
+            <span>HUD MATRIX THEME [F8]</span><span class="state">${themeName}</span>
+          </div>
+          <div class="edui-switch ${!audio.muted ? 'on' : ''}" id="p2u-audio">
+            <span>COVAS &amp; ENGINE AUDIO [N]</span><span class="state">${audio.muted ? 'MUTED' : 'ACTIVE'}</span>
+          </div>
+          <div class="edui-switch" id="p2u-keys">
+            <span>FLIGHT CONTROLS DRAWER [F9]</span><span class="state">OPEN</span>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('p2u-simple').onclick = () => { if (SK) SK.toggleSimpleMode(); renderActivePanel(); };
+    document.getElementById('p2u-orb').onclick = () => { if (P6) P6.toggleOrbitLines(); renderActivePanel(); };
+    document.getElementById('p2u-fx').onclick = () => { if (P62) P62.toggleVisuals(); renderActivePanel(); };
+    document.getElementById('p2u-theme').onclick = () => { if (QOL) QOL.cycleTheme(); renderActivePanel(); };
+    document.getElementById('p2u-audio').onclick = () => { audio.setMuted(!audio.muted); renderActivePanel(); };
+    document.getElementById('p2u-keys').onclick = () => { closePanel(); if (QOL) QOL.toggleDrawer(true); };
+  }
+
+  /* =========================================================================
+     06. PANEL [4] — INTERNAL / SHIP PANEL (7 TRUE-TO-GAME TABS)
+     ========================================================================= */
+  // TAB 1: HOME
+  function renderInternalHome(body) {
+    const spec = P5 ? P5.getActiveSpec() : { name: 'SIDEWINDER MK I', mfr: 'FAULCON DELACY', jumpRange: 7.80, fuelCap: 2.0, price: 12000 };
+    const entry = P5 ? P5.getActiveFleetEntry() : { paidPrice: 12000 };
+    const rebuy = Math.round((entry?.paidPrice ?? spec.price) * 0.05);
+    const ranks = getRanks();
+    const cargoUsed = P3 ? P3.getCargoUsed() : 0;
+    const cargoCap = P5 ? P5.getActiveCargoCap() : (P3 ? P3.getCargoCap() : 4);
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-grid-2">
+          <div class="edui-card">
+            <h4>COMMANDER PROFILE</h4>
+            <div class="edui-kv">
+              <span>CALLSIGN</span>
+              <input class="edui-inline-inp" id="p2i-cmdr-name" value="${store.cmdrName}" maxlength="18" />
+            </div>
+            <div class="edui-kv"><span>CREDITS</span><span style="color:#38ff7a">${fmtCr(store.credits || 0)}</span></div>
+            <div class="edui-kv"><span>REBUY COST (5%)</span><span style="color:${(store.credits || 0) >= rebuy ? '#38d9ff' : '#ff4444'}">${fmtCr(rebuy)}</span></div>
+            <div class="edui-kv"><span>BOUNTY CLAIMS</span><span>${fmtCr(store.bounties || 0)}</span></div>
+            <div class="edui-kv"><span>NOTORIETY / FINES</span><span>0 / 0 CR</span></div>
+          </div>
+          <div class="edui-card">
+            <h4>ACTIVE VESSEL</h4>
+            <div class="edui-kv"><span>SHIP MODEL</span><span>${spec.name}</span></div>
+            <div class="edui-kv">
+              <span>SHIP ID</span>
+              <input class="edui-inline-inp" id="p2i-ship-id" value="${store.shipId}" maxlength="8" style="width:76px;text-align:right;" />
+            </div>
+            <div class="edui-kv"><span>MANUFACTURER</span><span>${spec.mfr}</span></div>
+            <div class="edui-kv"><span>JUMP RANGE</span><span>${spec.jumpRange.toFixed(2)} LY</span></div>
+            <div class="edui-kv"><span>CARGO / FLEET</span><span>${cargoUsed}/${cargoCap} T • ${(store.fleet || [1]).length} SHIPS</span></div>
+          </div>
+        </div>
+
+        <div class="edui-card">
+          <h4>PILOTS FEDERATION RANKS</h4>
+          <div class="edui-grid-3">
+            <div style="text-align:center;padding:6px;border:1px solid rgba(255,113,0,0.28);">
+              <div style="font-size:9.5px;opacity:0.75;">COMBAT</div>
+              <div style="color:#ff5544;font-weight:bold;font-size:11.5px;margin-top:3px;">${ranks.combat}</div>
+              <div style="font-size:9.5px;opacity:0.75;margin-top:2px;">${store.kills || 0} KILLS</div>
+            </div>
+            <div style="text-align:center;padding:6px;border:1px solid rgba(255,113,0,0.28);">
+              <div style="font-size:9.5px;opacity:0.75;">TRADE</div>
+              <div style="color:#ffbb55;font-weight:bold;font-size:11.5px;margin-top:3px;">${ranks.trade}</div>
+              <div style="font-size:9.5px;opacity:0.75;margin-top:2px;">${fmtCr(store.credits || 0)}</div>
+            </div>
+            <div style="text-align:center;padding:6px;border:1px solid rgba(255,113,0,0.28);">
+              <div style="font-size:9.5px;opacity:0.75;">EXPLORATION</div>
+              <div style="color:#38d9ff;font-weight:bold;font-size:11.5px;margin-top:3px;">${ranks.explorer}</div>
+              <div style="font-size:9.5px;opacity:0.75;margin-top:2px;">${(store.visitedSystems || []).length} SYSTEMS</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const nameInp = document.getElementById('p2i-cmdr-name');
+    const idInp = document.getElementById('p2i-ship-id');
+    [nameInp, idInp].forEach(el => {
+      el.addEventListener('keydown', e => e.stopPropagation());
+      el.addEventListener('change', () => {
+        store.cmdrName = (nameInp.value.trim() || 'CMDR JAMESON').toUpperCase();
+        store.shipId = (idInp.value.trim() || 'ED-01A').toUpperCase();
+        saveStore();
+        audio.beep(820, 0.05, 0.12);
+      });
+    });
+  }
+
+  // TAB 2: MODULES (LIVE POWER PRIORITIES 1–5 + ON/OFF TOGGLES + MW BARS)
+  function renderInternalModules(body) {
+    const pwr = evaluatePowerGrid();
+    const retPct = Math.round((pwr.retractedDraw / pwr.cap) * 100);
+    const depPct = Math.round((pwr.deployedDraw / pwr.cap) * 100);
+
+    body.innerHTML = `
+      <div class="edui-scroll" id="p2i-mod-list" style="gap:4px;"></div>
+      <div class="edui-pwr-footer">
+        <div style="display:flex;justify-content:space-between;">
+          <span>OUTPUT: <b style="color:#fff">${pwr.cap.toFixed(2)} MW</b></span>
+          <span>RETRACTED: <b style="color:${retPct > 100 ? '#ff3b3b' : '#38ff7a'}">${pwr.retractedDraw.toFixed(2)} MW (${retPct}%)</b></span>
+          <span>DEPLOYED: <b style="color:${depPct > 100 ? '#ff3b3b' : '#38d9ff'}">${pwr.deployedDraw.toFixed(2)} MW (${depPct}%)</b></span>
+        </div>
+        <div class="edui-bar-wrap" style="height:8px;position:relative;">
+          <div class="edui-bar-fill ${depPct > 100 ? 'red' : 'cyan'}" style="width:${Math.min(100, depPct)}%"></div>
+        </div>
+      </div>
+    `;
+
+    const listEl = document.getElementById('p2i-mod-list');
+    // Header row
+    const hdr = document.createElement('div');
+    hdr.className = 'edui-mod-row';
+    hdr.style.cssText = 'background:rgba(255,113,0,0.12);font-weight:bold;color:#38d9ff;font-size:9.5px;';
+    hdr.innerHTML = `<span>PWR</span><span>MODULE</span><span>CLASS</span><span>PRIORITY</span><span style="text-align:right;">DRAW</span>`;
+    listEl.appendChild(hdr);
+
+    store.uiModules.forEach(m => {
+      const shed = sysState.shedIds.has(m.id);
+      const row = document.createElement('div');
+      row.className = 'edui-mod-row' + (!m.on ? ' off' : '') + (shed ? ' shed' : '');
+      row.innerHTML = `
+        <button class="edui-prio-btn" data-act="tog" style="border-color:${m.on ? '#38ff7a' : '#ff6666'};color:${m.on ? '#38ff7a' : '#ff6666'}">${m.on ? 'ON' : 'OFF'}</button>
+        <div><b>${m.name}</b>${shed ? ' <span style="color:#ff4444;font-size:9px;">[SHED]</span>' : ''}</div>
+        <div style="opacity:0.8;">${m.cls}</div>
+        <button class="edui-prio-btn" data-act="prio">PRIO ${m.prio}</button>
+        <div style="text-align:right;font-weight:bold;">${m.draw.toFixed(2)} MW</div>
+      `;
+      row.querySelector('[data-act="tog"]').onclick = () => {
+        m.on = !m.on;
+        saveStore();
+        audio.beep(m.on ? 840 : 420, 0.05, 0.12);
+        E.pushInfo(`${m.name} ${m.on ? 'POWERED ON' : 'POWERED DOWN'}`, m.on ? 'cyan' : 'warn');
+        renderActivePanel();
+      };
+      row.querySelector('[data-act="prio"]').onclick = () => {
+        m.prio = (m.prio % 5) + 1;
+        saveStore();
+        audio.beep(720 + m.prio * 40, 0.04, 0.1);
+        renderActivePanel();
+      };
+      listEl.appendChild(row);
+    });
+  }
+
+  // TAB 3: FIRE GROUPS MATRIX
+  function renderInternalFireGroups(body) {
+    const gIdx = store.activeMatrixGroup;
+    const rows = [
+      { key: 'pulse',  name: '1F GIMBALLED PULSE LASERS',  note: 'Thermal (Effective vs Shields)' },
+      { key: 'mc',     name: '1G GIMBALLED MULTICANNONS',  note: 'Kinetic (Effective vs Hull)' },
+      { key: 'mining', name: '1D MINING LASER',            note: 'Asteroid Extraction (650m)' }
+    ];
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;">
+          <span>ACTIVE FIRE GROUP: <b style="color:#38d9ff">GROUP ${['A', 'B', 'C'][gIdx]}</b></span>
+          <div style="display:flex;gap:6px;">
+            ${['A', 'B', 'C'].map((lbl, i) => `
+              <button class="edui-btn ${gIdx === i ? 'cyan' : ''}" data-selg="${i}">SELECT ${lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+        <table class="edui-fg-table">
+          <thead>
+            <tr>
+              <th>HARDPOINT MODULE</th>
+              <th class="${gIdx === 0 ? 'edui-fg-col-active' : ''}">GROUP A</th>
+              <th class="${gIdx === 1 ? 'edui-fg-col-active' : ''}">GROUP B</th>
+              <th class="${gIdx === 2 ? 'edui-fg-col-active' : ''}">GROUP C</th>
+            </tr>
+          </thead>
+          <tbody id="p2i-fg-body"></tbody>
+        </table>
+        <div style="font-size:10px;opacity:0.8;margin-top:6px;">
+          Click any cell to cycle <b>OFF (—)</b> → <b>PRIMARY [1] (SPACE)</b> → <b>SECONDARY [2] (CTRL)</b>. Press <b>[.]</b> in flight to switch groups.
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll('[data-selg]').forEach(b => {
+      b.onclick = () => {
+        store.activeMatrixGroup = Number(b.dataset.selg);
+        syncActiveFireGroupToPhase4();
+        saveStore();
+        audio.beep(860, 0.05, 0.13);
+        renderActivePanel();
+      };
+    });
+
+    const tb = document.getElementById('p2i-fg-body');
+    rows.forEach(r => {
+      const tr = document.createElement('tr');
+      let cells = `<td><b>${r.name}</b><div style="font-size:9.5px;opacity:0.75;">${r.note}</div></td>`;
+      for (let g = 0; g < 3; g++) {
+        const val = store.fireMatrix[r.key][g];
+        const cls = val === 1 ? 'p1' : (val === 2 ? 'p2' : '');
+        const txt = val === 1 ? '1 (PRI)' : (val === 2 ? '2 (SEC)' : '—');
+        cells += `<td class="${gIdx === g ? 'edui-fg-col-active' : ''}"><button class="edui-fg-cell ${cls}" data-k="${r.key}" data-g="${g}">${txt}</button></td>`;
+      }
+      tr.innerHTML = cells;
+      tr.querySelectorAll('.edui-fg-cell').forEach(btn => {
+        btn.onclick = () => {
+          const k = btn.dataset.k, g = Number(btn.dataset.g);
+          store.fireMatrix[k][g] = (store.fireMatrix[k][g] + 1) % 3;
+          syncActiveFireGroupToPhase4();
+          saveStore();
+          audio.beep(780, 0.04, 0.11);
+          renderActivePanel();
+        };
+      });
+      tb.appendChild(tr);
+    });
+  }
+
+  // TAB 4: SHIP (FLIGHT FUNCTIONS, LIGHTS, NIGHT VISION, REBOOT/REPAIR)
+  function renderInternalShip(body) {
+    const rotOn = P61 ? P61.odock.rotCorrection : (P3?.dock?.rotCorrection !== false);
+    const orbOn = P6 ? P6.orbitState.enabled : false;
+    const scaOn = !!QOL?.qol?.scAssist;
+    const simpleOn = !!SK?.cfg?.enabled;
+    const ultraOn = P62 ? P62.vState.ultra : true;
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-grid-2">
+          <div class="edui-switch ${ship.flightAssist ? 'on' : ''}" id="p2s-fa">
+            <span>FLIGHT ASSIST [Z]</span><span class="state">${ship.flightAssist ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${rotOn ? 'on' : ''}" id="p2s-rot">
+            <span>ROTATIONAL CORRECTION [;]</span><span class="state">${rotOn ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${orbOn ? 'on' : ''}" id="p2s-orb">
+            <span>ORBIT LINES [=]</span><span class="state">${orbOn ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${scaOn ? 'on' : ''}" id="p2s-sca">
+            <span>SUPERCRUISE ASSIST [-]</span><span class="state">${scaOn ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${sysState.lightsOn ? 'on' : ''}" id="p2s-lights">
+            <span>SHIP HEADLIGHTS</span><span class="state">${sysState.lightsOn ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${sysState.nightVision ? 'on' : ''}" id="p2s-nv">
+            <span>NIGHT VISION</span><span class="state">${sysState.nightVision ? 'ON' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${ship.silentRunning ? 'on' : ''}" id="p2s-sr">
+            <span>SILENT RUNNING [V]</span><span class="state">${ship.silentRunning ? 'ACTIVE' : 'OFF'}</span>
+          </div>
+          <div class="edui-switch ${simpleOn ? 'on' : ''}" id="p2s-sk">
+            <span>SIMPLIFIED KEYBOARD [']</span><span class="state">${simpleOn ? 'EASY' : 'CLASSIC'}</span>
+          </div>
+          <div class="edui-switch ${ultraOn ? 'on' : ''}" id="p2s-fx">
+            <span>SHADERS [F7]</span><span class="state">${ultraOn ? 'ULTRA' : 'SIMPLE'}</span>
+          </div>
+          <div class="edui-switch on" id="p2s-theme">
+            <span>HUD MATRIX [F8]</span><span class="state">${QOL ? QOL.THEMES[QOL.qol.themeIdx].name : 'AMBER'}</span>
+          </div>
+        </div>
+
+        <div class="edui-card" style="margin-top:4px;">
+          <h4>EMERGENCY SHIP FUNCTIONS</h4>
+          <div class="edui-grid-2">
+            <button class="edui-btn cyan" id="p2s-reboot">REBOOT / REPAIR (RESTORES 50% SHIELDS)</button>
+            <button class="edui-btn red" id="p2s-eject">
+              ${sysState.ejectCountdown > 0 ? `CANCEL EJECT (${Math.ceil(sysState.ejectCountdown)}S)` : (sysState.ejectArmed ? 'CONFIRM ESCAPE POD EJECT' : 'EMERGENCY EJECT (ESCAPE POD)')}
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('p2s-fa').onclick = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyZ', key: 'z', bubbles: true }));
+      renderActivePanel();
+    };
+    document.getElementById('p2s-rot').onclick = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Semicolon', key: ';', bubbles: true }));
+      renderActivePanel();
+    };
+    document.getElementById('p2s-orb').onclick = () => { if (P6) P6.toggleOrbitLines(); renderActivePanel(); };
+    document.getElementById('p2s-sca').onclick = () => { if (QOL) QOL.toggleScAssist(); renderActivePanel(); };
+    document.getElementById('p2s-lights').onclick = toggleShipLights;
+    document.getElementById('p2s-nv').onclick = toggleNightVision;
+    document.getElementById('p2s-sr').onclick = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyV', key: 'v', bubbles: true }));
+      renderActivePanel();
+    };
+    document.getElementById('p2s-sk').onclick = () => { if (SK) SK.toggleSimpleMode(); renderActivePanel(); };
+    document.getElementById('p2s-fx').onclick = () => { if (P62) P62.toggleVisuals(); renderActivePanel(); };
+    document.getElementById('p2s-theme').onclick = () => { if (QOL) QOL.cycleTheme(); renderActivePanel(); };
+    document.getElementById('p2s-reboot').onclick = startRebootRepair;
+    document.getElementById('p2s-eject').onclick = () => {
+      if (sysState.ejectCountdown > 0) {
+        sysState.ejectCountdown = 0; sysState.ejectArmed = false;
+        E.pushInfo('ESCAPE POD SEQUENCE ABORTED', 'cyan');
+      } else if (!sysState.ejectArmed) {
+        sysState.ejectArmed = true;
+        audio.beep(320, 0.14, 0.2);
+      } else {
+        sysState.ejectCountdown = 4.5;
+        audio.speak('Emergency escape pod launching in 4 seconds');
+        E.pushInfo('ESCAPE POD LAUNCH IN 4 SECONDS — CLICK AGAIN TO ABORT', 'warn');
+      }
+      renderActivePanel();
+    };
+  }
+
+  // TAB 5: INVENTORY (CARGO HOLD, REFINERY HOPPER & SYNTHESIS)
+  function renderInternalInventory(body) {
+    const used = P3 ? P3.getCargoUsed() : 0;
+    const cap = P5 ? P5.getActiveCargoCap() : (P3 ? P3.getCargoCap() : 4);
+    const pct = Math.round((used / Math.max(1, cap)) * 100);
+    const cargoEntries = Object.entries(store.cargo || {}).filter(([, q]) => q > 0);
+    const refEntries = Object.entries(store.refinery || {}).filter(([, v]) => v > 0);
+    const msnCargo = (store.missions || []).reduce((s, m) => s + (m.cargoQty || 0), 0);
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-card">
+          <h4>CARGO HOLD (${used} / ${cap} TONS)</h4>
+          <div class="edui-bar-wrap" style="height:8px;"><div class="edui-bar-fill ${pct >= 100 ? 'red' : 'cyan'}" style="width:${Math.min(100, pct)}%"></div></div>
+          <div id="p2i-cargo-rows" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;"></div>
+          ${msnCargo > 0 ? `<div style="font-size:10px;color:#38ff7a;margin-top:4px;">+ ${msnCargo} T ALLOCATED TO ACTIVE MISSION CONTRACTS</div>` : ''}
+        </div>
+
+        <div class="edui-grid-2">
+          <div class="edui-card">
+            <h4>REFINERY HOPPER</h4>
+            <div id="p2i-ref-rows" style="display:flex;flex-direction:column;gap:5px;"></div>
+          </div>
+          <div class="edui-card">
+            <h4>SYNTHESIS // MATERIALS (${store.salvageMats} UNITS)</h4>
+            <div style="font-size:10px;opacity:0.82;">Synthesize emergency munitions or fuel in deep space using salvaged materials.</div>
+            <button class="edui-btn cyan" id="p2i-syn-ammo" ${(!P4 || store.salvageMats < 1) ? 'disabled' : ''}>SYNTHESIZE MC AMMO (1 MAT)</button>
+            <button class="edui-btn green" id="p2i-syn-fuel" ${store.salvageMats < 2 ? 'disabled' : ''}>SYNTHESIZE +1.0T FUEL (2 MATS)</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const cWrap = document.getElementById('p2i-cargo-rows');
+    if (!cargoEntries.length) {
+      cWrap.innerHTML = `<div style="font-size:10.5px;opacity:0.68;">Cargo hold empty. Buy goods at Starports or mine asteroids.</div>`;
+    } else {
+      cargoEntries.forEach(([id, qty]) => {
+        const row = document.createElement('div');
+        row.className = 'edui-row';
+        row.innerHTML = `
+          <div><b>${id.toUpperCase()}</b> <span style="opacity:0.75;">(${qty} T)</span></div>
+          <button class="edui-btn red" data-jet="${id}" style="padding:2px 8px;font-size:9.5px;">JETTISON 1T</button>
+        `;
+        row.querySelector('[data-jet]').onclick = () => {
+          store.cargo[id] -= 1;
+          if (store.cargo[id] <= 0) delete store.cargo[id];
+          saveStore();
+          audio.beep(420, 0.08, 0.14);
+          E.pushInfo(`JETTISONED 1 T ${id.toUpperCase()}`, 'warn');
+          renderActivePanel();
+        };
+        cWrap.appendChild(row);
+      });
+    }
+
+    const rWrap = document.getElementById('p2i-ref-rows');
+    if (!refEntries.length) {
+      rWrap.innerHTML = `<div style="font-size:10px;opacity:0.68;">All refinery bins empty.</div>`;
+    } else {
+      refEntries.forEach(([id, val]) => {
+        const row = document.createElement('div');
+        row.innerHTML = `
+          <div style="display:flex;justify-content:space-between;font-size:10px;">
+            <span><b>${id.toUpperCase()}</b> (${val}%)</span>
+            <button class="edui-btn red" data-vent="${id}" style="padding:1px 6px;font-size:9px;">VENT</button>
+          </div>
+          <div class="edui-bar-wrap"><div class="edui-bar-fill cyan" style="width:${val}%"></div></div>
+        `;
+        row.querySelector('[data-vent]').onclick = () => {
+          delete store.refinery[id]; saveStore(); audio.beep(400, 0.06, 0.12); renderActivePanel();
+        };
+        rWrap.appendChild(row);
+      });
+    }
+
+    document.getElementById('p2i-syn-ammo')?.addEventListener('click', () => {
+      if (!P4?.combat || store.salvageMats < 1) return;
+      store.salvageMats -= 1;
+      P4.combat.mcClip = 90;
+      P4.combat.mcReserve = Math.min(2100, P4.combat.mcReserve + 450);
+      saveStore(); audio.beep(980, 0.12, 0.2);
+      E.pushInfo('SYNTHESIS COMPLETE // MULTICANNON AMMO REPLENISHED', 'cyan');
+      renderActivePanel();
+    });
+
+    document.getElementById('p2i-syn-fuel')?.addEventListener('click', () => {
+      if (store.salvageMats < 2) return;
+      const maxFuel = P5 ? P5.getActiveSpec().fuelCap : 2.0;
+      store.salvageMats -= 2;
+      ship.fuel = Math.min(maxFuel, ship.fuel + 1.0);
+      saveStore(); audio.beep(980, 0.12, 0.2);
+      E.pushInfo('SYNTHESIS COMPLETE // +1.0 T HYDROGEN FUEL', 'cyan');
+      renderActivePanel();
+    });
+  }
+
+  // TAB 6: STATUS (REPUTATION, STANDING & CAREER TELEMETRY)
+  function renderInternalStatus(body) {
+    const sys = E.getSystem();
+    const repScore = clamp(35 + (store.kills || 0) * 6 + ((store.visitedSystems || []).length) * 3, 35, 100);
+    const standing = repScore >= 85 ? 'ALLIED' : (repScore >= 60 ? 'FRIENDLY' : 'CORDIAL');
+
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-card">
+          <h4>LOCAL SYSTEM CONTROLLING FACTION</h4>
+          <div class="edui-kv"><span>SYSTEM</span><span>${sys.name}</span></div>
+          <div class="edui-kv"><span>FACTION</span><span>${sys.name} NETWORK COALITION</span></div>
+          <div class="edui-kv"><span>REPUTATION</span><span style="color:#38ff7a">${standing} (${repScore}%)</span></div>
+          <div class="edui-bar-wrap"><div class="edui-bar-fill green" style="width:${repScore}%"></div></div>
+        </div>
+        <div class="edui-grid-2">
+          <div class="edui-card">
+            <h4>SUPERPOWER STANDING</h4>
+            <div class="edui-kv"><span>PILOTS FEDERATION</span><span style="color:#38ff7a">ALLIED</span></div>
+            <div class="edui-kv"><span>FEDERATION</span><span>FRIENDLY</span></div>
+            <div class="edui-kv"><span>ALLIANCE</span><span>CORDIAL</span></div>
+            <div class="edui-kv"><span>EMPIRE</span><span>NEUTRAL</span></div>
+          </div>
+          <div class="edui-card">
+            <h4>CAREER LOG</h4>
+            <div class="edui-kv"><span>HYPERSPACE JUMPS</span><span>${store.jumpsMade || 0}</span></div>
+            <div class="edui-kv"><span>SYSTEMS VISITED</span><span>${(store.visitedSystems || []).length} / 36</span></div>
+            <div class="edui-kv"><span>PIRATES DESTROYED</span><span>${store.kills || 0}</span></div>
+            <div class="edui-kv"><span>CAREER BOUNTIES</span><span>${fmtCr(store.totalBountiesEarned || 0)}</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // TAB 7: GALNET NEWS & AUDIO PLAYER
+  function renderInternalGalNet(body) {
+    const articles = getGalNetArticles();
+    body.innerHTML = `
+      <div class="edui-scroll">
+        <div class="edui-card">
+          <h4>SHIP AUDIO &amp; GALNET PLAYER</h4>
+          <div style="display:flex;align-items:center;gap:10px;font-size:10.5px;">
+            <span>MASTER VOLUME</span>
+            <input type="range" id="p2i-vol" min="0" max="100" value="${Math.round(sysState.volume * 100)}" style="flex:1;accent-color:#ff7100;" />
+            <span id="p2i-vol-txt" style="width:36px;text-align:right;">${Math.round(sysState.volume * 100)}%</span>
+            <button class="edui-btn ${audio.muted ? 'red' : 'cyan'}" id="p2i-mute">${audio.muted ? 'UNMUTE' : 'MUTE'}</button>
+            <button class="edui-btn" id="p2i-stop-tts">STOP VOICE</button>
+          </div>
+        </div>
+        <div id="p2i-galnet-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+      </div>
+    `;
+
+    const volInp = document.getElementById('p2i-vol');
+    const volTxt = document.getElementById('p2i-vol-txt');
+    volInp.oninput = () => {
+      sysState.volume = Number(volInp.value) / 100;
+      volTxt.textContent = `${volInp.value}%`;
+      if (audio.master && audio.ctx && !audio.muted) {
+        audio.master.gain.setTargetAtTime(sysState.volume * 0.5, audio.ctx.currentTime, 0.05);
+      }
+    };
+    document.getElementById('p2i-mute').onclick = () => { audio.setMuted(!audio.muted); renderActivePanel(); };
+    document.getElementById('p2i-stop-tts').onclick = () => { try { window.speechSynthesis?.cancel(); } catch (_) {} };
+
+    const gList = document.getElementById('p2i-galnet-list');
+    articles.forEach(art => {
+      const card = document.createElement('div');
+      card.className = 'edui-card';
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <b style="color:#fff;font-size:11px;">${art.title}</b>
+          <span style="font-size:9.5px;color:#38d9ff;">${art.date}</span>
+        </div>
+        <div style="font-size:10.5px;opacity:0.86;line-height:1.45;">${art.body}</div>
+        <div style="margin-top:4px;">
+          <button class="edui-btn cyan" data-read="${art.id}" style="padding:3px 9px;font-size:9.5px;">▶ LISTEN VIA COVAS</button>
+        </div>
+      `;
+      card.querySelector('[data-read]').onclick = () => {
+        audio.speak(`${art.title}. ${art.body}`);
+        E.pushInfo(`GALNET AUDIO // ${art.title}`, 'cyan');
+      };
+      gList.appendChild(card);
+    });
+  }
+
+  /* =========================================================================
+     07. REGISTER ROLE PANEL [3] & 7-TAB INTERNAL PANEL [4] ON PART 1 ENGINE
+     ========================================================================= */
+  registerPanel('role', {
+    title: 'ROLE PANEL // HELM',
+    tabs: [
+      { id: 'helm',      label: 'HELM',             render: renderRoleHelm },
+      { id: 'utilities', label: 'COVAS & CONTROLS', render: renderRoleUtilities }
+    ]
+  });
+
+  registerPanel('internal', {
+    title: 'INTERNAL PANEL // RIGHT',
+    tabs: [
+      { id: 'home',       label: 'HOME',       render: renderInternalHome },
+      { id: 'modules',    label: 'MODULES',    render: renderInternalModules },
+      { id: 'firegroups', label: 'FIRE GROUPS',render: renderInternalFireGroups },
+      { id: 'ship',       label: 'SHIP',       render: renderInternalShip },
+      { id: 'inventory',  label: 'INVENTORY',  render: renderInternalInventory },
+      { id: 'status',     label: 'STATUS',     render: renderInternalStatus },
+      { id: 'galnet',     label: 'GALNET',     render: renderInternalGalNet }
+    ]
+  });
+
+  // Keep Role & Internal panels refreshed smoothly while open (never interrupting text inputs!)
+  let p2Tick = 0;
+  let lastKillCount = store.kills || 0;
+
+  E.addTickHook((dt) => {
+    // Award +1 Synthesis Salvage Material automatically on each pirate takedown!
+    if ((store.kills || 0) > lastKillCount) {
+      store.salvageMats += (store.kills - lastKillCount);
+      lastKillCount = store.kills;
+      saveStore();
+    }
+
+    p2Tick += dt;
+    if (p2Tick < 0.75) return;
+    p2Tick = 0;
+
+    const activeP = UI.state.activePanel;
+    if (!activeP) return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+
+    if (activeP === 'role' || (activeP === 'internal' && ['modules', 'inventory', 'ship'].includes(UI.state.activeTab.internal))) {
+      renderActivePanel();
+    }
+  });
+
+  // Expose Part 2 utilities onto window.ELITE_TRUE_UI
+  Object.assign(UI, {
+    part2Loaded: true,
+    sysState,
+    toggleShipLights,
+    toggleNightVision,
+    startRebootRepair,
+    evaluatePowerGrid
+  });
+
+  syncActiveFireGroupToPhase4();
+  evaluatePowerGrid();
+
+  E.pushInfo('TRUE-TO-GAME UI PART 2 ONLINE // [3] ROLE • [4] 7-TAB INTERNAL PANEL', 'cyan');
+})();
+</script>
   
 </body>
 </html>
