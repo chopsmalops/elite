@@ -2119,5 +2119,401 @@
   requestAnimationFrame(animate);
 })();
 </script>
+<!-- =========================================================================
+     PATCH 1.1 (APPEND-ONLY): KEYBOARD-FIRST FLIGHT, AUTO-CENTERING & BUGFIXES
+     Paste directly before </body> in elite_foundation.html
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const SENS = 0.0022; // Matches core engine mouse sensitivity
+  const canvas = document.querySelector('#viewport canvas');
+  const btnLaunch = document.getElementById('btn-launch');
+  const overlay = document.getElementById('overlay');
+  const sysHeader = document.getElementById('sys-header');
+  const infoPanel = document.getElementById('info-panel');
+  if (!canvas || !btnLaunch) return;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  const state = {
+    playing: false,
+    mode: 'keyboard',        // 'keyboard' (cursor free) | 'mouse' (pointer-locked relative)
+    invertPitch: false,
+    yawAxisInitialized: false,
+    showHelpBar: true,
+    rightDrag: false,
+    kbX: 0, kbY: 0,          // Smoothed keyboard pitch/yaw stick (-1..1)
+    mouseX: 0, mouseY: 0,    // Auto-centering relative mouse stick (-1..1)
+    held: { up: false, down: false, left: false, right: false },
+    passthroughHeld: new Set()
+  };
+
+  /* -------------------------------------------------------------------------
+     1. POINTER LOCK VIRTUALIZATION (Enables Keyboard-First Mode & Free Cursor)
+     ------------------------------------------------------------------------- */
+  const lockDesc =
+    Object.getOwnPropertyDescriptor(Document.prototype, 'pointerLockElement') ||
+    Object.getOwnPropertyDescriptor(document, 'pointerLockElement');
+  const getRealLock = () => (lockDesc && lockDesc.get ? lockDesc.get.call(document) : null);
+  const origRequestLock = canvas.requestPointerLock ? canvas.requestPointerLock.bind(canvas) : null;
+
+  try {
+    Object.defineProperty(document, 'pointerLockElement', {
+      configurable: true,
+      get() {
+        if (state.playing && state.mode === 'keyboard') return canvas;
+        return getRealLock();
+      }
+    });
+  } catch (_) {
+    // Fallback if browser disallows overriding pointerLockElement
+    state.mode = 'mouse';
+  }
+
+  canvas.requestPointerLock = function () {
+    if (state.mode === 'keyboard') return;
+    if (!origRequestLock) return;
+    try {
+      const res = origRequestLock();
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {
+          state.mode = 'keyboard';
+          updateHUDStrip();
+          notify('POINTER LOCK UNAVAILABLE // KEYBOARD MODE ACTIVE', 'warn');
+        });
+      }
+    } catch (_) {
+      state.mode = 'keyboard';
+      updateHUDStrip();
+    }
+  };
+
+  /* -------------------------------------------------------------------------
+     2. SYNTHETIC EVENT BRIDGE INTO THE CORE ENGINE IIFE
+     ------------------------------------------------------------------------- */
+  function dispatchKey(type, code) {
+    const ev = new KeyboardEvent(type, { code, key: code, bubbles: true, cancelable: true, repeat: false });
+    ev._elitePatch = true;
+    document.body.dispatchEvent(ev);
+  }
+
+  function tapKey(code) {
+    dispatchKey('keydown', code);
+    dispatchKey('keyup', code);
+  }
+
+  function dispatchMouseDelta(dx, dy) {
+    const ev = new MouseEvent('mousemove', { bubbles: true, cancelable: false });
+    Object.defineProperty(ev, 'movementX', { value: dx });
+    Object.defineProperty(ev, 'movementY', { value: dy });
+    ev._elitePatch = true;
+    document.body.dispatchEvent(ev);
+  }
+
+  function notify(msg, cls = 'cyan') {
+    if (!infoPanel) return;
+    const div = document.createElement('div');
+    div.className = `info-line ${cls}`;
+    div.textContent = msg;
+    infoPanel.prepend(div);
+    while (infoPanel.children.length > 6) infoPanel.lastChild.remove();
+    setTimeout(() => { div.style.opacity = '0'; setTimeout(() => div.remove(), 450); }, 3800);
+  }
+
+  function releaseAllInputs() {
+    state.held.up = state.held.down = state.held.left = state.held.right = false;
+    state.rightDrag = false;
+    state.kbX = 0; state.kbY = 0;
+    state.mouseX = 0; state.mouseY = 0;
+    // Clear any keys held in the core engine so ships never stay stuck after pause/blur
+    state.passthroughHeld.forEach(code => dispatchKey('keyup', code));
+    state.passthroughHeld.clear();
+    tapKey('KeyC');
+  }
+
+  function pauseGame() {
+    if (!state.playing) return;
+    releaseAllInputs();
+    state.playing = false;
+    if (getRealLock()) {
+      document.exitPointerLock?.();
+    } else {
+      // Trigger core engine's pointerlockchange pause handler cleanly
+      document.dispatchEvent(new Event('pointerlockchange'));
+    }
+    updateHUDStrip();
+  }
+
+  /* -------------------------------------------------------------------------
+     3. UI UPDATES (Updated Controls Modal + Diegetic Mode & Quick-Hint Strip)
+     ------------------------------------------------------------------------- */
+  const subtitle = overlay?.querySelector('.subtitle');
+  if (subtitle) {
+    subtitle.innerHTML =
+      'SHIP: SIDEWINDER MK I &nbsp;•&nbsp; KEYBOARD-FIRST FLIGHT PATCH 1.1 &nbsp;•&nbsp; PRESS [M] FOR RELATIVE MOUSE';
+  }
+
+  const grid = overlay?.querySelector('.controls-grid');
+  if (grid) {
+    grid.innerHTML = `
+      <div class="ctrl-row"><span>Pitch Up / Down</span><kbd>UP / DOWN (or I / K)</kbd></div>
+      <div class="ctrl-row"><span>Yaw Left / Right</span><kbd>LEFT / RIGHT</kbd></div>
+      <div class="ctrl-row"><span>Roll Left / Right</span><kbd>Q / E</kbd></div>
+      <div class="ctrl-row"><span>Throttle Forward / Reverse</span><kbd>W / S</kbd></div>
+      <div class="ctrl-row"><span>Stop / 50% Blue Zone / 75% / 100%</span><kbd>X / 5 / 7 / 0</kbd></div>
+      <div class="ctrl-row"><span>Strafe Left / Right / Up / Down</span><kbd>A / D / R / F</kbd></div>
+      <div class="ctrl-row"><span>Boost (Afterburner)</span><kbd>SHIFT / TAB</kbd></div>
+      <div class="ctrl-row"><span>PIPs (SYS / ENG / WEP / RESET)</span><kbd>F1-F4 (or 2/3/4/BKSP)</kbd></div>
+      <div class="ctrl-row"><span>Keyboard / Relative Mouse Mode</span><kbd>M</kbd></div>
+      <div class="ctrl-row"><span>Quick Mouse Steer (Keyboard Mode)</span><kbd>HOLD RMB + DRAG</kbd></div>
+      <div class="ctrl-row"><span>Invert Pitch / Swap Yaw-Roll</span><kbd>P / Y</kbd></div>
+      <div class="ctrl-row"><span>Flight Assist ON / OFF</span><kbd>Z</kbd></div>
+      <div class="ctrl-row"><span>Supercruise (FSD Toggle)</span><kbd>J</kbd></div>
+      <div class="ctrl-row"><span>Target Ahead / Cycle / Nav Panel</span><kbd>T / G / 1</kbd></div>
+      <div class="ctrl-row"><span>Landing Gear / Silent Running</span><kbd>L / V</kbd></div>
+      <div class="ctrl-row"><span>Radar Zoom / Audio / Hide Hints</span><kbd>[ ] / N / H</kbd></div>
+    `;
+  }
+
+  const modeBadge = document.createElement('div');
+  modeBadge.style.cssText =
+    'margin-top:4px;font-size:11px;color:#38d9ff;letter-spacing:1.2px;text-shadow:0 0 8px #38d9ff;';
+  sysHeader?.appendChild(modeBadge);
+
+  const helpBar = document.createElement('div');
+  helpBar.style.cssText = [
+    'position:fixed', 'bottom:8px', 'left:50%', 'transform:translateX(-50%)',
+    'z-index:15', 'pointer-events:none', 'white-space:nowrap',
+    'font-size:10px', 'letter-spacing:1px', 'color:rgba(255,170,68,0.85)',
+    'background:rgba(16,7,1,0.68)', 'border:1px solid rgba(255,113,0,0.35)',
+    'padding:4px 12px', 'text-shadow:0 0 6px rgba(255,113,0,0.45)'
+  ].join(';');
+  helpBar.textContent =
+    'ARROWS: PITCH/YAW  |  Q/E: ROLL  |  W/S: SPEED  |  X: STOP  |  5: BLUE ZONE  |  SHIFT: BOOST  |  F1-F4: PIPS  |  M: MOUSE  |  H: HIDE';
+  document.body.appendChild(helpBar);
+
+  function updateHUDStrip() {
+    modeBadge.textContent =
+      `CONTROL: ${state.mode === 'keyboard' ? 'KEYBOARD-FIRST [M]' : 'RELATIVE MOUSE [M]'}  //  ` +
+      `PITCH: ${state.invertPitch ? 'INVERTED [P]' : 'NORMAL [P]'}`;
+    helpBar.style.display = state.showHelpBar ? 'block' : 'none';
+  }
+  updateHUDStrip();
+
+  /* -------------------------------------------------------------------------
+     4. CAPTURE-PHASE INPUT INTERCEPTORS (Runs Before Core Engine Listeners)
+     ------------------------------------------------------------------------- */
+  btnLaunch.addEventListener('click', () => {
+    state.playing = true;
+    updateHUDStrip();
+    // Flip core engine once from Mouse-Roll to Yaw + Q/E Roll immediately after launch
+    if (!state.yawAxisInitialized) {
+      state.yawAxisInitialized = true;
+      setTimeout(() => tapKey('KeyM'), 0);
+    }
+  }, true);
+
+  document.addEventListener('pointerlockchange', () => {
+    if (state.mode === 'mouse' && !getRealLock() && state.playing) {
+      releaseAllInputs();
+      state.playing = false;
+      updateHUDStrip();
+    }
+  }, true);
+
+  window.addEventListener('contextmenu', (e) => {
+    if (state.playing) e.preventDefault();
+  }, true);
+
+  window.addEventListener('mousedown', (e) => {
+    if (!state.playing) return;
+    if (e.button === 2 && state.mode === 'keyboard') {
+      state.rightDrag = true;
+    }
+  }, true);
+
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 2) state.rightDrag = false;
+  }, true);
+
+  // Intercept raw mousemove so core engine never suffers uncentered runaway spin
+  window.addEventListener('mousemove', (e) => {
+    if (e._elitePatch) return;
+    e.stopImmediatePropagation();
+    if (!state.playing) return;
+
+    const allowMouse =
+      (state.mode === 'mouse' && getRealLock() === canvas) ||
+      (state.mode === 'keyboard' && state.rightDrag);
+    if (!allowMouse) return;
+
+    const relSens = state.mode === 'mouse' ? 0.0045 : 0.0065;
+    const pitchSign = state.invertPitch ? -1 : 1;
+    state.mouseX = clamp(state.mouseX + e.movementX * relSens, -1, 1);
+    state.mouseY = clamp(state.mouseY + e.movementY * relSens * pitchSign, -1, 1);
+  }, true);
+
+  const PIP_MAP = {
+    F1: 'ArrowLeft',   Digit2: 'ArrowLeft',    // SYS
+    F2: 'ArrowUp',     Digit3: 'ArrowUp',      // ENG
+    F3: 'ArrowRight',  Digit4: 'ArrowRight',   // WEP
+    F4: 'ArrowDown',   Backspace: 'ArrowDown'  // RESET
+  };
+
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch) return;
+
+    // Allow Escape to cleanly pause/resume in Keyboard-First Mode
+    if (e.code === 'Escape' && state.mode === 'keyboard') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (state.playing) pauseGame(); else btnLaunch.click();
+      return;
+    }
+
+    if (!state.playing) return;
+
+    // Keyboard Steering (Intercept Arrows + I/K so core engine doesn't shift PIPs)
+    if (e.code === 'ArrowUp' || e.code === 'KeyI') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      state.held.up = true; return;
+    }
+    if (e.code === 'ArrowDown' || e.code === 'KeyK') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      state.held.down = true; return;
+    }
+    if (e.code === 'ArrowLeft') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      state.held.left = true; return;
+    }
+    if (e.code === 'ArrowRight') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      state.held.right = true; return;
+    }
+
+    // Remapped Power Distributor PIPs
+    if (PIP_MAP[e.code]) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!e.repeat) tapKey(PIP_MAP[e.code]);
+      return;
+    }
+
+    // Ergonomic Left Shift -> Boost (mirrors Tab)
+    if (e.code === 'ShiftLeft') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!e.repeat) tapKey('Tab');
+      return;
+    }
+
+    // Toggle Keyboard-First vs Auto-Centering Relative Mouse (M)
+    if (e.code === 'KeyM') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      state.mouseX = 0; state.mouseY = 0;
+      if (state.mode === 'keyboard') {
+        state.mode = 'mouse';
+        canvas.requestPointerLock();
+        notify('RELATIVE MOUSE MODE (AUTO-CENTERING)', 'cyan');
+      } else {
+        state.mode = 'keyboard';
+        if (getRealLock()) document.exitPointerLock?.();
+        notify('KEYBOARD-FIRST MODE (CURSOR FREE)', 'cyan');
+      }
+      updateHUDStrip();
+      return;
+    }
+
+    // Toggle Invert Pitch (P)
+    if (e.code === 'KeyP') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      state.invertPitch = !state.invertPitch;
+      notify(state.invertPitch ? 'PITCH AXIS: INVERTED' : 'PITCH AXIS: NORMAL', 'cyan');
+      updateHUDStrip();
+      return;
+    }
+
+    // Optional Yaw/Roll Swap (Y -> delegates to original KeyM)
+    if (e.code === 'KeyY') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!e.repeat) tapKey('KeyM');
+      return;
+    }
+
+    // Toggle Quick-Controls Strip (H)
+    if (e.code === 'KeyH') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      state.showHelpBar = !state.showHelpBar;
+      updateHUDStrip();
+      return;
+    }
+
+    // Track passthrough keys so blur/pause can release them cleanly
+    state.passthroughHeld.add(e.code);
+  }, true);
+
+  window.addEventListener('keyup', (e) => {
+    if (e._elitePatch) return;
+    if (e.code === 'ArrowUp' || e.code === 'KeyI')   { state.held.up = false;    e.stopImmediatePropagation(); return; }
+    if (e.code === 'ArrowDown' || e.code === 'KeyK') { state.held.down = false;  e.stopImmediatePropagation(); return; }
+    if (e.code === 'ArrowLeft')                      { state.held.left = false;  e.stopImmediatePropagation(); return; }
+    if (e.code === 'ArrowRight')                     { state.held.right = false; e.stopImmediatePropagation(); return; }
+    state.passthroughHeld.delete(e.code);
+  }, true);
+
+  // Prevent stuck thrusters/rotation when alt-tabbing or losing window focus
+  window.addEventListener('blur', () => {
+    if (state.playing) releaseAllInputs();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.playing) releaseAllInputs();
+  });
+
+  /* -------------------------------------------------------------------------
+     5. PER-FRAME STEERING SMOOTHER & AUTO-CENTERING SYNC LOOP
+     ------------------------------------------------------------------------- */
+  let lastT = performance.now();
+  function patchLoop(now) {
+    requestAnimationFrame(patchLoop);
+    const dt = Math.min((now - lastT) / 1000, 0.05);
+    lastT = now;
+
+    if (!state.playing) return;
+
+    // 1. Keyboard Pitch & Yaw ramping (snappy ramp-in, fast return-to-zero)
+    const rawPitch = (state.held.up ? 1 : 0) - (state.held.down ? 1 : 0);
+    const pitchDir = state.invertPitch ? -rawPitch : rawPitch;
+    const yawDir = (state.held.right ? 1 : 0) - (state.held.left ? 1 : 0);
+
+    const moveToward = (cur, target, rate) => {
+      if (Math.abs(target - cur) <= rate) return target;
+      return cur + Math.sign(target - cur) * rate;
+    };
+
+    state.kbY = moveToward(state.kbY, pitchDir, (pitchDir !== 0 ? 6.5 : 14.0) * dt);
+    state.kbX = moveToward(state.kbX, yawDir,   (yawDir !== 0 ? 6.5 : 14.0) * dt);
+
+    // 2. Relative Mouse auto-centering spring
+    const decay = Math.exp(-(state.rightDrag ? 5.5 : 8.5) * dt);
+    state.mouseX = Math.abs(state.mouseX) < 0.004 ? 0 : state.mouseX * decay;
+    state.mouseY = Math.abs(state.mouseY) < 0.004 ? 0 : state.mouseY * decay;
+
+    // 3. Push exact virtual stick into core engine (reset with KeyC, then set delta)
+    // Note: core maps input.pitch = -mouseY, so positive kbY maps to negative outY
+    const outX = clamp(state.kbX + state.mouseX, -1, 1);
+    const outY = clamp(-state.kbY + state.mouseY, -1, 1);
+
+    tapKey('KeyC');
+    if (outX !== 0 || outY !== 0) {
+      dispatchMouseDelta(outX / SENS, outY / SENS);
+    }
+  }
+  requestAnimationFrame(patchLoop);
+})();
+</script>
+  
 </body>
 </html>
