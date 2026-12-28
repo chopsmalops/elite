@@ -7460,6 +7460,1313 @@
   E.pushInfo('PHASE 4 ONLINE // [SPACE/CTRL] FIRE • [.] MINING • [/] LOCK PIRATE', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 5 (APPEND-ONLY PATCH): SHIPYARD, 8 ICONIC SHIPS, 3D CANOPIES & TRANSFERS
+     Requires ELITE_PHASE2, ELITE_PHASE3 & ELITE_PHASE4. Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  const P3 = window.ELITE_PHASE3;
+  const P4 = window.ELITE_PHASE4;
+  if (!E || !P3 || !P4 || typeof THREE === 'undefined') {
+    console.warn('[ELITE PHASE 5] Requires ELITE_PHASE2, ELITE_PHASE3, and ELITE_PHASE4.');
+    return;
+  }
+
+  const { camera, ship, audio, galaxy, hud, gmap } = E;
+  const { cmdr, dock } = P3;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function fmtCr(n) { return `${Math.round(n).toLocaleString()} CR`; }
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /* =========================================================================
+     01. 8 ICONIC ELITE SHIPS CATALOG (ACCESSIBLE SOLO-PLAY PRICING)
+     ========================================================================= */
+  const SHIPS = [
+    {
+      id: 'sidewinder', name: 'SIDEWINDER MK I', mfr: 'FAULCON DELACY', pad: 'S',
+      role: 'STARTER MULTIROLE', price: 12000,
+      speedDisp: '220 / 325', speedMult: 1.00, boostMult: 1.00, agilityMult: 1.00,
+      jumpRange: 7.80, fuelCap: 2.0, maxFuelPerJump: 0.60,
+      baseCargo: 4, shieldMult: 1.00, hullMult: 1.00, mj: 52, arm: 108,
+      firepowerMult: 1.00, wepBonus: 0.0, hardpointsLabel: '2x SMALL',
+      economies: ['Agriculture', 'Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Classic Pilots Federation starter craft. Compact, forgiving, and cheap to rebuy.'
+    },
+    {
+      id: 'eagle', name: 'EAGLE MK II', mfr: 'CORE DYNAMICS', pad: 'S',
+      role: 'LIGHT FIGHTER', price: 22000,
+      speedDisp: '242 / 355', speedMult: 1.10, boostMult: 1.09, agilityMult: 1.32,
+      jumpRange: 8.60, fuelCap: 3.0, maxFuelPerJump: 0.65,
+      baseCargo: 4, shieldMult: 1.30, hullMult: 0.85, mj: 78, arm: 72,
+      firepowerMult: 1.35, wepBonus: 1.5, hardpointsLabel: '3x SMALL',
+      economies: ['Agriculture', 'Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Razor-sharp dogfighter with unmatched turn rates and triple hardpoint punch.'
+    },
+    {
+      id: 'hauler', name: 'HAULER', mfr: 'ZORGON PETERSON', pad: 'S',
+      role: 'LIGHT FREIGHTER', price: 28000,
+      speedDisp: '204 / 306', speedMult: 0.93, boostMult: 0.94, agilityMult: 0.86,
+      jumpRange: 11.50, fuelCap: 4.0, maxFuelPerJump: 0.72,
+      baseCargo: 12, shieldMult: 1.15, hullMult: 1.35, mj: 65, arm: 180,
+      firepowerMult: 0.70, wepBonus: 0.0, hardpointsLabel: '1x SMALL',
+      economies: ['Agriculture', 'Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Budget trade shuttle with tripled cargo capacity and crisp early jump range.'
+    },
+    {
+      id: 'viper3', name: 'VIPER MK III', mfr: 'FAULCON DELACY', pad: 'S',
+      role: 'COMBAT INTERCEPTOR', price: 62000,
+      speedDisp: '315 / 398', speedMult: 1.43, boostMult: 1.22, agilityMult: 1.10,
+      jumpRange: 8.90, fuelCap: 4.0, maxFuelPerJump: 0.78,
+      baseCargo: 8, shieldMult: 2.15, hullMult: 1.35, mj: 137, arm: 126,
+      firepowerMult: 1.75, wepBonus: 2.8, hardpointsLabel: '2x SMALL, 2x MED',
+      economies: ['Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Blistering interceptor built for bounty hunting. Strong shields and high top speed.'
+    },
+    {
+      id: 'cobra3', name: 'COBRA MK III', mfr: 'FAULCON DELACY', pad: 'S',
+      role: 'ICONIC MULTIROLE', price: 115000,
+      speedDisp: '282 / 405', speedMult: 1.28, boostMult: 1.25, agilityMult: 0.98,
+      jumpRange: 11.80, fuelCap: 6.0, maxFuelPerJump: 0.85,
+      baseCargo: 20, shieldMult: 1.65, hullMult: 1.90, mj: 92, arm: 216,
+      firepowerMult: 1.70, wepBonus: 2.4, hardpointsLabel: '2x SMALL, 2x MED',
+      economies: ['Agriculture', 'Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Legendary all-rounder capable of fast trading, bounty hunting, mining, and smuggling.'
+    },
+    {
+      id: 'type6', name: 'TYPE-6 TRANSPORTER', mfr: 'LAKON SPACEWAYS', pad: 'M',
+      role: 'MEDIUM FREIGHTER', price: 195000,
+      speedDisp: '215 / 340', speedMult: 0.98, boostMult: 1.05, agilityMult: 0.76,
+      jumpRange: 13.20, fuelCap: 8.0, maxFuelPerJump: 0.95,
+      baseCargo: 44, shieldMult: 1.55, hullMult: 2.25, mj: 90, arm: 180,
+      firepowerMult: 1.05, wepBonus: 1.8, hardpointsLabel: '2x SMALL (MINING+)',
+      economies: ['Extraction', 'Refinery', 'Industrial', 'High Tech'],
+      desc: 'Lakon workhorse with panoramic canopy, massive 44T hold, and boosted mining efficiency.'
+    },
+    {
+      id: 'aspx', name: 'ASP EXPLORER', mfr: 'LAKON SPACEWAYS', pad: 'M',
+      role: 'EXPLORER / MINER', price: 340000,
+      speedDisp: '254 / 348', speedMult: 1.15, boostMult: 1.07, agilityMult: 0.88,
+      jumpRange: 17.50, fuelCap: 12.0, maxFuelPerJump: 1.15,
+      baseCargo: 36, shieldMult: 2.45, hullMult: 2.95, mj: 152, arm: 378,
+      firepowerMult: 2.15, wepBonus: 3.8, hardpointsLabel: '4x SMALL, 2x MED',
+      economies: ['Refinery', 'Industrial', 'High Tech'],
+      desc: 'Premier long-range explorer with a 17.5 LY drive, wide glass dome, and six hardpoints.'
+    },
+    {
+      id: 'python', name: 'PYTHON', mfr: 'FAULCON DELACY', pad: 'M',
+      role: 'HEAVY FLAGSHIP', price: 620000,
+      speedDisp: '236 / 312', speedMult: 1.07, boostMult: 0.96, agilityMult: 0.80,
+      jumpRange: 14.80, fuelCap: 12.0, maxFuelPerJump: 1.25,
+      baseCargo: 68, shieldMult: 3.60, hullMult: 4.20, mj: 294, arm: 468,
+      firepowerMult: 3.10, wepBonus: 6.0, hardpointsLabel: '2x MED, 3x LARGE',
+      economies: ['Industrial', 'High Tech'],
+      desc: 'Heavy medium-pad powerhouse combining battleship armor, huge cargo bay, and devastating firepower.'
+    }
+  ];
+
+  const SHIP_BY_ID = Object.fromEntries(SHIPS.map(s => [s.id, s]));
+
+  // Mirror Phase 3 cargo rack bonus tiers cleanly (4T -> +0, 8T -> +4, 16T -> +12)
+  const CARGO_RACK_BONUS = { '2E': 0, '3E': 4, '4E': 12 };
+  const SCOOP_BONUS = { '1E': 0, '1C': 0.55, '1A': 1.15 };
+
+  function calcShipJumpFuel(ly, spec) {
+    const r = ly / spec.jumpRange;
+    return clamp(0.05 + spec.maxFuelPerJump * r * r, 0.05, 99);
+  }
+
+  /* =========================================================================
+     02. FLEET STORAGE, ACTIVE SHIP & REMOTE TRANSFER STATE (PERSISTED)
+     ========================================================================= */
+  function ensureFleetState() {
+    if (!Array.isArray(cmdr.fleet) || cmdr.fleet.length === 0) {
+      const startSys = E.getSystem().data;
+      cmdr.fleet = [{
+        uid: 'ship-starter-01',
+        modelId: 'sidewinder',
+        paidPrice: 12000,
+        locationId: startSys.id,
+        locationName: startSys.name,
+        stationName: startSys.stationName || 'TREVITHICK DOCK',
+        transferToId: null,
+        transferToName: null,
+        transferToPort: null,
+        transferEta: 0
+      }];
+      cmdr.activeShipUid = 'ship-starter-01';
+      P3.saveCmdr();
+    }
+    if (!cmdr.fleet.some(f => f.uid === cmdr.activeShipUid)) {
+      cmdr.activeShipUid = cmdr.fleet[0].uid;
+      P3.saveCmdr();
+    }
+  }
+  ensureFleetState();
+
+  function getActiveFleetEntry() {
+    return cmdr.fleet.find(f => f.uid === cmdr.activeShipUid) || cmdr.fleet[0];
+  }
+  function getActiveSpec() {
+    const entry = getActiveFleetEntry();
+    return SHIP_BY_ID[entry?.modelId] || SHIPS[0];
+  }
+  function getActiveCargoCap() {
+    const spec = getActiveSpec();
+    const rackBonus = CARGO_RACK_BONUS[cmdr.equipped?.cargo] || 0;
+    return spec.baseCargo + rackBonus;
+  }
+
+  // Override P3.getCargoCap so Phase 4 scooping/refinery immediately honors larger holds!
+  P3.getCargoCap = getActiveCargoCap;
+
+  function syncActiveShipLocation() {
+    const sys = E.getSystem();
+    const entry = getActiveFleetEntry();
+    if (!entry || !sys?.data) return;
+    entry.locationId = sys.data.id;
+    entry.locationName = sys.data.name;
+    entry.stationName = sys.data.stationName || `${sys.data.name} SPACE`;
+  }
+
+  function isStockedAtStation(shipSpec, sysData) {
+    // Starter hub Eravate stocks up through Cobra Mk III; High Tech/Industrial stock full roster
+    if (sysData.name === 'ERAVATE' && shipSpec.price <= 120000) return true;
+    return shipSpec.economies.includes(sysData.economy);
+  }
+
+  function calcTransferQuote(fleetShip, destSysData) {
+    const fromSys = galaxy.find(s => s.id === fleetShip.locationId) || E.getSystem().data;
+    const ly = distLy(fromSys, destSysData);
+    const cost = Math.max(400, Math.round(fleetShip.paidPrice * 0.018 + ly * 190));
+    const seconds = Math.max(10, Math.round(10 + ly * 4.2));
+    return { ly, cost, seconds };
+  }
+
+  function processTransfers() {
+    const now = Date.now();
+    let changed = false;
+    cmdr.fleet.forEach(f => {
+      if (f.transferToId && f.transferEta > 0 && now >= f.transferEta) {
+        const spec = SHIP_BY_ID[f.modelId] || SHIPS[0];
+        f.locationId = f.transferToId;
+        f.locationName = f.transferToName;
+        f.stationName = f.transferToPort;
+        f.transferToId = null;
+        f.transferToName = null;
+        f.transferToPort = null;
+        f.transferEta = 0;
+        changed = true;
+        audio.beep(940, 0.12, 0.2);
+        audio.speak(`Ship transfer complete. ${spec.name} delivered`);
+        E.pushInfo(`TRANSFER DELIVERED // ${spec.name} AT ${f.stationName}`, 'cyan');
+      }
+    });
+    if (changed) {
+      P3.saveCmdr();
+      if (shipyardTabActive) renderShipyardTab();
+    }
+  }
+
+  /* =========================================================================
+     03. 8 DISTINCT 3D COCKPIT CANOPY VARIATIONS
+     ========================================================================= */
+  // Hide Phase 2's stock Sidewinder canopy (5-child group directly on camera)
+  const origCockpit = camera.children.find(
+    ch => ch.isGroup && ch.visible && ch.children.length === 5 && ch.name === ''
+  );
+  if (origCockpit) origCockpit.visible = false;
+
+  const canopyRoot = new THREE.Group();
+  canopyRoot.name = 'p5-dynamic-canopy';
+  camera.add(canopyRoot);
+
+  function disposeChildren(group) {
+    while (group.children.length) {
+      const c = group.children[0];
+      group.remove(c);
+      c.traverse(n => {
+        if (n.geometry) n.geometry.dispose();
+        if (n.material) {
+          if (Array.isArray(n.material)) n.material.forEach(m => m.dispose());
+          else n.material.dispose();
+        }
+      });
+    }
+  }
+
+  function buildCanopyForShip(shipId) {
+    disposeChildren(canopyRoot);
+
+    const makeStrutMat = (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.72, metalness: 0.48 });
+    const addBar = (mat, w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+      m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+      canopyRoot.add(m);
+    };
+    const addGlow = (hex, w, h, x, y, z, rz = 0) => {
+      const m = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, 0.02),
+        new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.62 })
+      );
+      m.position.set(x, y, z); m.rotation.z = rz;
+      canopyRoot.add(m);
+    };
+
+    if (shipId === 'eagle') {
+      // Core Dynamics sleek fighter bubble with narrow curved spine
+      const sm = makeStrutMat(0x1b1d24);
+      addBar(sm, 1.5, 0.13, 0.65, 0, -0.59, -0.84, 0.28);
+      addBar(sm, 0.038, 1.38, 0.06, -0.86, 0.10, -0.76, 0, 0.18, -0.34);
+      addBar(sm, 0.038, 1.38, 0.06,  0.86, 0.10, -0.76, 0, -0.18, 0.34);
+      addBar(sm, 1.32, 0.042, 0.06, 0, 0.70, -0.74, -0.22);
+      addBar(sm, 0.03, 0.32, 0.06, 0, 0.72, -0.62, 0.6); // Fighter upper spine
+      addGlow(0xff4422, 0.78, 0.014, 0, -0.50, -0.67);
+    } else if (shipId === 'hauler') {
+      // Zorgon Peterson curved cozy shuttle-van frame
+      const sm = makeStrutMat(0x232930);
+      addBar(sm, 1.9, 0.18, 0.75, 0, -0.56, -0.82, 0.22);
+      addBar(sm, 0.085, 1.30, 0.10, -0.92, 0.08, -0.76, 0, 0.10, -0.12);
+      addBar(sm, 0.085, 1.30, 0.10,  0.92, 0.08, -0.76, 0, -0.10, 0.12);
+      addBar(sm, 1.88, 0.09, 0.10, 0, 0.64, -0.72, -0.15);
+      addGlow(0x66ddff, 0.88, 0.015, 0, -0.46, -0.66);
+    } else if (shipId === 'viper3') {
+      // Aggressive low-profile combat visor with forward nose cowling
+      const sm = makeStrutMat(0x14171d);
+      addBar(sm, 1.85, 0.16, 0.80, 0, -0.56, -0.82, 0.22);
+      addBar(sm, 0.075, 1.26, 0.10, -0.94, 0.05, -0.76, 0, 0.22, -0.28);
+      addBar(sm, 0.075, 1.26, 0.10,  0.94, 0.05, -0.76, 0, -0.22, 0.28);
+      addBar(sm, 1.82, 0.085, 0.12, 0, 0.60, -0.74, -0.24);
+      // Forward twin nose blades visible over dash
+      addBar(sm, 0.14, 0.05, 0.65, -0.55, -0.47, -1.18, 0.08, 0.12, 0);
+      addBar(sm, 0.14, 0.05, 0.65,  0.55, -0.47, -1.18, 0.08, -0.12, 0);
+      addGlow(0xff6600, 0.96, 0.014, 0, -0.46, -0.66);
+    } else if (shipId === 'cobra3') {
+      // Wide dual-seat Faulcon DeLacy wedge cockpit
+      const sm = makeStrutMat(0x1a1e24);
+      addBar(sm, 2.2, 0.14, 0.72, 0, -0.58, -0.84, 0.24);
+      addBar(sm, 0.058, 1.38, 0.08, -1.06, 0.08, -0.78, 0, 0.18, -0.26);
+      addBar(sm, 0.058, 1.38, 0.08,  1.06, 0.08, -0.78, 0, -0.18, 0.26);
+      addBar(sm, 2.08, 0.065, 0.08, 0, 0.66, -0.74, -0.18);
+      addGlow(0xff8811, 0.50, 0.012, -0.34, -0.49, -0.67);
+      addGlow(0xff8811, 0.50, 0.012,  0.34, -0.49, -0.67);
+    } else if (shipId === 'type6') {
+      // Iconic Lakon panoramic greenhouse (thin outer mullions, huge glass view!)
+      const sm = makeStrutMat(0x292d33);
+      addBar(sm, 1.25, 0.10, 0.58, 0, -0.63, -0.86, 0.22); // Low compact console
+      addBar(sm, 0.036, 1.56, 0.05, -1.14, 0.06, -0.78, 0, 0.10, -0.08);
+      addBar(sm, 0.036, 1.56, 0.05,  1.14, 0.06, -0.78, 0, -0.10, 0.08);
+      addBar(sm, 2.28, 0.038, 0.05, 0, 0.76, -0.74, -0.12);
+      // Lower corner glass struts
+      addBar(sm, 0.032, 0.55, 0.04, -0.82, -0.54, -0.82, 0, 0, 0.68);
+      addBar(sm, 0.032, 0.55, 0.04,  0.82, -0.54, -0.82, 0, 0, -0.68);
+      addGlow(0xffaa33, 0.85, 0.014, 0, -0.56, -0.68);
+    } else if (shipId === 'aspx') {
+      // Lakon Asp Explorer hexagonal panoramic glass dome
+      const sm = makeStrutMat(0x212832);
+      addBar(sm, 1.15, 0.09, 0.55, 0, -0.64, -0.88, 0.20);
+      addBar(sm, 0.032, 1.48, 0.05, -1.18, 0.08, -0.78, 0, 0.14, -0.18);
+      addBar(sm, 0.032, 1.48, 0.05,  1.18, 0.08, -0.78, 0, -0.14, 0.18);
+      addBar(sm, 1.55, 0.032, 0.05, 0, 0.78, -0.74, -0.16);
+      addBar(sm, 0.56, 0.032, 0.05, -0.96, 0.66, -0.75, 0, 0, 0.42);
+      addBar(sm, 0.56, 0.032, 0.05,  0.96, 0.66, -0.75, 0, 0, -0.42);
+      addGlow(0x38d9ff, 0.46, 0.012, -0.28, -0.57, -0.68);
+      addGlow(0xff8811, 0.46, 0.012,  0.28, -0.57, -0.68);
+    } else if (shipId === 'python') {
+      // Faulcon DeLacy heavy bridge frame with twin armored overhead struts
+      const sm = makeStrutMat(0x181c22);
+      addBar(sm, 2.35, 0.16, 0.82, 0, -0.57, -0.82, 0.22);
+      addBar(sm, 0.082, 1.44, 0.11, -1.12, 0.06, -0.76, 0, 0.16, -0.20);
+      addBar(sm, 0.082, 1.44, 0.11,  1.12, 0.06, -0.76, 0, -0.16, 0.20);
+      addBar(sm, 2.26, 0.085, 0.11, 0, 0.68, -0.74, -0.18);
+      // Heavy bridge brow accents
+      addBar(sm, 0.065, 0.44, 0.08, -0.58, 0.62, -0.74, 0, 0, -0.45);
+      addBar(sm, 0.065, 0.44, 0.08,  0.58, 0.62, -0.74, 0, 0,  0.45);
+      addGlow(0xff7100, 0.62, 0.015, -0.38, -0.47, -0.65);
+      addGlow(0xff7100, 0.62, 0.015,  0.38, -0.47, -0.65);
+      addGlow(0x38d9ff, 0.26, 0.012,  0.00, -0.47, -0.65);
+    } else {
+      // Default Sidewinder Mk I classic struts
+      const sm = makeStrutMat(0x16191e);
+      addBar(sm, 1.8, 0.14, 0.7, 0, -0.58, -0.85, 0.25);
+      addBar(sm, 0.055, 1.35, 0.08, -0.95, 0.08, -0.78, 0, 0.15, -0.22);
+      addBar(sm, 0.055, 1.35, 0.08,  0.95, 0.08, -0.78, 0, -0.15, 0.22);
+      addBar(sm, 1.85, 0.06, 0.08, 0, 0.68, -0.72, -0.2);
+      addGlow(0xff7100, 0.95, 0.012, 0, -0.49, -0.68);
+    }
+  }
+
+  function applyActiveShipVisualsAndCaps(refillTank = false) {
+    const spec = getActiveSpec();
+    buildCanopyForShip(spec.id);
+    if (refillTank) ship.fuel = spec.fuelCap;
+    else ship.fuel = clamp(ship.fuel, 0.05, spec.fuelCap);
+    // Refresh Galaxy Map web lines for new jump range
+    if (gmap && gmap.sel) {
+      gmap.select(gmap.sel);
+      gmap.rebuildRoute();
+      gmap.refreshInsp();
+    }
+  }
+
+  /* =========================================================================
+     04. PHYSICS, DAMAGE, FIREPOWER, FUEL SCOOP & HYPERSPACE WRAPPERS
+     ========================================================================= */
+  let lastSysId = E.getSystem().data.id;
+  let preJumpFuel = ship.fuel;
+  let preJumpSysData = E.getSystem().data;
+
+  const prevShipUpdate = ship.update.bind(ship);
+
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    const spec = getActiveSpec();
+
+    // Detect Witchspace completion & restore exact per-ship jump fuel consumption
+    if (ship.fsdState === 'WITCHSPACE') {
+      preJumpFuel = ship.fuel;
+      preJumpSysData = sys.data;
+    }
+    if (sys.data.id !== lastSysId) {
+      const jumpedLy = distLy(preJumpSysData, sys.data);
+      const trueCost = calcShipJumpFuel(jumpedLy, spec);
+      ship.fuel = Math.max(0.05, Math.min(spec.fuelCap, preJumpFuel - trueCost));
+      lastSysId = sys.data.id;
+      syncActiveShipLocation();
+    }
+
+    // 1. Scale input rotation rates by active ship agility
+    const scaledInp = {
+      pitch: inp.pitch * spec.agilityMult,
+      roll:  inp.roll  * spec.agilityMult,
+      yaw:   inp.yaw   * spec.agilityMult,
+      strafeX: inp.strafeX,
+      strafeY: inp.strafeY
+    };
+
+    // Snapshot health & pirate health before Phase 2/3/4 update
+    const prevShd = ship.shields;
+    const prevHull = ship.hull;
+    const prevPirateHP = new Map();
+    for (const p of P4.pirates) {
+      if (p._p4Pirate) prevPirateHP.set(p, { s: p._p4Pirate.shields, h: p._p4Pirate.hull });
+    }
+
+    prevShipUpdate(dt, scaledInp, sys, aud, info, cb);
+
+    // 2. Keep dynamic 3D canopy synced to cockpit G-force lag
+    canopyRoot.position.copy(ship.gOffset);
+
+    if (dock.status === 'DOCKED' || ship.fsdState === 'WITCHSPACE') return;
+
+    // 3. Per-Ship Shield & Hull Durability Scaling (reduces/increases incoming damage)
+    if (ship.shields < prevShd && spec.shieldMult !== 1.0) {
+      const rawDmg = prevShd - ship.shields;
+      const trueDmg = rawDmg / spec.shieldMult;
+      ship.shields = clamp(prevShd - trueDmg, 0, 100);
+      if (ship.shields > 0 && !ship.shieldsOnline && !ship.silentRunning) ship.shieldsOnline = true;
+    }
+    if (ship.hull < prevHull && spec.hullMult !== 1.0) {
+      const rawDmg = prevHull - ship.hull;
+      const trueDmg = rawDmg / spec.hullMult;
+      ship.hull = clamp(prevHull - trueDmg, 0, 100);
+    }
+
+    // 4. Per-Ship Speed & Boost Scaling in Normal Space
+    if (!ship.supercruise && ship.fsdState === 'IDLE' && dock.autoMode === 'OFF') {
+      const activeMult = ship.boostTimer > 0 ? spec.boostMult : spec.speedMult;
+      if (Math.abs(activeMult - 1.0) > 0.01) {
+        const spd = ship.vel.length();
+        const targetCap = ship.currentMaxSpeed * activeMult;
+        if (spd > 4 && (Math.abs(ship.throttle) > 0.04 || ship.boostTimer > 0)) {
+          if (activeMult > 1.0 && spd < targetCap) {
+            const scale = Math.min(1 + (activeMult - 1) * 1.45 * dt, targetCap / spd);
+            ship.vel.set(ship.vel.x * scale, ship.vel.y * scale, ship.vel.z * scale);
+          } else if (activeMult < 1.0 && spd > targetCap) {
+            const scale = Math.max(1 - (1 - activeMult) * 2.2 * dt, targetCap / spd);
+            ship.vel.set(ship.vel.x * scale, ship.vel.y * scale, ship.vel.z * scale);
+          }
+        }
+      }
+    }
+
+    // 5. Per-Ship WEP Capacitor Bonus & Firepower Multiplier on Pirate Hits
+    if (spec.wepBonus > 0) {
+      ship.cap.wep = clamp(ship.cap.wep + spec.wepBonus * dt, 0, 100);
+    }
+    if (Math.abs(spec.firepowerMult - 1.0) > 0.01) {
+      for (const [ent, prev] of prevPirateHP.entries()) {
+        const p = ent._p4Pirate;
+        if (!p || p.hull <= 0) continue;
+        const ds = prev.s - p.shields;
+        const dh = prev.h - p.hull;
+        if (ds > 0) {
+          p.shields = clamp(prev.s - ds * spec.firepowerMult, 0, p.maxShields);
+        }
+        if (dh > 0) {
+          // Leave >= 1 HP on bonus damage so Phase 4's own kill/bounty/canister logic always triggers cleanly
+          const scaledHull = prev.h - dh * spec.firepowerMult;
+          p.hull = scaledHull <= 0 ? 1 : clamp(scaledHull, 1, p.maxHull);
+        }
+      }
+    }
+
+    // 6. Extended Fuel Scooping above 2.0 T for Ships with Larger Fuel Tanks
+    if (ship.supercruise && spec.fuelCap > 2.0 && ship.fuel >= 1.98 && ship.fuel < spec.fuelCap - 0.001) {
+      const starD = ship.pos.distTo(sys.starPos);
+      const starR = sys.starSpec.radius;
+      if (starD < starR * 5.2 && sys.starSpec.scoop) {
+        const prox = clamp(1 - (starD - starR * 1.8) / (starR * 3.4), 0.1, 1);
+        const sBonus = 1 + (SCOOP_BONUS[cmdr.equipped?.scoop] || 0);
+        const rate = 0.22 * prox * sBonus;
+        const wasScoop = ship.scooping;
+        ship.scooping = true;
+        ship.scoopRate = rate;
+        ship.fuel = Math.min(spec.fuelCap, ship.fuel + rate * dt);
+        if (!wasScoop) { aud.speak('Fuel scooping'); info('FUEL SCOOPING ACTIVE', 'cyan'); }
+        if (ship.fuel >= spec.fuelCap - 0.001) {
+          aud.speak('Fuel scooping complete');
+          info('FUEL TANK FULL', 'cyan');
+          ship.scooping = false;
+        }
+      }
+    }
+  };
+
+  // Wrap ship.toggleFSD so ships with >7.80 LY range can execute long direct Hyperspace jumps!
+  const prevToggleFSD = ship.toggleFSD.bind(ship);
+  ship.toggleFSD = function (forceSC, curSys, jumpSys, aud, info) {
+    const wantJump = !forceSC && jumpSys && jumpSys.id !== curSys.id && ship.fsdState === 'IDLE';
+    if (!wantJump) {
+      return prevToggleFSD(forceSC, curSys, jumpSys, aud, info);
+    }
+
+    if (P4.combat.hardpoints) { info('RETRACT HARDPOINTS [`] TO ENGAGE FSD', 'warn'); aud.speak('Retract hardpoints'); return; }
+    if (P4.combat.cargoScoop) { info('RETRACT CARGO SCOOP [O] TO ENGAGE FSD', 'warn'); aud.speak('Retract cargo scoop'); return; }
+    if (ship.massLocked)      { info('FSD INHIBITED // MASS LOCKED', 'warn'); aud.speak('Frame shift drive inhibited by mass lock'); return; }
+    if (ship.landingGear)     { info('RETRACT LANDING GEAR TO ENGAGE FSD', 'warn'); aud.speak('Retract landing gear'); return; }
+
+    const spec = getActiveSpec();
+    const d = distLy(curSys, jumpSys);
+    const fc = calcShipJumpFuel(d, spec);
+    if (d > spec.jumpRange) {
+      info(`EXCEEDS ${spec.name} RANGE (${spec.jumpRange.toFixed(2)} LY) — PLOT ROUTE IN [B]`, 'warn');
+      aud.speak('Jump exceeds drive range');
+      return;
+    }
+    if (ship.fuel < fc) {
+      info(`INSUFFICIENT FUEL (${fc.toFixed(2)} T) — SCOOP STAR OR REFUEL`, 'warn');
+      aud.speak('Jump exceeds fuel limit');
+      return;
+    }
+    ship.jumpDest = jumpSys;
+    ship.fsdState = 'CHARGING_JUMP';
+    ship.fsdCharge = 0;
+    aud.speak(`Frame shift drive charging. Destination ${jumpSys.name}`);
+    info(`HYPERSPACE CHARGING // ${jumpSys.name} (${d.toFixed(2)} LY)`, 'cyan');
+  };
+
+  /* =========================================================================
+     05. UPGRADE 3D GALAXY MAP FOR PER-SHIP JUMP RANGE & FUEL TANK
+     ========================================================================= */
+  function plotRouteP5(systems, startId, goalId, maxRange) {
+    if (startId === goalId) return [];
+    const byId = new Map(systems.map(s => [s.id, s]));
+    const start = byId.get(startId), goal = byId.get(goalId);
+    if (!start || !goal) return null;
+    const open = new Set([startId]), came = new Map();
+    const g = new Map([[startId, 0]]), f = new Map([[startId, distLy(start, goal)]]);
+    while (open.size) {
+      let curId = null, best = Infinity;
+      for (const id of open) { const v = f.get(id) ?? Infinity; if (v < best) { best = v; curId = id; } }
+      if (curId === goalId) {
+        const path = []; let c = goalId;
+        while (c && c !== startId) { path.unshift(byId.get(c)); c = came.get(c); }
+        return path;
+      }
+      open.delete(curId);
+      const cur = byId.get(curId);
+      for (const nb of systems) {
+        if (nb.id === curId) continue;
+        const d = distLy(cur, nb);
+        if (d > maxRange) continue;
+        const tg = (g.get(curId) ?? Infinity) + d + 2.5;
+        if (tg < (g.get(nb.id) ?? Infinity)) {
+          came.set(nb.id, curId); g.set(nb.id, tg); f.set(nb.id, tg + distLy(nb, goal)); open.add(nb.id);
+        }
+      }
+    }
+    return null;
+  }
+
+  gmap.select = function (sys) {
+    const spec = getActiveSpec();
+    this.sel = sys;
+    this.desTarget.set(sys.coords.x, sys.coords.y, sys.coords.z);
+    const verts = [];
+    for (const o of this.systems) {
+      if (o.id !== sys.id && distLy(sys, o) <= spec.jumpRange) {
+        verts.push(sys.coords.x, sys.coords.y, sys.coords.z, o.coords.x, o.coords.y, o.coords.z);
+      }
+    }
+    this.webGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    this.refreshInsp();
+    this.refreshList(document.getElementById('p2-gmap-search').value);
+    this.cb.click();
+  };
+
+  gmap.rebuildRoute = function () {
+    const spec = getActiveSpec();
+    const route = this.cb.route(), cur = this.cb.curSys();
+    let prev = cur, fuel = this.cb.fuel();
+    const sol = [], dsh = [];
+    if (route?.length) {
+      for (const h of route) {
+        const c = calcShipJumpFuel(distLy(prev, h), spec);
+        (fuel >= c ? sol : dsh).push(prev.coords.x, prev.coords.y, prev.coords.z, h.coords.x, h.coords.y, h.coords.z);
+        fuel = Math.max(0, fuel - c); prev = h;
+      }
+    }
+    this.rSolidGeo.setAttribute('position', new THREE.Float32BufferAttribute(sol, 3));
+    this.rDashGeo.setAttribute('position', new THREE.Float32BufferAttribute(dsh, 3));
+    this.rDashLine.computeLineDistances();
+  };
+
+  gmap.refreshInsp = function () {
+    const spec = getActiveSpec();
+    const s = this.sel, cur = this.cb.curSys(), d = distLy(cur, s), rt = this.cb.route();
+    const starLabel = document.getElementById('p2-gi-class');
+    const scoopable = ['O', 'B', 'A', 'F', 'G', 'K', 'M'].includes(s.starClass);
+    document.getElementById('p2-gmap-meta').textContent =
+      `${spec.name}  |  MAX JUMP: ${spec.jumpRange.toFixed(2)} LY  |  FUEL: ${ship.fuel.toFixed(2)} / ${spec.fuelCap.toFixed(1)} T`;
+    document.getElementById('p2-gi-name').textContent = s.name;
+    if (starLabel) starLabel.textContent = `CLASS ${s.starClass} STAR // ${scoopable ? 'FUEL SCOOPABLE' : 'UNSCOOPABLE'}`;
+    document.getElementById('p2-gi-dist').textContent = d === 0 ? 'CURRENT SYSTEM' : `${d.toFixed(2)} LY`;
+    document.getElementById('p2-gi-coords').textContent = `${s.coords.x.toFixed(1)} / ${s.coords.y.toFixed(1)} / ${s.coords.z.toFixed(1)}`;
+    document.getElementById('p2-gi-econ').textContent = s.economy.toUpperCase();
+    document.getElementById('p2-gi-sec').textContent = s.security.toUpperCase();
+    document.getElementById('p2-gi-port').textContent = s.stationName || 'NONE (UNINHABITED)';
+    document.getElementById('p2-gi-fuel').textContent =
+      d === 0 ? '—' : (d > spec.jumpRange ? 'MULTI-HOP REQ.' : `${calcShipJumpFuel(d, spec).toFixed(2)} T`);
+    document.getElementById('p2-route-box').textContent = rt?.length
+      ? `ACTIVE ROUTE (${rt.length} ${rt.length === 1 ? 'JUMP' : 'JUMPS'}): ${rt.map(x => x.name).join(' → ')}`
+      : (d > spec.jumpRange ? 'BEYOND SINGLE-JUMP RANGE. CLICK [PLOT ROUTE] FOR MULTI-HOP PATH.' : 'CLICK [LOCK TARGET] OR [PLOT ROUTE], THEN PRESS [J] IN COCKPIT.');
+  };
+
+  const origOnLock = gmap.cb.onLock;
+  gmap.cb.onPlot = (s) => {
+    const cur = gmap.cb.curSys();
+    if (s.id === cur.id) { E.pushInfo('ALREADY AT DESTINATION', 'warn'); return; }
+    const spec = getActiveSpec();
+    const rt = plotRouteP5(galaxy, cur.id, s.id, spec.jumpRange);
+    if (!rt || !rt.length) {
+      E.pushInfo('ROUTE PLOTTING FAILED // OUT OF RANGE', 'warn');
+      audio.beep(260, 0.15, 0.2); return;
+    }
+    // Lock first hop via Phase 2, then populate Phase 2's live activeRoute reference in place!
+    origOnLock(rt[0]);
+    const p2RouteArr = gmap.cb.route();
+    p2RouteArr.length = 0;
+    p2RouteArr.push(...rt);
+    audio.beep(960, 0.08, 0.18);
+    audio.speak(`Route plotted. ${rt.length} ${rt.length === 1 ? 'jump' : 'jumps'}`);
+    E.pushInfo(`ROUTE PLOTTED (${rt.length} JUMPS) // NEXT: ${rt[0].name}`, 'cyan');
+  };
+
+  /* =========================================================================
+     06. HUD OVERLAY SYNC (TRUE FUEL BAR, SHIP NAME & SCOOP BAR)
+     ========================================================================= */
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (s.fsdState === 'WITCHSPACE' || gmap.isOpen || dock.status === 'DOCKED') return;
+
+    const spec = getActiveSpec();
+    if (spec.fuelCap <= 2.0 && spec.id === 'sidewinder') return;
+
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h;
+    ctx.save();
+    ctx.translate(-s.gOffset.x * 250, s.gOffset.y * 250);
+
+    // Cleanly redraw Far Bottom-Right Fuel Gauge with true fuelCap
+    const lx = W - 188, ly = H - 148;
+    ctx.fillStyle = '#020306';
+    ctx.fillRect(lx - 2, ly - 12, 165, 28);
+
+    const lowFuel = s.fuel < spec.fuelCap * 0.22;
+    ctx.fillStyle = lowFuel ? '#ff2e2e' : '#ffaa44';
+    ctx.font = '10px Consolas, monospace'; ctx.textAlign = 'left';
+    ctx.fillText(`FUEL ${s.fuel.toFixed(2)} / ${spec.fuelCap.toFixed(1)} T`, lx, ly);
+    ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.strokeRect(lx, ly + 5, 148, 7);
+    ctx.fillStyle = lowFuel ? '#ff2e2e' : (s.scooping ? '#38d9ff' : '#ff8811');
+    ctx.fillRect(lx + 1, ly + 6, 146 * clamp(s.fuel / spec.fuelCap, 0, 1), 5);
+
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     07. STARPORT SERVICES: SHIPYARD TAB + ENHANCED SERVICES / MARKET / MISSIONS
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'p5-style';
+  style.textContent = `
+    .p5-ship-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px; }
+    .p5-ship-card {
+      border:1px solid rgba(255,113,0,0.42);background:rgba(0,0,0,0.52);padding:13px 15px;
+      display:flex;flex-direction:column;justify-content:space-between;
+    }
+    .p5-ship-card.active { border-color:#38ff7a;background:rgba(12,38,22,0.42); }
+    .p5-ship-card.unavail { opacity:0.52;border-style:dashed; }
+    .p5-ship-top { display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px; }
+    .p5-ship-name { font-size:15px;font-weight:bold;color:#ffbb55;letter-spacing:1.4px; }
+    .p5-ship-mfr { font-size:10px;color:#38d9ff;letter-spacing:1px; }
+    .p5-pad-badge {
+      border:1px solid #38d9ff;color:#38d9ff;font-size:10px;padding:2px 6px;font-weight:bold;
+    }
+    .p5-stats {
+      display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;font-size:11px;
+      margin:8px 0;padding:7px 0;border-top:1px dashed rgba(255,113,0,0.22);border-bottom:1px dashed rgba(255,113,0,0.22);
+    }
+    .p5-stats b { color:#fff; }
+    .p5-subtabs { display:flex;gap:8px;margin-bottom:14px;align-items:center; }
+    .p5-subtab {
+      background:rgba(56,217,255,0.10);color:#38d9ff;border:1px solid rgba(56,217,255,0.45);
+      padding:6px 14px;font-family:inherit;font-size:11px;letter-spacing:1.6px;cursor:pointer;
+    }
+    .p5-subtab.on { background:rgba(56,217,255,0.32);color:#fff;border-color:#38d9ff; }
+    .p5-fleet-row {
+      display:flex;justify-content:space-between;align-items:center;gap:14px;
+      padding:12px 15px;margin-bottom:9px;border:1px solid rgba(255,113,0,0.38);background:rgba(0,0,0,0.48);
+    }
+    .p5-fleet-row.active { border-color:#38ff7a;background:rgba(14,42,24,0.42); }
+    .p5-fleet-row.transit { border-color:#38d9ff;background:rgba(10,28,42,0.48); }
+  `;
+  document.head.appendChild(style);
+
+  const spEl = document.getElementById('p3-starport');
+  const spTabs = spEl?.querySelector('.p3-sp-tabs');
+  const spBody = document.getElementById('p3-sp-body');
+
+  let shipyardBtn = null;
+  let shipyardTabActive = false;
+  let shipyardSubTab = 'buy'; // 'buy' | 'stored'
+
+  function syncStarportHeader() {
+    if (!spEl?.classList.contains('open')) return;
+    const spec = getActiveSpec();
+    const crEl = document.getElementById('p3-sp-cr');
+    const cgEl = document.getElementById('p3-sp-cargo');
+    if (crEl) crEl.textContent = fmtCr(cmdr.credits);
+    if (cgEl) {
+      cgEl.textContent =
+        `${spec.name}  |  CARGO: ${P3.getCargoUsed()} / ${getActiveCargoCap()} T  |  FUEL: ${Math.round((ship.fuel / spec.fuelCap) * 100)}%  |  HULL: ${Math.round(ship.hull)}%`;
+    }
+  }
+
+  function renderShipyardTab() {
+    if (!spBody) return;
+    syncStarportHeader();
+    const sys = E.getSystem();
+    const st = sys.station;
+    const curEntry = getActiveFleetEntry();
+    const curSpec = getActiveSpec();
+    const tradeInVal = Math.round(curEntry.paidPrice * 0.90);
+    const cargoUsed = P3.getCargoUsed();
+
+    spBody.innerHTML = '';
+
+    const subBar = document.createElement('div');
+    subBar.className = 'p5-subtabs';
+    subBar.innerHTML = `
+      <button class="p5-subtab ${shipyardSubTab === 'buy' ? 'on' : ''}" id="p5-st-buy">PURCHASE SHIPS (${SHIPS.length})</button>
+      <button class="p5-subtab ${shipyardSubTab === 'stored' ? 'on' : ''}" id="p5-st-stored">STORED FLEET (${cmdr.fleet.length})</button>
+      <span style="margin-left:auto;font-size:11px;opacity:0.85;">
+        ACTIVE: <b style="color:#38ff7a">${curSpec.name}</b> • TRADE-IN VALUE (90%): <b style="color:#ffbb55">${fmtCr(tradeInVal)}</b>
+      </span>
+    `;
+    spBody.appendChild(subBar);
+    document.getElementById('p5-st-buy').onclick = () => { shipyardSubTab = 'buy'; audio.beep(760, 0.04, 0.12); renderShipyardTab(); };
+    document.getElementById('p5-st-stored').onclick = () => { shipyardSubTab = 'stored'; audio.beep(760, 0.04, 0.12); renderShipyardTab(); };
+
+    // SUBTAB A: BUY NEW SHIPS
+    if (shipyardSubTab === 'buy') {
+      const grid = document.createElement('div');
+      grid.className = 'p5-ship-grid';
+      const rackBonus = CARGO_RACK_BONUS[cmdr.equipped?.cargo] || 0;
+
+      SHIPS.forEach(s => {
+        const inStock = isStockedAtStation(s, sys.data);
+        const netTradeCost = Math.max(0, s.price - tradeInVal);
+        const newHoldCap = s.baseCargo + rackBonus;
+        const cargoFits = cargoUsed <= newHoldCap;
+        const canBuyStore = inStock && cargoFits && cmdr.credits >= s.price;
+        const canTradeIn = inStock && cargoFits && cmdr.credits >= netTradeCost && !(curEntry.modelId === s.id);
+
+        const card = document.createElement('div');
+        card.className = 'p5-ship-card' + (curEntry.modelId === s.id ? ' active' : '') + (!inStock ? ' unavail' : '');
+        card.innerHTML = `
+          <div>
+            <div class="p5-ship-top">
+              <div>
+                <div class="p5-ship-name">${s.name}</div>
+                <div class="p5-ship-mfr">${s.mfr} // ${s.role}</div>
+              </div>
+              <span class="p5-pad-badge">PAD ${s.pad}</span>
+            </div>
+            <div style="font-size:11px;opacity:0.82;min-height:30px;">${s.desc}</div>
+            <div class="p5-stats">
+              <div>SPEED: <b>${s.speedDisp} m/s</b></div>
+              <div>JUMP: <b>${s.jumpRange.toFixed(2)} LY</b></div>
+              <div>CARGO: <b>${newHoldCap} T</b></div>
+              <div>FUEL TANK: <b>${s.fuelCap.toFixed(1)} T</b></div>
+              <div>SHIELD/ARM: <b>${s.mj} / ${s.arm}</b></div>
+              <div>WEAPONS: <b>${s.hardpointsLabel}</b></div>
+              <div>AGILITY: <b>${Math.round(s.agilityMult * 100)}%</b></div>
+              <div>REBUY (5%): <b>${fmtCr(s.price * 0.05)}</b></div>
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <span style="font-size:14px;font-weight:bold;color:#38d9ff;">${fmtCr(s.price)}</span>
+              <span style="font-size:10px;color:${inStock ? '#38ff7a' : '#ff6666'};">
+                ${inStock ? (cargoFits ? 'IN STOCK HERE' : `CARGO TOO FULL (${cargoUsed}/${newHoldCap}T)`) : 'HIGH TECH / IND. ONLY'}
+              </span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="p3-sbtn cyan" data-act="store" style="flex:1;" ${canBuyStore ? '' : 'disabled'}>BUY &amp; STORE OLD</button>
+              <button class="p3-sbtn green" data-act="trade" style="flex:1;" ${canTradeIn ? '' : 'disabled'}>
+                TRADE-IN (${fmtCr(netTradeCost)})
+              </button>
+            </div>
+          </div>
+        `;
+
+        const finalizePurchase = (isTradeIn) => {
+          const cost = isTradeIn ? (s.price - tradeInVal) : s.price;
+          if (cmdr.credits < cost) return;
+          cmdr.credits -= cost; // Note: if trading down to cheaper ship, refunds difference!
+          syncActiveShipLocation();
+
+          const newShip = {
+            uid: `ship-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+            modelId: s.id,
+            paidPrice: s.price,
+            locationId: sys.data.id,
+            locationName: sys.data.name,
+            stationName: st.name,
+            transferToId: null,
+            transferToName: null,
+            transferToPort: null,
+            transferEta: 0
+          };
+
+          if (isTradeIn) {
+            const idx = cmdr.fleet.findIndex(f => f.uid === curEntry.uid);
+            if (idx !== -1) cmdr.fleet.splice(idx, 1);
+          }
+          cmdr.fleet.push(newShip);
+          cmdr.activeShipUid = newShip.uid;
+          P3.saveCmdr();
+
+          ship.hull = 100;
+          ship.shields = 100;
+          ship.shieldsOnline = true;
+          applyActiveShipVisualsAndCaps(true);
+
+          audio.beep(1020, 0.14, 0.22);
+          audio.speak(`Purchase complete. Welcome aboard your ${s.name}`);
+          E.pushInfo(`SHIP DELIVERED // ${s.name} (${s.jumpRange.toFixed(2)} LY, ${getActiveCargoCap()} T)`, 'cyan');
+          renderShipyardTab();
+        };
+
+        card.querySelector('[data-act="store"]').onclick = () => finalizePurchase(false);
+        card.querySelector('[data-act="trade"]').onclick = () => finalizePurchase(true);
+        grid.appendChild(card);
+      });
+      spBody.appendChild(grid);
+      return;
+    }
+
+    // SUBTAB B: STORED FLEET & REMOTE SHIP TRANSFERS
+    const listWrap = document.createElement('div');
+    const now = Date.now();
+    const rackBonus = CARGO_RACK_BONUS[cmdr.equipped?.cargo] || 0;
+
+    cmdr.fleet.forEach((f, idx) => {
+      const s = SHIP_BY_ID[f.modelId] || SHIPS[0];
+      const isActive = f.uid === cmdr.activeShipUid;
+      const inTransit = !!f.transferToId && f.transferEta > now;
+      const isHere = !inTransit && f.locationId === sys.data.id;
+      const sellVal = Math.round(f.paidPrice * 0.90);
+      const holdCap = s.baseCargo + rackBonus;
+      const cargoFits = cargoUsed <= holdCap;
+
+      let statusHtml = '';
+      let actionsHtml = '';
+
+      if (isActive) {
+        statusHtml = `<span style="color:#38ff7a;font-weight:bold;">ACTIVE VESSEL — DOCKED HERE</span>`;
+        actionsHtml = `<span style="font-size:11px;opacity:0.75;">CURRENTLY PILOTING</span>`;
+      } else if (inTransit) {
+        const remSec = Math.max(1, Math.ceil((f.transferEta - now) / 1000));
+        const mm = Math.floor(remSec / 60), ss = String(remSec % 60).padStart(2, '0');
+        statusHtml = `<span style="color:#38d9ff;font-weight:bold;">IN TRANSIT TO ${f.transferToPort} — ETA ${mm}:${ss}</span>`;
+        actionsHtml = `<button class="p3-sbtn" disabled>TRANSFERRING...</button>`;
+      } else if (isHere) {
+        statusHtml = `<span style="color:#ffbb55;">STORED AT THIS STARPORT</span> • HOLD: ${holdCap} T`;
+        actionsHtml = `
+          <button class="p3-sbtn green" data-act="switch" ${cargoFits ? '' : 'disabled'}>
+            ${cargoFits ? 'USE SHIP' : `CARGO FULL (${cargoUsed}/${holdCap}T)`}
+          </button>
+          <button class="p3-sbtn" data-act="sell">SELL (${fmtCr(sellVal)})</button>
+        `;
+      } else {
+        const q = calcTransferQuote(f, sys.data);
+        statusHtml = `STORED AT <b>${f.stationName}</b> (${f.locationName} • ${q.ly.toFixed(1)} LY AWAY)`;
+        actionsHtml = `
+          <button class="p3-sbtn cyan" data-act="transfer" ${cmdr.credits >= q.cost ? '' : 'disabled'}>
+            TRANSFER HERE (${fmtCr(q.cost)} • ${q.seconds}S)
+          </button>
+          <button class="p3-sbtn" data-act="sell">SELL (${fmtCr(sellVal)})</button>
+        `;
+      }
+
+      const row = document.createElement('div');
+      row.className = 'p5-fleet-row' + (isActive ? ' active' : '') + (inTransit ? ' transit' : '');
+      row.innerHTML = `
+        <div>
+          <div style="font-size:15px;font-weight:bold;color:#ffbb55;">${s.name} <span style="font-size:11px;color:#38d9ff;">[${s.pad} PAD • ${s.jumpRange.toFixed(2)} LY]</span></div>
+          <div style="font-size:11px;margin-top:4px;">${statusHtml}</div>
+        </div>
+        <div>${actionsHtml}</div>
+      `;
+
+      row.querySelector('[data-act="switch"]')?.addEventListener('click', () => {
+        if (!cargoFits) return;
+        syncActiveShipLocation();
+        cmdr.activeShipUid = f.uid;
+        P3.saveCmdr();
+        applyActiveShipVisualsAndCaps(false);
+        audio.beep(920, 0.12, 0.2);
+        audio.speak(`Ship switched. Now piloting ${s.name}`);
+        E.pushInfo(`SWITCHED SHIP // ${s.name}`, 'cyan');
+        renderShipyardTab();
+      });
+
+      row.querySelector('[data-act="transfer"]')?.addEventListener('click', () => {
+        const q = calcTransferQuote(f, sys.data);
+        if (cmdr.credits < q.cost) return;
+        cmdr.credits -= q.cost;
+        f.transferToId = sys.data.id;
+        f.transferToName = sys.data.name;
+        f.transferToPort = st.name;
+        f.transferEta = Date.now() + q.seconds * 1000;
+        P3.saveCmdr();
+        audio.beep(840, 0.1, 0.18);
+        audio.speak(`Ship transfer initiated. Estimated arrival ${q.seconds} seconds`);
+        E.pushInfo(`TRANSFER STARTED // ${s.name} ARRIVING IN ${q.seconds}S`, 'cyan');
+        renderShipyardTab();
+      });
+
+      row.querySelector('[data-act="sell"]')?.addEventListener('click', () => {
+        if (isActive) return;
+        cmdr.credits += sellVal;
+        cmdr.fleet.splice(idx, 1);
+        P3.saveCmdr();
+        audio.beep(780, 0.1, 0.18);
+        E.pushInfo(`SHIP SOLD (90% VALUE) // +${fmtCr(sellVal)}`, 'cyan');
+        renderShipyardTab();
+      });
+
+      listWrap.appendChild(row);
+    });
+    spBody.appendChild(listWrap);
+  }
+
+  /* -------------------------------------------------------------------------
+     Enhanced Services / Market / Missions (Honors Large Cargo Holds & Fuel Tanks)
+     ------------------------------------------------------------------------- */
+  const COMMODITIES = [
+    { id: 'grain',      name: 'GRAIN',             base: 240,  prod: 'Agriculture', cons: 'Industrial' },
+    { id: 'food',       name: 'FOOD CARTRIDGES',   base: 185,  prod: 'Agriculture', cons: 'Extraction' },
+    { id: 'tea',        name: 'INDIE TEA',         base: 1380, prod: 'Agriculture', cons: 'High Tech' },
+    { id: 'bauxite',    name: 'BAUXITE',           base: 310,  prod: 'Extraction',  cons: 'Refinery' },
+    { id: 'silver',     name: 'SILVER',            base: 4650, prod: 'Extraction',  cons: 'High Tech' },
+    { id: 'gold',       name: 'GOLD',              base: 8900, prod: 'Extraction',  cons: 'High Tech' },
+    { id: 'titanium',   name: 'TITANIUM',          base: 1080, prod: 'Refinery',    cons: 'Industrial' },
+    { id: 'supercond',  name: 'SUPERCONDUCTORS',   base: 6420, prod: 'Refinery',    cons: 'High Tech' },
+    { id: 'polymers',   name: 'POLYMERS',          base: 420,  prod: 'Refinery',    cons: 'Industrial' },
+    { id: 'generators', name: 'POWER GENERATORS',  base: 610,  prod: 'Industrial',  cons: 'Agriculture' },
+    { id: 'harvesters', name: 'CROP HARVESTERS',   base: 2150, prod: 'Industrial',  cons: 'Agriculture' },
+    { id: 'microctrl',  name: 'MICRO CONTROLLERS', base: 5200, prod: 'High Tech',   cons: 'Industrial' }
+  ];
+
+  function renderEnhancedServices() {
+    if (!spBody) return;
+    syncStarportHeader();
+    const sys = E.getSystem(), st = sys.station, spec = getActiveSpec();
+    if (!st) return;
+    const missingFuel = Math.max(0, spec.fuelCap - ship.fuel);
+    const fuelCost = Math.ceil(missingFuel * 55);
+    const missingHull = Math.max(0, 100 - ship.hull);
+    const hullCost = Math.ceil(missingHull * 18 * spec.hullMult);
+
+    spBody.innerHTML = `
+      <div class="p3-grid-2">
+        <div class="p3-card">
+          <h3>QUICK MAINTENANCE // ${spec.name}</h3>
+          <p style="font-size:12px;opacity:0.85;">Service your vessel before launching into the black.</p>
+          <div style="margin:12px 0;font-size:12px;">
+            <div>FUEL TANK: <b>${ship.fuel.toFixed(2)} / ${spec.fuelCap.toFixed(1)} T</b> (${fuelCost > 0 ? fmtCr(fuelCost) : 'FULL'})</div>
+            <div style="margin-top:6px;">HULL INTEGRITY: <b>${Math.round(ship.hull)}%</b> (${hullCost > 0 ? fmtCr(hullCost) : '100%'})</div>
+          </div>
+          <button class="p3-sbtn cyan" id="p5-do-refuel" ${fuelCost === 0 || cmdr.credits < fuelCost ? 'disabled' : ''}>REFUEL (${fmtCr(fuelCost)})</button>
+          <button class="p3-sbtn cyan" id="p5-do-repair" ${hullCost === 0 || cmdr.credits < hullCost ? 'disabled' : ''}>REPAIR HULL (${fmtCr(hullCost)})</button>
+        </div>
+        <div class="p3-card">
+          <h3>VESSEL TELEMETRY</h3>
+          <div style="font-size:12px;line-height:1.7;">
+            <div>ACTIVE SHIP: <b style="color:#38ff7a">${spec.name}</b> (${spec.mfr})</div>
+            <div>MAX JUMP RANGE: <b>${spec.jumpRange.toFixed(2)} LY</b> • CARGO HOLD: <b>${getActiveCargoCap()} T</b></div>
+            <div>SPEED / BOOST: <b>${spec.speedDisp} m/s</b> • HARDPOINTS: <b>${spec.hardpointsLabel}</b></div>
+            <div>FLEET OWNED: <b>${cmdr.fleet.length} SHIPS</b> • ACTIVE MISSIONS: <b>${cmdr.missions.length}</b></div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('p5-do-refuel')?.addEventListener('click', () => {
+      if (cmdr.credits < fuelCost || fuelCost <= 0) return;
+      cmdr.credits -= fuelCost; ship.fuel = spec.fuelCap; P3.saveCmdr();
+      audio.beep(920, 0.1, 0.2); audio.speak('Fuel tank filled'); renderEnhancedServices();
+    });
+    document.getElementById('p5-do-repair')?.addEventListener('click', () => {
+      if (cmdr.credits < hullCost || hullCost <= 0) return;
+      cmdr.credits -= hullCost; ship.hull = 100; P3.saveCmdr();
+      audio.beep(920, 0.1, 0.2); audio.speak('Ship repaired'); renderEnhancedServices();
+    });
+  }
+
+  function renderEnhancedMarket() {
+    if (!spBody) return;
+    syncStarportHeader();
+    const sys = E.getSystem(), econ = sys.data.economy;
+    const freeSpace = getActiveCargoCap() - P3.getCargoUsed();
+    const market = COMMODITIES.map(c => {
+      const rng = createPRNG(`MKT-${sys.data.name}-${c.id}`);
+      const jitter = 0.92 + rng() * 0.16;
+      let mult = 1.0, stock = Math.floor(14 + rng() * 55), demand = 'MED';
+      if (econ === c.prod) { mult = 0.68; stock = Math.floor(85 + rng() * 160); demand = 'SUPPLY'; }
+      else if (econ === c.cons) { mult = 1.38; stock = 0; demand = 'HIGH'; }
+      const buyPrice = Math.round(c.base * mult * jitter);
+      const sellPrice = Math.max(10, Math.round(buyPrice * (econ === c.cons ? 0.99 : 0.92)));
+      return { ...c, buyPrice, sellPrice, stock, demand };
+    });
+
+    spBody.innerHTML = '';
+    const tbl = document.createElement('table');
+    tbl.className = 'p3-table';
+    tbl.innerHTML = `<thead><tr><th>COMMODITY</th><th>STATUS</th><th>BUY</th><th>SELL</th><th>IN HOLD</th><th>ACTIONS (FREE: ${freeSpace} T)</th></tr></thead><tbody></tbody>`;
+    const tb = tbl.querySelector('tbody');
+
+    market.forEach(item => {
+      const held = cmdr.cargo[item.id] || 0, avg = cmdr.avgCost[item.id] || 0;
+      const pTxt = held > 0 && avg > 0 ? ` (${item.sellPrice >= avg ? '+' : ''}${item.sellPrice - avg})` : '';
+      const cls = item.demand === 'SUPPLY' ? 'p3-tag-supply' : (item.demand === 'HIGH' ? 'p3-tag-high' : '');
+      const canBuy = item.stock >= 1 && freeSpace >= 1 && cmdr.credits >= item.buyPrice;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><b>${item.name}</b></td>
+        <td class="${cls}">${item.demand} ${item.stock > 0 ? `(${item.stock}T)` : ''}</td>
+        <td>${item.stock > 0 ? fmtCr(item.buyPrice) : '—'}</td>
+        <td>${fmtCr(item.sellPrice)}<span style="font-size:10px;opacity:0.85;">${pTxt}</span></td>
+        <td><b>${held} T</b></td>
+        <td>
+          <button class="p3-sbtn cyan" data-a="b1" ${canBuy ? '' : 'disabled'}>BUY 1</button>
+          <button class="p3-sbtn cyan" data-a="b10" ${canBuy ? '' : 'disabled'}>+10</button>
+          <button class="p3-sbtn cyan" data-a="bmax" ${canBuy ? '' : 'disabled'}>MAX</button>
+          <button class="p3-sbtn" data-a="s1" ${held < 1 ? 'disabled' : ''}>SELL 1</button>
+          <button class="p3-sbtn green" data-a="sall" ${held < 1 ? 'disabled' : ''}>SELL ALL</button>
+        </td>
+      `;
+      const doBuy = (qty) => {
+        const n = Math.min(qty, item.stock, getActiveCargoCap() - P3.getCargoUsed(), Math.floor(cmdr.credits / item.buyPrice));
+        if (n <= 0) return;
+        const prev = cmdr.cargo[item.id] || 0, prevV = prev * (cmdr.avgCost[item.id] || item.buyPrice);
+        cmdr.credits -= n * item.buyPrice;
+        cmdr.cargo[item.id] = prev + n;
+        cmdr.avgCost[item.id] = Math.round((prevV + n * item.buyPrice) / (prev + n));
+        P3.saveCmdr(); audio.beep(840, 0.05, 0.14); renderEnhancedMarket();
+      };
+      const doSell = (qty) => {
+        const cur = cmdr.cargo[item.id] || 0, n = Math.min(qty, cur);
+        if (n <= 0) return;
+        cmdr.credits += n * item.sellPrice; cmdr.cargo[item.id] = cur - n;
+        if (cmdr.cargo[item.id] <= 0) { delete cmdr.cargo[item.id]; delete cmdr.avgCost[item.id]; }
+        P3.saveCmdr(); audio.beep(980, 0.06, 0.16); renderEnhancedMarket();
+      };
+      tr.querySelector('[data-a="b1"]').onclick = () => doBuy(1);
+      tr.querySelector('[data-a="b10"]').onclick = () => doBuy(10);
+      tr.querySelector('[data-a="bmax"]').onclick = () => doBuy(999);
+      tr.querySelector('[data-a="s1"]').onclick = () => doSell(1);
+      tr.querySelector('[data-a="sall"]').onclick = () => doSell(999);
+      tb.appendChild(tr);
+    });
+    spBody.appendChild(tbl);
+  }
+
+  function renderEnhancedMissions() {
+    if (!spBody) return;
+    syncStarportHeader();
+    const sys = E.getSystem(), st = sys.station;
+    if (!st) return;
+
+    const rng = createPRNG(`MSN-${sys.data.name}`);
+    const targets = galaxy
+      .filter(s => s.id !== sys.data.id && s.stationName)
+      .map(s => ({ sys: s, ly: distLy(sys.data, s) }))
+      .filter(x => x.ly <= Math.max(14.5, getActiveSpec().jumpRange * 1.4))
+      .sort((a, b) => a.ly - b.ly).slice(0, 8);
+
+    const offered = [];
+    for (let i = 0; i < Math.min(5, targets.length); i++) {
+      const pick = targets[Math.floor(rng() * targets.length)];
+      const isCargo = i >= 2 && rng() > 0.35;
+      const comm = COMMODITIES[Math.floor(rng() * COMMODITIES.length)];
+      const qty = isCargo ? (2 + Math.floor(rng() * 5)) : 0;
+      const hops = Math.max(1, Math.ceil(pick.ly / 7.8));
+      const reward = Math.round((isCargo ? 4600 + qty * 1250 : 3200) * hops * (0.9 + rng() * 0.35));
+      offered.push({
+        id: `m-${sys.data.id}-${i}-${pick.sys.id}`,
+        title: isCargo ? `DELIVER ${qty}T ${comm.name}` : `DATA COURIER // ${pick.sys.name}`,
+        destId: pick.sys.id, destName: pick.sys.name, destPort: pick.sys.stationName,
+        ly: pick.ly, cargoQty: qty, reward
+      });
+    }
+
+    spBody.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<h3 style="margin:0 0 8px 0;color:#38d9ff;letter-spacing:2px;font-size:13px;">ACTIVE CONTRACTS (${cmdr.missions.length} / 5)</h3>`;
+
+    if (!cmdr.missions.length) {
+      wrap.innerHTML += `<div style="font-size:12px;opacity:0.7;margin-bottom:14px;">No active missions.</div>`;
+    } else {
+      cmdr.missions.forEach((m, idx) => {
+        const isHere = m.destId === sys.data.id;
+        const row = document.createElement('div');
+        row.className = 'p3-msn-row' + (isHere ? ' ready' : '');
+        row.innerHTML = `
+          <div><div style="font-weight:bold;color:${isHere ? '#38ff7a' : '#ffbb55'}">${m.title}</div>
+          <div style="font-size:11px;opacity:0.85;">TO: <b>${m.destName}</b> (${m.destPort}) ${m.cargoQty ? `• ${m.cargoQty}T CARGO` : '• DATA'}</div></div>
+          <div><span style="margin-right:10px;color:#38ff7a;font-weight:bold;">${fmtCr(m.reward)}</span>
+          ${isHere ? '<button class="p3-sbtn green" data-a="done">COMPLETE</button>' : '<button class="p3-sbtn cyan" data-a="map">GALAXY MAP</button><button class="p3-sbtn" data-a="drop">ABANDON</button>'}</div>
+        `;
+        row.querySelector('[data-a="done"]')?.addEventListener('click', () => {
+          cmdr.credits += m.reward; cmdr.missions.splice(idx, 1); P3.saveCmdr();
+          audio.beep(1040, 0.14, 0.22); audio.speak('Mission complete. Credits transferred');
+          E.pushInfo(`MISSION COMPLETE // +${fmtCr(m.reward)}`, 'cyan'); renderEnhancedMissions();
+        });
+        row.querySelector('[data-a="map"]')?.addEventListener('click', () => {
+          const ts = galaxy.find(s => s.id === m.destId); gmap.open(); if (ts) gmap.select(ts);
+        });
+        row.querySelector('[data-a="drop"]')?.addEventListener('click', () => {
+          cmdr.missions.splice(idx, 1); P3.saveCmdr(); audio.beep(420, 0.08, 0.14); renderEnhancedMissions();
+        });
+        wrap.appendChild(row);
+      });
+    }
+
+    const ah = document.createElement('h3');
+    ah.style.cssText = 'margin:16px 0 8px 0;color:#ffaa44;letter-spacing:2px;font-size:13px;';
+    ah.textContent = `AVAILABLE CONTRACTS AT ${st.name}`;
+    wrap.appendChild(ah);
+
+    const freeSpace = getActiveCargoCap() - P3.getCargoUsed();
+    offered.forEach(m => {
+      const already = cmdr.missions.some(x => x.id === m.id);
+      const canAcc = !already && cmdr.missions.length < 5 && freeSpace >= m.cargoQty;
+      const row = document.createElement('div');
+      row.className = 'p3-msn-row';
+      row.innerHTML = `
+        <div><div style="font-weight:bold;color:#ffbb55">${m.title}</div>
+        <div style="font-size:11px;opacity:0.85;">TO: <b>${m.destName}</b> (${m.destPort}) — ${m.ly.toFixed(2)} LY ${m.cargoQty ? `• ${m.cargoQty}T SPACE` : '• 0T DATA'}</div></div>
+        <div><span style="margin-right:10px;color:#38d9ff;font-weight:bold;">${fmtCr(m.reward)}</span>
+        <button class="p3-sbtn cyan" ${canAcc ? '' : 'disabled'}>${already ? 'ACCEPTED' : 'ACCEPT'}</button></div>
+      `;
+      row.querySelector('button').onclick = () => {
+        if (!canAcc) return;
+        cmdr.missions.push(m); P3.saveCmdr(); audio.beep(880, 0.08, 0.18);
+        E.pushInfo(`CONTRACT ACCEPTED // DELIVER TO ${m.destName}`, 'cyan'); renderEnhancedMissions();
+      };
+      wrap.appendChild(row);
+    });
+    spBody.appendChild(wrap);
+  }
+
+  // Inject SHIPYARD tab and wire Starport Services cleanly
+  if (spTabs) {
+    shipyardBtn = document.createElement('button');
+    shipyardBtn.className = 'p3-tab';
+    shipyardBtn.id = 'p5-tab-shipyard';
+    shipyardBtn.textContent = 'SHIPYARD';
+    const contactsBtn = document.getElementById('p4-tab-contacts');
+    const gmapBtn = document.getElementById('p3-sp-gmap');
+    spTabs.insertBefore(shipyardBtn, contactsBtn || gmapBtn || null);
+
+    const setActiveTabBtn = (btn) => {
+      spTabs.querySelectorAll('.p3-tab').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      shipyardTabActive = (btn === shipyardBtn);
+    };
+
+    shipyardBtn.onclick = () => {
+      setActiveTabBtn(shipyardBtn);
+      audio.beep(800, 0.05, 0.14);
+      renderShipyardTab();
+    };
+
+    // Intercept Services, Market & Missions tabs to use per-ship fuel & cargo capacities
+    const srvBtn = spTabs.querySelector('[data-tab="services"]');
+    const mktBtn = spTabs.querySelector('[data-tab="market"]');
+    const msnBtn = spTabs.querySelector('[data-tab="missions"]');
+    const outBtn = spTabs.querySelector('[data-tab="outfitting"]');
+
+    if (srvBtn) srvBtn.onclick = () => { setActiveTabBtn(srvBtn); audio.beep(760, 0.04, 0.12); renderEnhancedServices(); };
+    if (mktBtn) mktBtn.onclick = () => { setActiveTabBtn(mktBtn); audio.beep(760, 0.04, 0.12); renderEnhancedMarket(); };
+    if (msnBtn) msnBtn.onclick = () => { setActiveTabBtn(msnBtn); audio.beep(760, 0.04, 0.12); renderEnhancedMissions(); };
+    if (outBtn) outBtn.addEventListener('click', () => { shipyardBtn.classList.remove('active'); shipyardTabActive = false; setTimeout(syncStarportHeader, 0); });
+    if (contactsBtn) contactsBtn.addEventListener('click', () => { shipyardBtn.classList.remove('active'); shipyardTabActive = false; });
+
+    // When Starport Services opens on touchdown, sync fleet location & refresh Services tab
+    new MutationObserver(() => {
+      if (spEl.classList.contains('open')) {
+        syncActiveShipLocation();
+        P3.saveCmdr();
+        setActiveTabBtn(srvBtn);
+        renderEnhancedServices();
+      } else {
+        shipyardTabActive = false;
+      }
+    }).observe(spEl, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  /* =========================================================================
+     08. INSURANCE REBUY (5% OF PAID SHIP PRICE + LOANED SIDEWINDER FALLBACK)
+     ========================================================================= */
+  const rebuyModal = document.getElementById('p4-rebuy');
+  const rebuyBtn = document.getElementById('p4-rebuy-btn');
+  if (rebuyModal && rebuyBtn) {
+    new MutationObserver(() => {
+      if (!rebuyModal.classList.contains('open')) return;
+      const entry = getActiveFleetEntry();
+      const spec = getActiveSpec();
+      const rebuyCost = Math.round(entry.paidPrice * 0.05);
+      const canAfford = cmdr.credits >= rebuyCost;
+      const details = document.getElementById('p4-rebuy-details');
+      if (details) {
+        details.innerHTML = `
+          <div>SHIP LOST: <b style="color:#ffbb55">${spec.name}</b></div>
+          <div>UNREDEEMED BOUNTIES LOST: <b style="color:#ff5555">${fmtCr(cmdr.bounties)}</b></div>
+          <div>CARGO HOLD LOST: <b style="color:#ff5555">${P3.getCargoUsed()} T</b></div>
+          <div style="margin-top:8px;">INSURANCE REBUY (5%): <b style="color:${canAfford ? '#38d9ff' : '#ff4444'}">${fmtCr(rebuyCost)}</b></div>
+          ${!canAfford ? '<div style="color:#ff5555;margin-top:6px;">INSUFFICIENT CREDITS — FALLING BACK TO FREE LOANED SIDEWINDER MK I.</div>' : ''}
+        `;
+      }
+      rebuyBtn.textContent = canAfford ? `REBUY ${spec.name} (${fmtCr(rebuyCost)})` : 'CLAIM FREE SIDEWINDER MK I';
+    }).observe(rebuyModal, { attributes: true, attributeFilter: ['class'] });
+
+    // Capture rebuy click after Phase 4 completes to adjust credit delta & restore full fuel tank
+    rebuyBtn.addEventListener('click', () => {
+      const entry = getActiveFleetEntry();
+      const rebuyCost = Math.round(entry.paidPrice * 0.05);
+      const preClickCredits = cmdr.credits;
+      const p4Deducted = Math.min(preClickCredits, 500);
+
+      setTimeout(() => {
+        if (preClickCredits >= rebuyCost) {
+          // Adjust exact 5% rebuy cost relative to Phase 4's flat 500 Cr deduction
+          cmdr.credits = Math.max(0, preClickCredits - rebuyCost);
+        } else {
+          // Bankruptcy rule: lose insured ship, receive free loaned Sidewinder Mk I
+          cmdr.credits = preClickCredits; // refund P4's 500
+          const idx = cmdr.fleet.findIndex(f => f.uid === entry.uid);
+          if (idx !== -1) cmdr.fleet.splice(idx, 1);
+          const curSys = E.getSystem().data;
+          const loaned = {
+            uid: `ship-loan-${Date.now()}`, modelId: 'sidewinder', paidPrice: 0,
+            locationId: curSys.id, locationName: curSys.name, stationName: curSys.stationName || 'STARPORT',
+            transferToId: null, transferToName: null, transferToPort: null, transferEta: 0
+          };
+          cmdr.fleet.push(loaned);
+          cmdr.activeShipUid = loaned.uid;
+        }
+        P3.saveCmdr();
+        applyActiveShipVisualsAndCaps(true);
+      }, 0);
+    }, true);
+  }
+
+  // Upgrade Phase 2's quick-refuel [U] near stations to fill larger fuel tanks
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'KeyU' || e.repeat) return;
+    const sys = E.getSystem();
+    if (sys.station && ship.pos.distTo(sys.station.pos) < 3500) {
+      setTimeout(() => { ship.fuel = getActiveSpec().fuelCap; }, 0);
+    }
+  });
+
+  /* =========================================================================
+     09. PER-FRAME HEADER SYNC & LIVE TRANSFER COUNTDOWN TICK
+     ========================================================================= */
+  const hudLocStatus = document.getElementById('hud-loc-status');
+  let transferTick = 0;
+
+  E.addTickHook((dt) => {
+    // Keep top-left HUD header displaying active ship name instead of hardcoded Sidewinder
+    const spec = getActiveSpec();
+    if (hudLocStatus && spec.name !== 'SIDEWINDER MK I' && hudLocStatus.textContent.includes('SIDEWINDER MK I')) {
+      hudLocStatus.textContent = hudLocStatus.textContent.replace('SIDEWINDER MK I', spec.name);
+    }
+
+    transferTick += dt;
+    if (transferTick >= 1.0) {
+      transferTick = 0;
+      processTransfers();
+      if (shipyardTabActive && shipyardSubTab === 'stored') {
+        renderShipyardTab(); // Refresh live ETA countdowns
+      }
+    }
+  });
+
+  // Apply active saved ship on initial load
+  applyActiveShipVisualsAndCaps(false);
+  syncActiveShipLocation();
+
+  window.ELITE_PHASE5 = {
+    SHIPS, getActiveSpec, getActiveFleetEntry, getActiveCargoCap,
+    applyActiveShipVisualsAndCaps, renderShipyardTab
+  };
+
+  E.pushInfo(`PHASE 5 SHIPYARD ONLINE // PILOTING ${getActiveSpec().name}`, 'cyan');
+})();
+</script>
   
 </body>
 </html>
