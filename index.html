@@ -4381,6 +4381,1568 @@
   origRAF(phase2Loop);
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 3 (APPEND-ONLY PATCH): CORIOLIS DOCKING, PAD HOLOGRAM & STARPORT SERVICES
+     Requires Phase 2 (window.ELITE_PHASE2). Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE PHASE 3] window.ELITE_PHASE2 not found. Append Phase 2 before Phase 3.');
+    return;
+  }
+
+  const { ship, audio, galaxy, hud, gmap } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+
+  function fmtCr(n) {
+    return `${Math.round(n).toLocaleString()} CR`;
+  }
+
+  /* =========================================================================
+     01. COMMANDER PERSISTENCE, ECONOMY DATA & OUTFITTING CATALOG
+     ========================================================================= */
+  const SAVE_KEY = 'elite_core_cmdr_p3_v1';
+
+  const COMMODITIES = [
+    { id: 'grain',       name: 'GRAIN',               base: 240,  prod: 'Agriculture', cons: 'Industrial' },
+    { id: 'food',        name: 'FOOD CARTRIDGES',     base: 185,  prod: 'Agriculture', cons: 'Extraction' },
+    { id: 'tea',         name: 'INDIE TEA',           base: 1380, prod: 'Agriculture', cons: 'High Tech' },
+    { id: 'bauxite',     name: 'BAUXITE',             base: 310,  prod: 'Extraction',  cons: 'Refinery' },
+    { id: 'silver',      name: 'SILVER',              base: 4650, prod: 'Extraction',  cons: 'High Tech' },
+    { id: 'gold',        name: 'GOLD',                base: 8900, prod: 'Extraction',  cons: 'High Tech' },
+    { id: 'titanium',    name: 'TITANIUM',            base: 1080, prod: 'Refinery',    cons: 'Industrial' },
+    { id: 'supercond',   name: 'SUPERCONDUCTORS',     base: 6420, prod: 'Refinery',    cons: 'High Tech' },
+    { id: 'polymers',    name: 'POLYMERS',            base: 420,  prod: 'Refinery',    cons: 'Industrial' },
+    { id: 'generators',  name: 'POWER GENERATORS',    base: 610,  prod: 'Industrial',  cons: 'Agriculture' },
+    { id: 'harvesters',  name: 'CROP HARVESTERS',     base: 2150, prod: 'Industrial',  cons: 'Agriculture' },
+    { id: 'microctrl',   name: 'MICRO CONTROLLERS',   base: 5200, prod: 'High Tech',   cons: 'Industrial' }
+  ];
+
+  const OUTFITTING_CATALOG = {
+    cargo: {
+      label: 'CARGO RACK',
+      tiers: [
+        { id: '2E', name: '2E CARGO RACK (4 T)',   cost: 0,     cap: 4,  desc: 'Standard Sidewinder 4-ton hold.' },
+        { id: '3E', name: '3E CARGO RACK (8 T)',   cost: 8500,  cap: 8,  desc: 'Expanded 8-ton cargo bay.' },
+        { id: '4E', name: '4E CARGO RACK (16 T)',  cost: 28000, cap: 16, desc: 'Reinforced 16-ton trader hold.' }
+      ]
+    },
+    thrusters: {
+      label: 'THRUSTERS',
+      tiers: [
+        { id: '2E', name: '2E THRUSTERS (STOCK)',  cost: 0,     mult: 1.00, desc: 'Standard factory ion drives.' },
+        { id: '2C', name: '2C THRUSTERS (+14%)',   cost: 12000, mult: 1.14, desc: 'Upgraded lateral & forward thrust.' },
+        { id: '2A', name: '2A THRUSTERS (+26%)',   cost: 38000, mult: 1.26, desc: 'Military-grade high-agility drives.' }
+      ]
+    },
+    distributor: {
+      label: 'POWER DISTRIBUTOR',
+      tiers: [
+        { id: '1E', name: '1E DISTRIBUTOR (STOCK)', cost: 0,     bonus: 0.0, desc: 'Standard capacitor recharge.' },
+        { id: '1C', name: '1C DISTRIBUTOR (+40%)',  cost: 9500,  bonus: 0.4, desc: 'Faster boost & shield recharge.' },
+        { id: '1A', name: '1A DISTRIBUTOR (+80%)',  cost: 29000, bonus: 0.8, desc: 'High-output combat capacitor.' }
+      ]
+    },
+    shields: {
+      label: 'SHIELD GENERATOR',
+      tiers: [
+        { id: '2E', name: '2E SHIELDS (STOCK)',    cost: 0,     regen: 0.0, desc: 'Standard civilian barrier.' },
+        { id: '2C', name: '2C BI-WEAVE (+55%)',    cost: 14000, regen: 2.2, desc: 'Rapid-recovery bi-weave field.' },
+        { id: '2A', name: '2A PRISMATIC (+110%)',  cost: 42000, regen: 4.5, desc: 'Heavy-duty reinforced barrier.' }
+      ]
+    },
+    scoop: {
+      label: 'FUEL SCOOP',
+      tiers: [
+        { id: '1E', name: '1E FUEL SCOOP (STOCK)', cost: 0,     bonus: 0.0,  desc: 'Standard KGBFOAM star scoop.' },
+        { id: '1C', name: '1C FUEL SCOOP (+55%)',  cost: 7500,  bonus: 0.55, desc: 'Faster stellar hydrogen intake.' },
+        { id: '1A', name: '1A FUEL SCOOP (+115%)', cost: 24000, bonus: 1.15, desc: 'Rapid explorer intake scoop.' }
+      ]
+    }
+  };
+
+  function defaultCmdr() {
+    return {
+      credits: 10000,
+      cargo: {},       // { [commodityId]: qty }
+      avgCost: {},     // { [commodityId]: avgPaidPerTon }
+      missions: [],    // active accepted missions
+      equipped: { cargo: '2E', thrusters: '2E', distributor: '1E', shields: '2E', scoop: '1E' },
+      owned: { cargo: ['2E'], thrusters: ['2E'], distributor: ['1E'], shields: ['2E'], scoop: ['1E'] }
+    };
+  }
+
+  function loadCmdr() {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) return defaultCmdr();
+      const parsed = JSON.parse(raw);
+      return Object.assign(defaultCmdr(), parsed);
+    } catch (_) {
+      return defaultCmdr();
+    }
+  }
+
+  const cmdr = loadCmdr();
+  function saveCmdr() {
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(cmdr)); } catch (_) {}
+  }
+
+  function getTier(slot) {
+    const id = cmdr.equipped[slot];
+    const cat = OUTFITTING_CATALOG[slot];
+    return cat.tiers.find(t => t.id === id) || cat.tiers[0];
+  }
+  function getCargoCap() { return getTier('cargo').cap; }
+  function getCargoUsed() {
+    let sum = 0;
+    for (const k in cmdr.cargo) sum += cmdr.cargo[k] || 0;
+    for (const m of cmdr.missions) sum += m.cargoQty || 0;
+    return sum;
+  }
+
+  function getStationMarket(sysData) {
+    const econ = sysData.economy;
+    return COMMODITIES.map(c => {
+      const rng = createPRNG(`MKT-${sysData.name}-${c.id}`);
+      const jitter = 0.92 + rng() * 0.16;
+      let mult = 1.0, stock = Math.floor(8 + rng() * 35), demand = 'MED';
+      if (econ === c.prod) {
+        mult = 0.68; stock = Math.floor(65 + rng() * 140); demand = 'SUPPLY';
+      } else if (econ === c.cons) {
+        mult = 1.38; stock = 0; demand = 'HIGH';
+      }
+      const buyPrice = Math.round(c.base * mult * jitter);
+      const sellPrice = Math.max(10, Math.round(buyPrice * (econ === c.cons ? 0.99 : 0.92)));
+      return { ...c, buyPrice, sellPrice, stock, demand };
+    });
+  }
+
+  function getStationMissions(sysData) {
+    const rng = createPRNG(`MSN-${sysData.name}`);
+    const targets = galaxy
+      .filter(s => s.id !== sysData.id && s.stationName)
+      .map(s => ({ sys: s, ly: distLy(sysData, s) }))
+      .filter(x => x.ly <= 14.5)
+      .sort((a, b) => a.ly - b.ly)
+      .slice(0, 8);
+
+    const list = [];
+    for (let i = 0; i < Math.min(5, targets.length); i++) {
+      const pick = targets[Math.floor(rng() * targets.length)];
+      const isCargo = i >= 2 && rng() > 0.35;
+      const comm = COMMODITIES[Math.floor(rng() * COMMODITIES.length)];
+      const qty = isCargo ? (2 + Math.floor(rng() * 3)) : 0;
+      const hops = Math.max(1, Math.ceil(pick.ly / 7.8));
+      const reward = Math.round((isCargo ? 4200 + qty * 1150 : 2800) * hops * (0.9 + rng() * 0.35));
+      list.push({
+        id: `m-${sysData.id}-${i}-${pick.sys.id}`,
+        title: isCargo ? `DELIVER ${qty}T ${comm.name}` : `DATA COURIER // ${pick.sys.name}`,
+        type: isCargo ? 'CARGO' : 'COURIER',
+        originName: sysData.name,
+        destId: pick.sys.id,
+        destName: pick.sys.name,
+        destPort: pick.sys.stationName,
+        ly: pick.ly,
+        cargoQty: qty,
+        cargoName: isCargo ? comm.name : null,
+        reward
+      });
+    }
+    return list;
+  }
+
+  /* =========================================================================
+     02. 3D CORIOLIS DOCKING BAY INTERIOR & APPROACH GUIDE HOOPS
+     ========================================================================= */
+  const BAY = {
+    RADIUS: 380,
+    Z_REAR: -540,
+    Z_FRONT: 585,
+    SLOT_Z_OUT: 865,
+    SLOT_HALF_W: 86,
+    SLOT_HALF_H: 29,
+    TOUCHDOWN_H: 15,
+    CLEARANCE_DIST: 7500
+  };
+
+  function makePadNumberTexture(numStr, colorHex = '#ff9922') {
+    const c = document.createElement('canvas');
+    c.width = 256; c.height = 128;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, 256, 128);
+    ctx.strokeStyle = colorHex; ctx.lineWidth = 5;
+    ctx.strokeRect(8, 8, 240, 112);
+    ctx.fillStyle = 'rgba(20, 10, 2, 0.55)';
+    ctx.fillRect(10, 10, 236, 108);
+    ctx.fillStyle = colorHex;
+    ctx.font = 'bold 62px Consolas, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(numStr, 128, 66);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function buildCoriolisInterior(station) {
+    if (!station || !station.mesh || station._p3Interior) return;
+
+    const interior = new THREE.Group();
+    interior.name = 'p3-coriolis-bay';
+
+    // 1. Main Cylindrical Chamber (BackSide so visible from inside!)
+    const bayLen = BAY.Z_FRONT - BAY.Z_REAR;
+    const bayMidZ = (BAY.Z_FRONT + BAY.Z_REAR) * 0.5;
+    const wallGeo = new THREE.CylinderGeometry(BAY.RADIUS, BAY.RADIUS, bayLen, 16, 1, true);
+    wallGeo.rotateX(Math.PI * 0.5);
+    const wallMat = new THREE.MeshBasicMaterial({
+      color: 0x171d26, side: THREE.BackSide
+    });
+    const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+    wallMesh.position.z = bayMidZ;
+    interior.add(wallMesh);
+
+    // Subtle interior structural wireframe ribs
+    const ribWire = new THREE.LineSegments(
+      new THREE.EdgesGeometry(wallGeo, 12),
+      new THREE.LineBasicMaterial({ color: 0x3b4d63, transparent: true, opacity: 0.45 })
+    );
+    ribWire.position.z = bayMidZ;
+    interior.add(ribWire);
+
+    // 2. Rear Bulkhead & Front Entry Bulkhead (with clear center mail-slot cutout)
+    const rearWall = new THREE.Mesh(
+      new THREE.CircleGeometry(BAY.RADIUS, 16),
+      new THREE.MeshBasicMaterial({ color: 0x121720, side: THREE.FrontSide })
+    );
+    rearWall.position.z = BAY.Z_REAR;
+    interior.add(rearWall);
+
+    // Glowing amber central spire on rear wall (depth reference)
+    const rearRing = new THREE.Mesh(
+      new THREE.RingGeometry(75, 92, 24),
+      new THREE.MeshBasicMaterial({ color: 0xff7100, transparent: true, opacity: 0.45, side: THREE.DoubleSide })
+    );
+    rearRing.position.z = BAY.Z_REAR + 6;
+    interior.add(rearRing);
+
+    // Front bay ring framing the exit mail-slot from inside
+    const exitFrame = new THREE.Mesh(
+      new THREE.RingGeometry(118, BAY.RADIUS, 16),
+      new THREE.MeshBasicMaterial({ color: 0x141922, side: THREE.BackSide })
+    );
+    exitFrame.position.z = BAY.Z_FRONT;
+    interior.add(exitFrame);
+
+    // Illuminated longitudinal bay lighting strips
+    const stripGeo = new THREE.BoxGeometry(6, 6, bayLen - 80);
+    const stripMat = new THREE.MeshBasicMaterial({ color: 0xffaa44, transparent: true, opacity: 0.55 });
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+      const s = new THREE.Mesh(stripGeo, stripMat);
+      s.position.set(Math.cos(a) * (BAY.RADIUS - 8), Math.sin(a) * (BAY.RADIUS - 8), bayMidZ);
+      interior.add(s);
+    }
+
+    // 3. Four Physical Landing Pads arranged around the cylinder wall
+    // Pad normal (localUp) points radially INWARD toward the Z-axis; localFwd = (0, 0, -1) toward rear wall
+    const padDefs = [
+      { id: 1, label: '01', angle: -Math.PI * 0.5, z:  130 },
+      { id: 2, label: '02', angle:  0,             z:  -70 },
+      { id: 3, label: '03', angle:  Math.PI * 0.5, z:  130 },
+      { id: 4, label: '04', angle:  Math.PI,       z:  -70 }
+    ];
+
+    const pads = [];
+    padDefs.forEach(pd => {
+      const ca = Math.cos(pd.angle), sa = Math.sin(pd.angle);
+      const localPos = new THREE.Vector3(ca * (BAY.RADIUS - 6), sa * (BAY.RADIUS - 6), pd.z);
+      const localUp = new THREE.Vector3(-ca, -sa, 0).normalize();
+      const localFwd = new THREE.Vector3(0, 0, -1);
+      const localBack = new THREE.Vector3(0, 0, 1);
+      const localRight = new THREE.Vector3().crossVectors(localFwd, localUp).normalize();
+
+      const basis = new THREE.Matrix4().makeBasis(localRight, localUp, localBack);
+      const localQuat = new THREE.Quaternion().setFromRotationMatrix(basis);
+
+      const padGroup = new THREE.Group();
+      padGroup.position.copy(localPos);
+      padGroup.quaternion.copy(localQuat);
+
+      // Pad platform deck
+      const deck = new THREE.Mesh(
+        new THREE.BoxGeometry(74, 4, 96),
+        new THREE.MeshBasicMaterial({ color: 0x242c37 })
+      );
+      padGroup.add(deck);
+
+      // Glowing pad perimeter outline
+      const outlineMat = new THREE.LineBasicMaterial({ color: 0xff7100, transparent: true, opacity: 0.65 });
+      const outline = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(76, 5, 98)),
+        outlineMat
+      );
+      padGroup.add(outline);
+
+      // Center target bullseye ring on pad deck
+      const bullMat = new THREE.MeshBasicMaterial({
+        color: 0xff9922, side: THREE.DoubleSide, transparent: true, opacity: 0.55
+      });
+      const bull = new THREE.Mesh(new THREE.RingGeometry(14, 18, 20), bullMat);
+      bull.rotation.x = -Math.PI * 0.5;
+      bull.position.y = 3;
+      padGroup.add(bull);
+
+      // Forward blast deflector (visual cue for landing nose-forward!)
+      const blast = new THREE.Mesh(
+        new THREE.BoxGeometry(56, 16, 4),
+        new THREE.MeshBasicMaterial({ color: 0x3b4859 })
+      );
+      blast.position.set(0, 10, -45);
+      blast.rotation.x = 0.32;
+      padGroup.add(blast);
+
+      // Holographic floating Pad Number Beacon (visible from the mail-slot!)
+      const beaconMat = new THREE.MeshBasicMaterial({
+        map: makePadNumberTexture(pd.label, '#ffaa33'),
+        transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false
+      });
+      const beacon = new THREE.Mesh(new THREE.PlaneGeometry(52, 26), beaconMat);
+      beacon.position.set(0, 48, -32);
+      padGroup.add(beacon);
+
+      // Vertical holographic alignment pillars (only visible on the ASSIGNED pad)
+      const pillarGroup = new THREE.Group();
+      pillarGroup.visible = false;
+      const pilGeo = new THREE.BoxGeometry(2.2, 65, 2.2);
+      const pilMat = new THREE.MeshBasicMaterial({
+        color: 0x38d9ff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false
+      });
+      [[-36, -46], [36, -46], [-36, 46], [36, 46]].forEach(([px, pz]) => {
+        const p = new THREE.Mesh(pilGeo, pilMat);
+        p.position.set(px, 34, pz);
+        pillarGroup.add(p);
+      });
+      padGroup.add(pillarGroup);
+
+      interior.add(padGroup);
+      pads.push({
+        id: pd.id, label: pd.label,
+        localPos, localUp, localFwd, localRight, localQuat,
+        outlineMat, bullMat, beaconMat, pillarGroup
+      });
+    });
+
+    // 4. Exterior Holographic Approach Guide Hoops (visible when clearance is active!)
+    const approachGroup = new THREE.Group();
+    approachGroup.visible = false;
+    for (let i = 0; i < 4; i++) {
+      const hoop = new THREE.Mesh(
+        new THREE.RingGeometry(95 + i * 26, 103 + i * 26, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0x38d9ff, transparent: true, opacity: 0.36 - i * 0.06,
+          side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
+        })
+      );
+      hoop.position.z = 920 + i * 210;
+      approachGroup.add(hoop);
+    }
+    interior.add(approachGroup);
+
+    station.mesh.add(interior);
+    station._p3Interior = { interior, pads, approachGroup };
+  }
+
+  /* =========================================================================
+     03. DOCKING, ROTATIONAL CORRECTION & AUTO-DOCK STATE MACHINE
+     ========================================================================= */
+  const dock = {
+    status: 'NONE',          // 'NONE' | 'CLEARED' | 'DOCKED' | 'DEPARTING'
+    stationId: null,
+    pad: null,
+    rotCorrection: true,
+    inBay: false,
+    autoMode: 'OFF',         // 'OFF' | 'DOCK' | 'LAUNCH'
+    autoStage: '',
+    trespassWarnCooldown: 0,
+    padMetrics: null,        // { dx, dy, dz, fwdDot, upDot, speed, aligned, gearOk, speedOk }
+    lastStationMesh: null
+  };
+
+  function getStationLocal(station, worldVec3D) {
+    const rel = worldVec3D.sub(station.pos);
+    const invQ = station.mesh.quaternion.clone().invert();
+    return new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(invQ);
+  }
+
+  function stationLocalToWorldVec3D(station, localVec3) {
+    const w = localVec3.clone().applyQuaternion(station.mesh.quaternion);
+    return { x: station.pos.x + w.x, y: station.pos.y + w.y, z: station.pos.z + w.z };
+  }
+
+  function highlightAssignedPad(station, activePad) {
+    if (!station || !station._p3Interior) return;
+    const { pads, approachGroup } = station._p3Interior;
+    approachGroup.visible = (dock.status === 'CLEARED');
+    pads.forEach(p => {
+      const isMine = activePad && p.id === activePad.id;
+      p.pillarGroup.visible = isMine && (dock.status === 'CLEARED');
+      p.outlineMat.color.setHex(isMine ? 0x38d9ff : 0xff7100);
+      p.outlineMat.opacity = isMine ? 0.95 : 0.4;
+      p.bullMat.color.setHex(isMine ? 0x38d9ff : 0xff9922);
+      p.bullMat.opacity = isMine ? 0.85 : 0.35;
+      p.beaconMat.opacity = isMine ? 1.0 : 0.35;
+    });
+  }
+
+  function requestOrCancelDocking() {
+    const sys = E.getSystem();
+    const st = sys.station;
+    if (dock.status === 'DOCKED') return;
+    if (!st) {
+      E.pushInfo('NO STARPORT IN THIS SYSTEM', 'warn');
+      audio.beep(260, 0.14, 0.2);
+      return;
+    }
+    if (ship.supercruise || ship.fsdState !== 'IDLE') {
+      E.pushInfo('DROP FROM SUPERCRUISE TO REQUEST DOCKING', 'warn');
+      audio.beep(260, 0.14, 0.2);
+      return;
+    }
+
+    if (dock.status === 'CLEARED') {
+      if (dock.inBay) {
+        E.pushInfo('EXIT DOCKING BAY BEFORE CANCELLING CLEARANCE', 'warn');
+        return;
+      }
+      dock.status = 'NONE';
+      dock.pad = null;
+      dock.autoMode = 'OFF';
+      highlightAssignedPad(st, null);
+      audio.beep(460, 0.1, 0.16);
+      audio.speak('Docking request cancelled');
+      E.pushInfo('DOCKING CLEARANCE CANCELLED', '');
+      updateDockPills();
+      return;
+    }
+
+    const d = ship.pos.distTo(st.pos);
+    if (d > BAY.CLEARANCE_DIST) {
+      E.pushInfo(`DOCKING DENIED // MOVE WITHIN 7.5 KM (${(d / 1000).toFixed(1)} KM)`, 'warn');
+      audio.beep(240, 0.18, 0.22);
+      audio.speak('Docking request denied. Move closer to station');
+      return;
+    }
+
+    buildCoriolisInterior(st);
+    const pads = st._p3Interior.pads;
+    const assigned = pads[0]; // Assign PAD 01 (bottom of cylinder on entry for intuitive orientation)
+    dock.status = 'CLEARED';
+    dock.stationId = st.id;
+    dock.pad = assigned;
+    dock.autoMode = 'OFF';
+    E.setTarget(st);
+    highlightAssignedPad(st, assigned);
+    audio.beep(920, 0.12, 0.22);
+    audio.speak(`Docking request granted. Proceed to landing pad zero ${assigned.id}`);
+    E.pushInfo(`DOCKING GRANTED // PROCEED TO LANDING PAD ${assigned.label}`, 'cyan');
+    updateDockPills();
+  }
+
+  function toggleAutoDock() {
+    const sys = E.getSystem();
+    const st = sys.station;
+    if (!st || dock.status === 'DOCKED' || ship.supercruise) return;
+
+    if (dock.autoMode !== 'OFF') {
+      dock.autoMode = 'OFF';
+      dock.autoStage = '';
+      audio.beep(440, 0.1, 0.16);
+      audio.speak('Auto dock disengaged');
+      E.pushInfo('DOCKING COMPUTER DISENGAGED // MANUAL CONTROL', 'warn');
+      updateDockPills();
+      return;
+    }
+
+    if (dock.status === 'CLEARED') {
+      dock.autoMode = 'DOCK';
+      dock.autoStage = dock.inBay ? 'ALIGN_PAD' : 'APPROACH_SLOT';
+      ship.flightAssist = true;
+      audio.beep(860, 0.1, 0.2);
+      audio.speak('Auto dock engaged');
+      E.pushInfo('AUTO-DOCK ENGAGED // PRESS [9] TO CANCEL', 'cyan');
+      updateDockPills();
+      return;
+    }
+
+    if (dock.status === 'DEPARTING' && dock.inBay) {
+      dock.autoMode = 'LAUNCH';
+      dock.autoStage = 'LAUNCH_CENTER';
+      ship.flightAssist = true;
+      audio.beep(860, 0.1, 0.2);
+      audio.speak('Auto launch engaged');
+      E.pushInfo('AUTO-LAUNCH ENGAGED // EXITING MAIL-SLOT', 'cyan');
+      updateDockPills();
+      return;
+    }
+
+    E.pushInfo('REQUEST DOCKING [8] FIRST TO USE AUTO-DOCK', 'warn');
+  }
+
+  function completeTouchdown(st) {
+    dock.status = 'DOCKED';
+    dock.autoMode = 'OFF';
+    dock.autoStage = '';
+    ship.vel.set(0, 0, 0);
+    ship.angVel.set(0, 0, 0);
+    ship.throttle = 0;
+    ship.landingGear = true;
+    ship.silentRunning = false;
+
+    // Snap cleanly to pad surface & orientation
+    const p = dock.pad;
+    const dockLocal = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+    const wPos = stationLocalToWorldVec3D(st, dockLocal);
+    ship.pos.set(wPos.x, wPos.y, wPos.z);
+    ship.quat.copy(st.mesh.quaternion).multiply(p.localQuat).normalize();
+
+    highlightAssignedPad(st, p);
+    audio.beep(660, 0.12, 0.24);
+    setTimeout(() => audio.beep(880, 0.18, 0.24), 120);
+    audio.speak(`Docking successful. Welcome to ${st.name}`);
+    E.pushInfo(`DOCKED AT ${st.name} // PAD ${p.label}`, 'cyan');
+
+    openStarportServices();
+    updateDockPills();
+  }
+
+  function undockAndLaunch() {
+    const sys = E.getSystem();
+    const st = sys.station;
+    closeStarportServices();
+    if (!st || !dock.pad) { dock.status = 'NONE'; return; }
+
+    dock.status = 'DEPARTING';
+    dock.inBay = true;
+    dock.autoMode = 'OFF';
+
+    // Lift 32m off pad and orient toward mail-slot (+Z) for easy departure
+    const p = dock.pad;
+    const liftLocal = p.localPos.clone().addScaledVector(p.localUp, 38);
+    const wPos = stationLocalToWorldVec3D(st, liftLocal);
+    ship.pos.set(wPos.x, wPos.y, wPos.z);
+
+    // Face outward toward +Z mail-slot while keeping belly toward pad floor
+    const outFwd = new THREE.Vector3(0, 0, 1);
+    const outBack = new THREE.Vector3(0, 0, -1);
+    const outRight = new THREE.Vector3().crossVectors(outFwd, p.localUp).normalize();
+    const outBasis = new THREE.Matrix4().makeBasis(outRight, p.localUp, outBack);
+    const outLocalQ = new THREE.Quaternion().setFromRotationMatrix(outBasis);
+    ship.quat.copy(st.mesh.quaternion).multiply(outLocalQ).normalize();
+    ship.vel.set(0, 0, 0);
+    ship.throttle = 0;
+
+    highlightAssignedPad(st, null);
+    audio.beep(520, 0.14, 0.22);
+    audio.speak('Ship released. Proceed to exit or engage auto launch');
+    E.pushInfo('SHIP RELEASED // EXIT MAIL-SLOT OR PRESS [9] FOR AUTO-LAUNCH', 'cyan');
+    updateDockPills();
+  }
+
+  function stepAutoPilot(dt, st) {
+    const sLocal = getStationLocal(st, ship.pos);
+    const p = dock.pad;
+    const moveAndOrient = (targetLocalPos, targetLocalQuat, speedMps, arriveTol) => {
+      const diff = targetLocalPos.clone().sub(sLocal);
+      const dist = diff.length();
+      const stepSpd = Math.min(speedMps, Math.max(12, dist * 1.35));
+      const dir = dist > 0.001 ? diff.clone().divideScalar(dist) : new THREE.Vector3();
+      const nextLocal = dist <= stepSpd * dt ? targetLocalPos.clone() : sLocal.clone().addScaledVector(dir, stepSpd * dt);
+      const wPos = stationLocalToWorldVec3D(st, nextLocal);
+      ship.pos.set(wPos.x, wPos.y, wPos.z);
+
+      const wVel = dir.multiplyScalar(stepSpd).applyQuaternion(st.mesh.quaternion);
+      ship.vel.set(wVel.x, wVel.y, wVel.z);
+
+      const targetWorldQ = st.mesh.quaternion.clone().multiply(targetLocalQuat).normalize();
+      ship.quat.slerp(targetWorldQ, 1 - Math.exp(-3.2 * dt));
+      ship.angVel.set(0, 0, 0);
+      return dist <= arriveTol;
+    };
+
+    // Helper: make a station-local quaternion looking along lookDir with approximate upVec
+    const lookQuat = (lookDir, upVec) => {
+      const fwd = lookDir.clone().normalize();
+      const back = fwd.clone().negate();
+      let right = new THREE.Vector3().crossVectors(fwd, upVec);
+      if (right.lengthSq() < 0.001) right.set(1, 0, 0);
+      right.normalize();
+      const up = new THREE.Vector3().crossVectors(back, right).normalize();
+      return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, back));
+    };
+
+    if (dock.autoMode === 'DOCK' && p) {
+      if (dock.autoStage === 'APPROACH_SLOT') {
+        // Avoid clipping through station hull if starting behind the station
+        const rXY = Math.hypot(sLocal.x, sLocal.y);
+        let wp;
+        if (sLocal.z < 920 && rXY < 1180) {
+          const ang = Math.atan2(sLocal.y, sLocal.x || 1);
+          wp = new THREE.Vector3(Math.cos(ang) * 1320, Math.sin(ang) * 1320, Math.max(sLocal.z + 450, 1250));
+        } else {
+          wp = new THREE.Vector3(0, 0, 1380);
+        }
+        const q = lookQuat(wp.clone().sub(sLocal), p.localUp);
+        if (moveAndOrient(wp, q, 185, 75) && sLocal.z > 1050) {
+          dock.autoStage = 'ENTER_SLOT';
+        }
+      } else if (dock.autoStage === 'ENTER_SLOT') {
+        const entryPt = new THREE.Vector3(0, 0, 320);
+        const q = lookQuat(new THREE.Vector3(0, 0, -1), p.localUp);
+        if (moveAndOrient(entryPt, q, 92, 35)) {
+          dock.autoStage = 'ALIGN_PAD';
+          if (!ship.landingGear) {
+            ship.landingGear = true;
+            audio.speak('Landing gear deployed');
+            E.pushInfo('AUTO-DOCK // LANDING GEAR DEPLOYED', 'cyan');
+          }
+        }
+      } else if (dock.autoStage === 'ALIGN_PAD') {
+        const hoverPt = p.localPos.clone().addScaledVector(p.localUp, 88);
+        if (moveAndOrient(hoverPt, p.localQuat, 64, 10)) {
+          dock.autoStage = 'DESCEND';
+        }
+      } else if (dock.autoStage === 'DESCEND') {
+        const touchPt = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+        if (moveAndOrient(touchPt, p.localQuat, 26, 3.5)) {
+          completeTouchdown(st);
+        }
+      }
+    } else if (dock.autoMode === 'LAUNCH') {
+      const upRef = p ? p.localUp : new THREE.Vector3(0, 1, 0);
+      if (dock.autoStage === 'LAUNCH_CENTER') {
+        if (ship.landingGear) {
+          ship.landingGear = false;
+          audio.speak('Landing gear retracted');
+        }
+        const centerPt = new THREE.Vector3(0, 0, 340);
+        const q = lookQuat(new THREE.Vector3(0, 0, 1), upRef);
+        if (moveAndOrient(centerPt, q, 60, 22)) {
+          dock.autoStage = 'LAUNCH_EXIT';
+        }
+      } else if (dock.autoStage === 'LAUNCH_EXIT') {
+        const exitPt = new THREE.Vector3(0, 0, 1380);
+        const q = lookQuat(new THREE.Vector3(0, 0, 1), upRef);
+        if (moveAndOrient(exitPt, q, 115, 65)) {
+          dock.autoMode = 'OFF';
+          dock.autoStage = '';
+          dock.status = 'NONE';
+          dock.inBay = false;
+          ship.throttle = 0.35;
+          audio.beep(780, 0.12, 0.2);
+          audio.speak('Departure complete. Fly safe, Commander');
+          E.pushInfo('DEPARTURE COMPLETE // MANUAL CONTROL RESTORED', 'cyan');
+          updateDockPills();
+        }
+      }
+    }
+  }
+
+  /* =========================================================================
+     04. WRAP ship.update FOR BAY PHYSICS, ROTATIONAL CORRECTION & UPGRADES
+     ========================================================================= */
+  const origShipUpdate = ship.update.bind(ship);
+
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    const st = sys.station;
+
+    // Ensure current starport has its 3D hollow bay built
+    if (st && st.mesh !== dock.lastStationMesh) {
+      buildCoriolisInterior(st);
+      dock.lastStationMesh = st.mesh;
+      dock.status = 'NONE';
+      dock.pad = null;
+      dock.inBay = false;
+      dock.autoMode = 'OFF';
+      updateDockPills();
+    }
+
+    // 1. DOCKED STATE: Lock ship onto rotating landing pad, cool heat, recharge systems
+    if (dock.status === 'DOCKED' && st && dock.pad) {
+      const p = dock.pad;
+      const dockLocal = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+      const wPos = stationLocalToWorldVec3D(st, dockLocal);
+      ship.pos.set(wPos.x, wPos.y, wPos.z);
+      ship.quat.copy(st.mesh.quaternion).multiply(p.localQuat).normalize();
+      ship.vel.set(0, 0, 0);
+      ship.angVel.set(0, 0, 0);
+      ship.throttle = 0;
+      ship.heat = lerp(ship.heat, 28, 1 - Math.exp(-1.5 * dt));
+      ship.shields = Math.min(100, ship.shields + 12 * dt);
+      ship.shieldsOnline = true;
+      ship.cap.sys = 100; ship.cap.eng = 100; ship.cap.wep = 100;
+      aud.update(0, 0, false, false, 0, false);
+      return;
+    }
+
+    // 2. AUTO-DOCK / AUTO-LAUNCH OVERRIDE
+    if (dock.autoMode !== 'OFF' && st && !ship.supercruise) {
+      stepAutoPilot(dt, st);
+      const sLoc = getStationLocal(st, ship.pos);
+      dock.inBay = (sLoc.z > BAY.Z_REAR && sLoc.z < BAY.Z_FRONT + 50 && Math.hypot(sLoc.x, sLoc.y) < BAY.RADIUS + 20);
+      aud.update(0.32, 0.25, false, false, 0, false);
+      return;
+    }
+
+    // 3. NORMAL FLIGHT WITH HOLLOW-BAY COLLISION BYPASS
+    const bypassSolidSphere = st && !ship.supercruise && (dock.status === 'CLEARED' || dock.status === 'DEPARTING' || dock.inBay);
+    if (bypassSolidSphere) st.type = 'STATION_OPEN';
+
+    origShipUpdate(dt, inp, sys, aud, info, cb);
+
+    if (bypassSolidSphere) st.type = 'STATION';
+
+    // 4. APPLY OUTFITTING UPGRADE BONUSES (100% Real Gameplay Impact!)
+    const distBonus = getTier('distributor').bonus;
+    if (distBonus > 0) {
+      ship.cap.sys = clamp(ship.cap.sys + (4.0 * distBonus) * dt, 0, 100);
+      ship.cap.eng = clamp(ship.cap.eng + (4.2 * distBonus) * dt, 0, 100);
+      ship.cap.wep = clamp(ship.cap.wep + (4.0 * distBonus) * dt, 0, 100);
+    }
+    const shieldBonus = getTier('shields').regen;
+    if (shieldBonus > 0 && !ship.silentRunning && ship.shields < 100 && ship.cap.sys > 10) {
+      ship.shields = clamp(ship.shields + shieldBonus * dt, 0, 100);
+    }
+    const scoopBonus = getTier('scoop').bonus;
+    if (scoopBonus > 0 && ship.scooping && ship.fuel < 2.0) {
+      ship.fuel = Math.min(2.0, ship.fuel + ship.scoopRate * scoopBonus * dt);
+    }
+    const thrustMult = getTier('thrusters').mult;
+    if (thrustMult > 1.0 && !ship.supercruise && ship.fsdState === 'IDLE') {
+      const spd = ship.vel.length();
+      const boostedCap = ship.currentMaxSpeed * thrustMult;
+      if (spd > 5 && spd < boostedCap && Math.abs(ship.throttle) > 0.05) {
+        const extra = 1 + (thrustMult - 1) * 0.65 * dt;
+        const scale = Math.min(extra, boostedCap / spd);
+        ship.vel.set(ship.vel.x * scale, ship.vel.y * scale, ship.vel.z * scale);
+      }
+    }
+
+    // 5. CORIOLIS STATION BAY COLLISIONS, ROTATIONAL CORRECTION & PAD TOUCHDOWN
+    dock.padMetrics = null;
+    if (dock.trespassWarnCooldown > 0) dock.trespassWarnCooldown -= dt;
+
+    if (!st || ship.supercruise || ship.fsdState !== 'IDLE') {
+      dock.inBay = false;
+      return;
+    }
+
+    const distToStation = ship.pos.distTo(st.pos);
+    if (distToStation > 1100) {
+      if (dock.status === 'DEPARTING' && distToStation > 1400) {
+        dock.status = 'NONE';
+        dock.pad = null;
+        E.pushInfo('LEFT STATION NO-FIRE ZONE // FLY SAFE', '');
+        updateDockPills();
+      }
+      dock.inBay = false;
+      return;
+    }
+
+    const sLoc = getStationLocal(st, ship.pos);
+    const rXY = Math.hypot(sLoc.x, sLoc.y);
+    const inSlotCorridor = sLoc.z >= BAY.Z_FRONT - 20 && sLoc.z <= BAY.SLOT_Z_OUT &&
+      Math.abs(sLoc.x) < BAY.SLOT_HALF_W + 25 && Math.abs(sLoc.y) < BAY.SLOT_HALF_H + 22;
+    const insideChamber = sLoc.z >= BAY.Z_REAR - 20 && sLoc.z <= BAY.Z_FRONT + 20 && rXY < BAY.RADIUS + 30;
+
+    const wasInBay = dock.inBay;
+    dock.inBay = insideChamber || (inSlotCorridor && sLoc.z < 795);
+
+    if (dock.inBay && !wasInBay) {
+      if (dock.status === 'CLEARED') {
+        E.pushInfo('ROTATIONAL CORRECTION ACTIVE // LOCATE PAD ' + dock.pad.label, 'cyan');
+        audio.beep(780, 0.08, 0.16);
+      } else if (dock.status === 'NONE' && dock.trespassWarnCooldown <= 0) {
+        dock.trespassWarnCooldown = 4.5;
+        E.pushInfo('TRESPASS WARNING // REQUEST DOCKING [8] IMMEDIATELY', 'warn');
+        audio.speak('Trespass warning. Request docking immediately');
+      }
+    }
+
+    // Exact Rotational Correction inside Docking Bay (matches Coriolis Z-axis rotation)
+    if (dock.inBay && dock.rotCorrection && ship.flightAssist && st.spinRate) {
+      const worldSpinAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(st.mesh.quaternion).normalize();
+      const qRot = new THREE.Quaternion().setFromAxisAngle(worldSpinAxis, st.spinRate * dt);
+
+      const relW = ship.pos.sub(st.pos);
+      const rotRel = new THREE.Vector3(relW.x, relW.y, relW.z).applyQuaternion(qRot);
+      ship.pos.set(st.pos.x + rotRel.x, st.pos.y + rotRel.y, st.pos.z + rotRel.z);
+
+      const rotVel = new THREE.Vector3(ship.vel.x, ship.vel.y, ship.vel.z).applyQuaternion(qRot);
+      ship.vel.set(rotVel.x, rotVel.y, rotVel.z);
+
+      ship.quat.premultiply(qRot).normalize();
+    }
+
+    // Hollow Station Collision Boundaries (only when solid sphere was bypassed)
+    if (bypassSolidSphere) {
+      const locNow = getStationLocal(st, ship.pos);
+      const rNow = Math.hypot(locNow.x, locNow.y);
+      const invQS = st.mesh.quaternion.clone().invert();
+      const vLoc = new THREE.Vector3(ship.vel.x, ship.vel.y, ship.vel.z).applyQuaternion(invQS);
+      let collided = false;
+
+      if (locNow.z <= BAY.Z_FRONT && locNow.z >= BAY.Z_REAR - 30 && rNow < BAY.RADIUS + 40) {
+        // Inside main docking cylinder
+        const maxR = BAY.RADIUS - 16;
+        if (rNow > maxR) {
+          const s = maxR / rNow;
+          locNow.x *= s; locNow.y *= s;
+          // Damp radial outward velocity
+          const nx = locNow.x / maxR, ny = locNow.y / maxR;
+          const outV = vLoc.x * nx + vLoc.y * ny;
+          if (outV > 0) { vLoc.x -= nx * outV * 1.15; vLoc.y -= ny * outV * 1.15; }
+          collided = true;
+        }
+        if (locNow.z < BAY.Z_REAR + 18) {
+          locNow.z = BAY.Z_REAR + 18;
+          if (vLoc.z < 0) vLoc.z *= -0.25;
+          collided = true;
+        }
+        // Front bulkhead around mail-slot
+        const alignedWithSlot = Math.abs(locNow.x) < BAY.SLOT_HALF_W && Math.abs(locNow.y) < BAY.SLOT_HALF_H;
+        if (locNow.z > BAY.Z_FRONT - 14 && !alignedWithSlot) {
+          locNow.z = BAY.Z_FRONT - 14;
+          if (vLoc.z > 0) vLoc.z *= -0.25;
+          collided = true;
+        }
+      } else if (locNow.z > BAY.Z_FRONT && locNow.z < BAY.SLOT_Z_OUT && Math.abs(locNow.x) < BAY.SLOT_HALF_W + 24 && Math.abs(locNow.y) < BAY.SLOT_HALF_H + 22) {
+        // Inside mail-slot corridor: gently guide within slot rails
+        if (Math.abs(locNow.x) > BAY.SLOT_HALF_W - 6) {
+          locNow.x = Math.sign(locNow.x) * (BAY.SLOT_HALF_W - 6);
+          vLoc.x *= -0.25; collided = true;
+        }
+        if (Math.abs(locNow.y) > BAY.SLOT_HALF_H - 5) {
+          locNow.y = Math.sign(locNow.y) * (BAY.SLOT_HALF_H - 5);
+          vLoc.y *= -0.25; collided = true;
+        }
+      } else if (distToStation < st.radius + 14) {
+        // Outside outer hull shell (not aligned with mail-slot)
+        const d = Math.max(1, distToStation);
+        const nx = (ship.pos.x - st.pos.x) / d, ny = (ship.pos.y - st.pos.y) / d, nz = (ship.pos.z - st.pos.z) / d;
+        ship.pos.set(st.pos.x + nx * (st.radius + 15), st.pos.y + ny * (st.radius + 15), st.pos.z + nz * (st.radius + 15));
+        ship.vel.set(nx * 20, ny * 20, nz * 20);
+        audio.beep(180, 0.14, 0.2);
+      }
+
+      if (collided) {
+        const wPos = stationLocalToWorldVec3D(st, locNow);
+        ship.pos.set(wPos.x, wPos.y, wPos.z);
+        const wVel = vLoc.applyQuaternion(st.mesh.quaternion);
+        ship.vel.set(wVel.x, wVel.y, wVel.z);
+      }
+    }
+
+    // 6. COMPUTE LANDING PAD ALIGNMENT METRICS & CHECK MANUAL TOUCHDOWN
+    if (dock.status === 'CLEARED' && dock.pad && dock.inBay) {
+      const p = dock.pad;
+      const locNow = getStationLocal(st, ship.pos);
+      const delta = locNow.clone().sub(p.localPos);
+      const dx = delta.dot(p.localRight);
+      const dy = delta.dot(p.localUp);
+      const dz = delta.dot(p.localFwd);
+
+      const invQS = st.mesh.quaternion.clone().invert();
+      const sFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat).applyQuaternion(invQS);
+      const sUp  = new THREE.Vector3(0, 1, 0).applyQuaternion(ship.quat).applyQuaternion(invQS);
+      const fwdDot = sFwd.dot(p.localFwd);
+      const upDot = sUp.dot(p.localUp);
+      const spd = ship.vel.length();
+
+      const centered = Math.abs(dx) < 28 && Math.abs(dz) < 34;
+      const aligned = fwdDot > 0.84 && upDot > 0.84;
+      const gearOk = ship.landingGear;
+      const speedOk = spd < 45;
+
+      dock.padMetrics = { dx, dy, dz, fwdDot, upDot, speed: spd, centered, aligned, gearOk, speedOk };
+
+      if (centered && aligned && gearOk && speedOk && dy <= BAY.TOUCHDOWN_H + 5 && dy >= -8) {
+        completeTouchdown(st);
+      }
+    }
+  };
+
+  /* =========================================================================
+     05. HOLOGRAPHIC LANDING PAD ALIGNMENT HUD (WRAPS hud.render)
+     ========================================================================= */
+  const origHudRender = hud.render.bind(hud);
+
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    origHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (s.fsdState === 'WITCHSPACE' || gmap.isOpen) return;
+
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h;
+    const cx = W * 0.5, cy = H * 0.5;
+
+    // 1. Show Auto-Dock / Auto-Launch Banner
+    if (dock.autoMode !== 'OFF') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(8, 20, 30, 0.78)';
+      ctx.strokeStyle = '#38d9ff';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(cx - 175, 58, 350, 34);
+      ctx.strokeRect(cx - 175, 58, 350, 34);
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        `${dock.autoMode === 'DOCK' ? 'AUTO-DOCK' : 'AUTO-LAUNCH'} // ${dock.autoStage.replace('_', ' ')}  [9: CANCEL]`,
+        cx, 79
+      );
+      ctx.restore();
+    }
+
+    // 2. Holographic Landing Pad Alignment Display (Replaces Center Radar inside Bay!)
+    if (dock.status === 'CLEARED' && dock.inBay && dock.padMetrics) {
+      const m = dock.padMetrics;
+      const rx = cx, ry = H - 122;
+
+      ctx.save();
+      // Clean dark mask over the standard 3D radar disc
+      ctx.fillStyle = 'rgba(8, 5, 2, 0.94)';
+      ctx.beginPath(); ctx.ellipse(rx, ry, 146, 66, 0, 0, Math.PI * 2); ctx.fill();
+
+      const okCol = (m.centered && m.aligned && m.gearOk) ? '#38d9ff' : '#ff8811';
+      ctx.strokeStyle = okCol; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.ellipse(rx, ry, 138, 58, 0, 0, Math.PI * 2); ctx.stroke();
+
+      // Pad Bullseye & Alignment Grid
+      ctx.strokeStyle = 'rgba(255, 136, 17, 0.45)'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rx - 110, ry); ctx.lineTo(rx + 110, ry);
+      ctx.moveTo(rx, ry - 48); ctx.lineTo(rx, ry + 48);
+      ctx.stroke();
+
+      ctx.strokeStyle = m.centered ? '#38d9ff' : 'rgba(255, 150, 50, 0.65)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.ellipse(rx, ry, 28, 15, 0, 0, Math.PI * 2); ctx.stroke();
+
+      // Ship Position Dot relative to Pad Center (dx = left/right, dz = forward/back)
+      const px = rx + clamp(m.dx / 120, -1, 1) * 105;
+      const py = ry - clamp(m.dz / 120, -1, 1) * 44;
+
+      // Vertical Drop Stalk proportional to Altitude (dy)
+      const altPx = clamp((m.dy - BAY.TOUCHDOWN_H) / 140, 0, 1) * 42;
+      ctx.strokeStyle = okCol; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - altPx); ctx.stroke();
+
+      // Ship Wireframe Triangle at (px, py - altPx)
+      const sy = py - altPx;
+      ctx.fillStyle = okCol;
+      ctx.beginPath();
+      ctx.moveTo(px, sy - 8);
+      ctx.lineTo(px - 8, sy + 6);
+      ctx.lineTo(px + 8, sy + 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Altitude & Guidance Readouts
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`PAD ${dock.pad.label} ALIGNMENT // ALT: ${Math.max(0, Math.round(m.dy - BAY.TOUCHDOWN_H))} M`, rx, ry - 70);
+
+      // Actionable Pilot Prompt directly below radar
+      let cue = 'DESCEND TO TOUCHDOWN [F]';
+      let cueCol = '#38ff7a';
+      if (!m.gearOk) { cue = 'DEPLOY LANDING GEAR [L]'; cueCol = '#ff2e2e'; }
+      else if (m.fwdDot < 0.2) { cue = 'TURN AROUND 180° (FACE REAR BLAST SHIELD)'; cueCol = '#ff2e2e'; }
+      else if (!m.aligned) { cue = 'LEVEL SHIP WITH PAD SURFACE [Q/E/ARROWS]'; cueCol = '#ffaa44'; }
+      else if (Math.abs(m.dx) >= 28) { cue = m.dx > 0 ? 'STRAFE LEFT [A]' : 'STRAFE RIGHT [D]'; cueCol = '#ffaa44'; }
+      else if (Math.abs(m.dz) >= 34) { cue = m.dz > 0 ? 'REVERSE SLIGHTLY [S]' : 'MOVE FORWARD [W]'; cueCol = '#ffaa44'; }
+      else if (!m.speedOk) { cue = 'REDUCE SPEED [X]'; cueCol = '#ff2e2e'; }
+
+      ctx.fillStyle = cueCol;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(cue, rx, ry + 72);
+      ctx.restore();
+    }
+
+    // 3. Credits & Cargo Mini-Readout (Top-Left under header)
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 170, 68, 0.9)';
+    ctx.font = '11px Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      `CR: ${fmtCr(cmdr.credits)}  |  CARGO: ${getCargoUsed()}/${getCargoCap()} T  |  ROT CORR: ${dock.rotCorrection ? 'ON' : 'OFF'} [;]`,
+      22, 92
+    );
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     06. FLOATING DOCKING CONTROLS, NAV BAR & STARPORT SERVICES UI
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'p3-style';
+  style.textContent = `
+    #p3-dock-pills {
+      position:fixed;top:114px;left:22px;z-index:18;display:flex;gap:8px;flex-wrap:wrap;
+      font-family:Consolas,'Courier New',monospace;
+    }
+    .p3-pill {
+      background:rgba(12,24,34,0.84);color:#38d9ff;border:1px solid #38d9ff;
+      padding:5px 11px;font-family:inherit;font-size:11px;letter-spacing:1.3px;
+      cursor:pointer;text-shadow:0 0 8px #38d9ff;
+    }
+    .p3-pill:hover { background:rgba(56,217,255,0.3);box-shadow:0 0 12px #38d9ff; }
+    .p3-pill.amber { color:#ffaa44;border-color:#ff7100;background:rgba(28,12,2,0.85);text-shadow:0 0 6px #ff7100; }
+    .p3-pill.amber:hover { background:rgba(255,113,0,0.3); }
+
+    #p3-nav-dockbar {
+      padding:8px 10px;border-bottom:1px solid rgba(255,113,0,0.45);
+      background:rgba(56,217,255,0.08);display:flex;justify-content:space-between;align-items:center;
+      font-size:11px;gap:6px;
+    }
+
+    #p3-starport {
+      position:fixed;inset:0;z-index:34;display:none;
+      background:radial-gradient(circle at 50% 40%, rgba(28,13,3,0.92), rgba(7,3,1,0.96));
+      font-family:Consolas,'Courier New',monospace;color:#ffaa44;
+      padding:24px 30px;flex-direction:column;
+    }
+    #p3-starport.open { display:flex; }
+    .p3-sp-head {
+      display:flex;justify-content:space-between;align-items:flex-end;
+      border-bottom:2px solid #ff7100;padding-bottom:12px;margin-bottom:14px;
+    }
+    .p3-sp-head h1 { margin:0;font-size:24px;letter-spacing:4px;color:#ffbb55;text-shadow:0 0 14px #ff7100; }
+    .p3-sp-head .sub { font-size:12px;color:#38d9ff;letter-spacing:1.6px;margin-top:4px; }
+    .p3-sp-wallet { text-align:right;font-size:13px;line-height:1.5; }
+    .p3-sp-wallet strong { color:#fff;font-size:16px; }
+
+    .p3-sp-tabs { display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap; }
+    .p3-tab {
+      background:rgba(255,113,0,0.12);color:#ffaa44;border:1px solid rgba(255,113,0,0.55);
+      padding:9px 18px;font-family:inherit;font-size:12px;letter-spacing:2px;cursor:pointer;
+    }
+    .p3-tab:hover { background:rgba(255,113,0,0.28); }
+    .p3-tab.active { background:rgba(255,113,0,0.38);border-color:#ffbb55;color:#fff;box-shadow:0 0 12px rgba(255,113,0,0.45); }
+    .p3-tab.launch { margin-left:auto;border-color:#38ff7a;color:#38ff7a;background:rgba(56,255,122,0.12);font-weight:bold; }
+    .p3-tab.launch:hover { background:rgba(56,255,122,0.32);box-shadow:0 0 14px #38ff7a; }
+    .p3-tab.gmap { border-color:#38d9ff;color:#38d9ff;background:rgba(56,217,255,0.12); }
+
+    #p3-sp-body {
+      flex:1;overflow-y:auto;border:1px solid rgba(255,113,0,0.45);
+      background:rgba(12,5,1,0.78);padding:16px 20px;
+    }
+    .p3-grid-2 { display:grid;grid-template-columns:1fr 1fr;gap:16px; }
+    .p3-card {
+      border:1px solid rgba(255,113,0,0.4);background:rgba(0,0,0,0.45);padding:14px 16px;
+    }
+    .p3-card h3 { margin:0 0 8px 0;font-size:14px;letter-spacing:2px;color:#38d9ff; }
+    .p3-table { width:100%;border-collapse:collapse;font-size:12px; }
+    .p3-table th {
+      text-align:left;padding:8px 8px;border-bottom:1px solid #ff7100;
+      color:#38d9ff;font-size:11px;letter-spacing:1.2px;
+    }
+    .p3-table td { padding:7px 8px;border-bottom:1px dashed rgba(255,113,0,0.2); }
+    .p3-table tr:hover td { background:rgba(255,113,0,0.08); }
+    .p3-sbtn {
+      background:rgba(255,113,0,0.18);color:#ffbb55;border:1px solid #ff7100;
+      padding:4px 9px;font-family:inherit;font-size:11px;cursor:pointer;margin-right:4px;
+    }
+    .p3-sbtn:hover:not(:disabled) { background:rgba(255,113,0,0.42); }
+    .p3-sbtn:disabled { opacity:0.35;cursor:not-allowed; }
+    .p3-sbtn.cyan { border-color:#38d9ff;color:#38d9ff;background:rgba(56,217,255,0.14); }
+    .p3-sbtn.green { border-color:#38ff7a;color:#38ff7a;background:rgba(56,255,122,0.16);font-weight:bold; }
+    .p3-tag-supply { color:#38ff7a; }
+    .p3-tag-high { color:#38d9ff;font-weight:bold; }
+    .p3-msn-row {
+      display:flex;justify-content:space-between;align-items:center;gap:14px;
+      padding:11px 14px;margin-bottom:8px;border:1px solid rgba(255,113,0,0.35);
+      background:rgba(0,0,0,0.42);
+    }
+    .p3-msn-row.ready { border-color:#38ff7a;background:rgba(20,60,30,0.35); }
+    #p2-galaxy-overlay { z-index:38 !important; }
+  `;
+  document.head.appendChild(style);
+
+  // Floating contextual docking buttons (top-left below credits)
+  const dockPills = document.createElement('div');
+  dockPills.id = 'p3-dock-pills';
+  document.body.appendChild(dockPills);
+
+  // Persistent Docking Bar inside Left Nav Panel [1]
+  const navPanel = document.getElementById('nav-panel');
+  const navList = document.getElementById('nav-list');
+  const navDockBar = document.createElement('div');
+  navDockBar.id = 'p3-nav-dockbar';
+  if (navPanel && navList) navPanel.insertBefore(navDockBar, navList);
+
+  // Starport Services Fullscreen Console
+  const spEl = document.createElement('div');
+  spEl.id = 'p3-starport';
+  spEl.innerHTML = `
+    <div class="p3-sp-head">
+      <div>
+        <h1 id="p3-sp-name">TREVITHICK DOCK</h1>
+        <div class="sub" id="p3-sp-sub">ERAVATE SYSTEM // AGRICULTURE ECONOMY // PAD 01</div>
+      </div>
+      <div class="p3-sp-wallet">
+        <div>CREDITS: <strong id="p3-sp-cr">10,000 CR</strong></div>
+        <div id="p3-sp-cargo">CARGO: 0 / 4 T &nbsp;|&nbsp; FUEL: 100% &nbsp;|&nbsp; HULL: 100%</div>
+      </div>
+    </div>
+    <div class="p3-sp-tabs">
+      <button class="p3-tab active" data-tab="services">SERVICES</button>
+      <button class="p3-tab" data-tab="market">COMMODITY MARKET</button>
+      <button class="p3-tab" data-tab="missions" id="p3-tab-missions">MISSION BOARD</button>
+      <button class="p3-tab" data-tab="outfitting">OUTFITTING</button>
+      <button class="p3-tab gmap" id="p3-sp-gmap">◈ GALAXY MAP [B]</button>
+      <button class="p3-tab launch" id="p3-sp-launch">▲ LAUNCH SHIP</button>
+    </div>
+    <div id="p3-sp-body"></div>
+  `;
+  document.body.appendChild(spEl);
+
+  let activeTab = 'services';
+
+  spEl.querySelectorAll('.p3-tab[data-tab]').forEach(btn => {
+    btn.onclick = () => {
+      activeTab = btn.dataset.tab;
+      spEl.querySelectorAll('.p3-tab[data-tab]').forEach(b => b.classList.toggle('active', b === btn));
+      audio.beep(760, 0.04, 0.12);
+      renderStarportTab();
+    };
+  });
+  document.getElementById('p3-sp-gmap').onclick = () => { gmap.open(); };
+  document.getElementById('p3-sp-launch').onclick = () => { undockAndLaunch(); };
+
+  function openStarportServices() {
+    activeTab = 'services';
+    spEl.querySelectorAll('.p3-tab[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === 'services'));
+    spEl.classList.add('open');
+    renderStarportTab();
+
+    // Check if any active missions can be completed here!
+    const sys = E.getSystem();
+    const completable = cmdr.missions.filter(m => m.destId === sys.data.id);
+    if (completable.length) {
+      E.pushInfo(`MISSION TURN-IN READY (${completable.length}) // OPEN MISSION BOARD`, 'cyan');
+    }
+  }
+
+  function closeStarportServices() {
+    spEl.classList.remove('open');
+  }
+
+  function renderStarportTab() {
+    if (!spEl.classList.contains('open')) return;
+    const sys = E.getSystem();
+    const st = sys.station;
+    if (!st) return;
+
+    document.getElementById('p3-sp-name').textContent = st.name;
+    document.getElementById('p3-sp-sub').textContent =
+      `${sys.data.name} SYSTEM // ${sys.data.economy.toUpperCase()} ECONOMY // SECURITY: ${sys.data.security.toUpperCase()} // PAD ${dock.pad ? dock.pad.label : '01'}`;
+    document.getElementById('p3-sp-cr').textContent = fmtCr(cmdr.credits);
+    document.getElementById('p3-sp-cargo').textContent =
+      `CARGO: ${getCargoUsed()} / ${getCargoCap()} T  |  FUEL: ${Math.round((ship.fuel / 2.0) * 100)}%  |  HULL: ${Math.round(ship.hull)}%`;
+
+    const completableCount = cmdr.missions.filter(m => m.destId === sys.data.id).length;
+    document.getElementById('p3-tab-missions').textContent =
+      completableCount ? `MISSION BOARD (${completableCount} READY!)` : `MISSION BOARD (${cmdr.missions.length})`;
+
+    const body = document.getElementById('p3-sp-body');
+    body.innerHTML = '';
+
+    // TAB 1: SERVICES (Refuel / Repair / Ship Overview)
+    if (activeTab === 'services') {
+      const missingFuel = Math.max(0, 2.0 - ship.fuel);
+      const fuelCost = Math.ceil(missingFuel * 55);
+      const missingHull = Math.max(0, 100 - ship.hull);
+      const hullCost = Math.ceil(missingHull * 18);
+
+      body.innerHTML = `
+        <div class="p3-grid-2">
+          <div class="p3-card">
+            <h3>QUICK MAINTENANCE</h3>
+            <p style="font-size:12px;opacity:0.85;">Service your Sidewinder Mk I before launching into the black.</p>
+            <div style="margin:12px 0;font-size:12px;">
+              <div>FUEL TANK: <b>${ship.fuel.toFixed(2)} / 2.00 T</b> (${fuelCost > 0 ? fmtCr(fuelCost) : 'FULL'})</div>
+              <div style="margin-top:6px;">HULL INTEGRITY: <b>${Math.round(ship.hull)}%</b> (${hullCost > 0 ? fmtCr(hullCost) : '100%'})</div>
+            </div>
+            <button class="p3-sbtn cyan" id="p3-do-refuel" ${fuelCost === 0 || cmdr.credits < fuelCost ? 'disabled' : ''}>REFUEL (${fmtCr(fuelCost)})</button>
+            <button class="p3-sbtn cyan" id="p3-do-repair" ${hullCost === 0 || cmdr.credits < hullCost ? 'disabled' : ''}>REPAIR HULL (${fmtCr(hullCost)})</button>
+          </div>
+          <div class="p3-card">
+            <h3>STARPORT BRIEFING</h3>
+            <div style="font-size:12px;line-height:1.7;">
+              <div>STATION: <b>${st.name}</b></div>
+              <div>ECONOMY: <b>${sys.data.economy.toUpperCase()}</b></div>
+              <div>TRADE TIP: Buy <span class="p3-tag-supply">SUPPLY</span> goods here and sell where demand is <span class="p3-tag-high">HIGH</span>.</div>
+              <div>ACTIVE MISSIONS: <b>${cmdr.missions.length}</b></div>
+              <div>LAUNCH TIP: Click <b>LAUNCH SHIP</b>, then fly out the cyan mail-slot or tap <b>[9]</b> for Auto-Launch.</div>
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById('p3-do-refuel')?.addEventListener('click', () => {
+        if (cmdr.credits < fuelCost || fuelCost <= 0) return;
+        cmdr.credits -= fuelCost; ship.fuel = 2.0; saveCmdr();
+        audio.beep(920, 0.1, 0.2); audio.speak('Fuel tank filled');
+        renderStarportTab();
+      });
+      document.getElementById('p3-do-repair')?.addEventListener('click', () => {
+        if (cmdr.credits < hullCost || hullCost <= 0) return;
+        cmdr.credits -= hullCost; ship.hull = 100; saveCmdr();
+        audio.beep(920, 0.1, 0.2); audio.speak('Ship repaired');
+        renderStarportTab();
+      });
+      return;
+    }
+
+    // TAB 2: COMMODITY MARKET
+    if (activeTab === 'market') {
+      const market = getStationMarket(sys.data);
+      const freeSpace = getCargoCap() - getCargoUsed();
+      const tbl = document.createElement('table');
+      tbl.className = 'p3-table';
+      tbl.innerHTML = `
+        <thead>
+          <tr>
+            <th>COMMODITY</th><th>STATUS</th><th>BUY</th><th>SELL</th><th>IN HOLD</th><th>ACTIONS (FREE: ${freeSpace} T)</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      `;
+      const tb = tbl.querySelector('tbody');
+
+      market.forEach(item => {
+        const held = cmdr.cargo[item.id] || 0;
+        const avg = cmdr.avgCost[item.id] || 0;
+        const profitTxt = held > 0 && avg > 0
+          ? ` (${item.sellPrice >= avg ? '+' : ''}${item.sellPrice - avg})`
+          : '';
+        const tr = document.createElement('tr');
+        const tagCls = item.demand === 'SUPPLY' ? 'p3-tag-supply' : (item.demand === 'HIGH' ? 'p3-tag-high' : '');
+        tr.innerHTML = `
+          <td><b>${item.name}</b></td>
+          <td class="${tagCls}">${item.demand} ${item.stock > 0 ? `(${item.stock}T)` : ''}</td>
+          <td>${item.stock > 0 ? fmtCr(item.buyPrice) : '—'}</td>
+          <td>${fmtCr(item.sellPrice)}<span style="font-size:10px;opacity:0.85;">${profitTxt}</span></td>
+          <td><b>${held} T</b></td>
+          <td>
+            <button class="p3-sbtn cyan" data-act="buy1" ${item.stock < 1 || freeSpace < 1 || cmdr.credits < item.buyPrice ? 'disabled' : ''}>BUY 1</button>
+            <button class="p3-sbtn cyan" data-act="buymax" ${item.stock < 1 || freeSpace < 1 || cmdr.credits < item.buyPrice ? 'disabled' : ''}>BUY MAX</button>
+            <button class="p3-sbtn" data-act="sell1" ${held < 1 ? 'disabled' : ''}>SELL 1</button>
+            <button class="p3-sbtn green" data-act="sellall" ${held < 1 ? 'disabled' : ''}>SELL ALL</button>
+          </td>
+        `;
+        const doBuy = (qty) => {
+          const maxAfford = Math.floor(cmdr.credits / item.buyPrice);
+          const n = Math.min(qty, item.stock, getCargoCap() - getCargoUsed(), maxAfford);
+          if (n <= 0) return;
+          const prevHeld = cmdr.cargo[item.id] || 0;
+          const prevVal = prevHeld * (cmdr.avgCost[item.id] || item.buyPrice);
+          cmdr.credits -= n * item.buyPrice;
+          cmdr.cargo[item.id] = prevHeld + n;
+          cmdr.avgCost[item.id] = Math.round((prevVal + n * item.buyPrice) / (prevHeld + n));
+          saveCmdr(); audio.beep(840, 0.05, 0.14); renderStarportTab();
+        };
+        const doSell = (qty) => {
+          const cur = cmdr.cargo[item.id] || 0;
+          const n = Math.min(qty, cur);
+          if (n <= 0) return;
+          cmdr.credits += n * item.sellPrice;
+          cmdr.cargo[item.id] = cur - n;
+          if (cmdr.cargo[item.id] <= 0) { delete cmdr.cargo[item.id]; delete cmdr.avgCost[item.id]; }
+          saveCmdr(); audio.beep(980, 0.06, 0.16); renderStarportTab();
+        };
+        tr.querySelector('[data-act="buy1"]').onclick = () => doBuy(1);
+        tr.querySelector('[data-act="buymax"]').onclick = () => doBuy(99);
+        tr.querySelector('[data-act="sell1"]').onclick = () => doSell(1);
+        tr.querySelector('[data-act="sellall"]').onclick = () => doSell(99);
+        tb.appendChild(tr);
+      });
+      body.appendChild(tbl);
+      return;
+    }
+
+    // TAB 3: MISSION BOARD
+    if (activeTab === 'missions') {
+      const wrap = document.createElement('div');
+
+      // Active Missions (with Turn-In button when at destination!)
+      const activeHead = document.createElement('h3');
+      activeHead.style.cssText = 'margin:0 0 8px 0;color:#38d9ff;letter-spacing:2px;font-size:13px;';
+      activeHead.textContent = `ACTIVE CONTRACTS (${cmdr.missions.length} / 5)`;
+      wrap.appendChild(activeHead);
+
+      if (!cmdr.missions.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:12px;opacity:0.7;margin-bottom:16px;';
+        empty.textContent = 'No active missions. Accept a contract below.';
+        wrap.appendChild(empty);
+      } else {
+        cmdr.missions.forEach((m, idx) => {
+          const isHere = m.destId === sys.data.id;
+          const row = document.createElement('div');
+          row.className = 'p3-msn-row' + (isHere ? ' ready' : '');
+          row.innerHTML = `
+            <div>
+              <div style="font-weight:bold;color:${isHere ? '#38ff7a' : '#ffbb55'}">${m.title}</div>
+              <div style="font-size:11px;opacity:0.85;">DESTINATION: <b>${m.destName}</b> (${m.destPort}) ${m.cargoQty ? `• USES ${m.cargoQty} T CARGO` : '• DATA (0 T)'}</div>
+            </div>
+            <div>
+              <span style="margin-right:10px;color:#38ff7a;font-weight:bold;">${fmtCr(m.reward)}</span>
+              ${isHere
+                ? '<button class="p3-sbtn green" data-act="complete">COMPLETE</button>'
+                : '<button class="p3-sbtn cyan" data-act="map">GALAXY MAP</button><button class="p3-sbtn" data-act="abandon">ABANDON</button>'
+              }
+            </div>
+          `;
+          row.querySelector('[data-act="complete"]')?.addEventListener('click', () => {
+            cmdr.credits += m.reward;
+            cmdr.missions.splice(idx, 1);
+            saveCmdr();
+            audio.beep(1040, 0.14, 0.22);
+            audio.speak('Mission complete. Credits transferred');
+            E.pushInfo(`MISSION COMPLETE // +${fmtCr(m.reward)}`, 'cyan');
+            renderStarportTab();
+          });
+          row.querySelector('[data-act="map"]')?.addEventListener('click', () => {
+            const targetSys = galaxy.find(s => s.id === m.destId);
+            gmap.open();
+            if (targetSys) gmap.select(targetSys);
+          });
+          row.querySelector('[data-act="abandon"]')?.addEventListener('click', () => {
+            cmdr.missions.splice(idx, 1); saveCmdr();
+            audio.beep(420, 0.08, 0.14); renderStarportTab();
+          });
+          wrap.appendChild(row);
+        });
+      }
+
+      // Available Station Contracts
+      const availHead = document.createElement('h3');
+      availHead.style.cssText = 'margin:16px 0 8px 0;color:#ffaa44;letter-spacing:2px;font-size:13px;';
+      availHead.textContent = `AVAILABLE CONTRACTS AT ${st.name}`;
+      wrap.appendChild(availHead);
+
+      const offered = getStationMissions(sys.data);
+      const freeSpace = getCargoCap() - getCargoUsed();
+      offered.forEach(m => {
+        const already = cmdr.missions.some(x => x.id === m.id);
+        const canAccept = !already && cmdr.missions.length < 5 && freeSpace >= m.cargoQty;
+        const row = document.createElement('div');
+        row.className = 'p3-msn-row';
+        row.innerHTML = `
+          <div>
+            <div style="font-weight:bold;color:#ffbb55">${m.title}</div>
+            <div style="font-size:11px;opacity:0.85;">TO: <b>${m.destName}</b> (${m.destPort}) — ${m.ly.toFixed(2)} LY ${m.cargoQty ? `• REQUIRES ${m.cargoQty} T SPACE` : '• 0 T DATA'}</div>
+          </div>
+          <div>
+            <span style="margin-right:10px;color:#38d9ff;font-weight:bold;">${fmtCr(m.reward)}</span>
+            <button class="p3-sbtn cyan" ${canAccept ? '' : 'disabled'}>${already ? 'ACCEPTED' : 'ACCEPT'}</button>
+          </div>
+        `;
+        row.querySelector('button').onclick = () => {
+          if (!canAccept) return;
+          cmdr.missions.push(m); saveCmdr();
+          audio.beep(880, 0.08, 0.18);
+          E.pushInfo(`CONTRACT ACCEPTED // DELIVER TO ${m.destName}`, 'cyan');
+          renderStarportTab();
+        };
+        wrap.appendChild(row);
+      });
+
+      body.appendChild(wrap);
+      return;
+    }
+
+    // TAB 4: SHIP OUTFITTING
+    if (activeTab === 'outfitting') {
+      const grid = document.createElement('div');
+      grid.className = 'p3-grid-2';
+
+      Object.entries(OUTFITTING_CATALOG).forEach(([slot, cat]) => {
+        const card = document.createElement('div');
+        card.className = 'p3-card';
+        card.innerHTML = `<h3>${cat.label}</h3>`;
+        cat.tiers.forEach(t => {
+          const isEq = cmdr.equipped[slot] === t.id;
+          const isOwned = (cmdr.owned[slot] || []).includes(t.id);
+          const cargoTooFull = slot === 'cargo' && getCargoUsed() > t.cap;
+          const canBuy = !isEq && !cargoTooFull && (isOwned || cmdr.credits >= t.cost);
+
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px dashed rgba(255,113,0,0.2);font-size:11px;';
+          row.innerHTML = `
+            <div>
+              <div style="color:${isEq ? '#38ff7a' : '#ffbb55'};font-weight:bold;">${t.name}</div>
+              <div style="opacity:0.78;">${t.desc}</div>
+            </div>
+            <button class="p3-sbtn ${isEq ? 'green' : 'cyan'}" ${canBuy ? '' : 'disabled'}>
+              ${isEq ? 'EQUIPPED' : (isOwned ? 'EQUIP' : fmtCr(t.cost))}
+            </button>
+          `;
+          row.querySelector('button').onclick = () => {
+            if (!canBuy) return;
+            if (!isOwned) {
+              cmdr.credits -= t.cost;
+              cmdr.owned[slot] = [...(cmdr.owned[slot] || []), t.id];
+            }
+            cmdr.equipped[slot] = t.id;
+            saveCmdr();
+            audio.beep(940, 0.09, 0.2);
+            audio.speak(`${cat.label.toLowerCase()} upgraded`);
+            renderStarportTab();
+          };
+          card.appendChild(row);
+        });
+        grid.appendChild(card);
+      });
+      body.appendChild(grid);
+    }
+  }
+
+  function updateDockPills() {
+    const sys = E.getSystem();
+    const st = sys.station;
+    const hide = !st || dock.status === 'DOCKED' || ship.supercruise || ship.fsdState !== 'IDLE' || gmap.isOpen;
+
+    if (hide) {
+      dockPills.innerHTML = '';
+    } else {
+      const d = ship.pos.distTo(st.pos);
+      let html = '';
+      if (dock.status === 'NONE' && d <= BAY.CLEARANCE_DIST) {
+        html += `<button class="p3-pill" id="p3-pill-req">◈ REQUEST DOCKING [8] (${(d / 1000).toFixed(1)} KM)</button>`;
+      } else if (dock.status === 'CLEARED') {
+        html += `<button class="p3-pill amber" id="p3-pill-req">PAD ${dock.pad.label} ASSIGNED [8: CANCEL]</button>`;
+        html += `<button class="p3-pill" id="p3-pill-auto">${dock.autoMode === 'DOCK' ? '■ CANCEL AUTO-DOCK [9]' : '▶ AUTO-DOCK [9]'}</button>`;
+      } else if (dock.status === 'DEPARTING' && dock.inBay) {
+        html += `<button class="p3-pill" id="p3-pill-auto">${dock.autoMode === 'LAUNCH' ? '■ CANCEL AUTO-LAUNCH [9]' : '▲ AUTO-LAUNCH [9]'}</button>`;
+      }
+      dockPills.innerHTML = html;
+      document.getElementById('p3-pill-req')?.addEventListener('click', requestOrCancelDocking);
+      document.getElementById('p3-pill-auto')?.addEventListener('click', toggleAutoDock);
+    }
+
+    // Update persistent bar inside Left Nav Panel [1]
+    if (!st) {
+      navDockBar.innerHTML = '<span>NO STARPORT IN SYSTEM</span>';
+    } else {
+      const d = ship.pos.distTo(st.pos);
+      const inRange = d <= BAY.CLEARANCE_DIST && !ship.supercruise;
+      const lbl = dock.status === 'CLEARED' ? `CANCEL PAD ${dock.pad.label} [8]` : 'REQUEST DOCKING [8]';
+      navDockBar.innerHTML = `
+        <span>${st.name} (${d < 10000 ? (d / 1000).toFixed(1) + ' KM' : 'FAR'})</span>
+        <button class="p3-sbtn cyan" id="p3-nav-req-btn" ${inRange && dock.status !== 'DOCKED' ? '' : 'disabled'}>${lbl}</button>
+      `;
+      document.getElementById('p3-nav-req-btn')?.addEventListener('click', requestOrCancelDocking);
+    }
+  }
+
+  /* =========================================================================
+     07. KEYBOARD BINDINGS & PER-FRAME UI SYNC
+     ========================================================================= */
+  const BLOCKED_WHEN_DOCKED = new Set([
+    'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyR', 'KeyF', 'KeyQ', 'KeyE',
+    'KeyJ', 'KeyL', 'KeyZ', 'KeyV', 'Tab', 'ShiftLeft', 'Digit1',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyI', 'KeyK'
+  ]);
+
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch) return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+
+    // While Docked in Starport Services, block flight controls (allow B/F5 for Galaxy Map & ESC for pause)
+    if (dock.status === 'DOCKED' && !gmap.isOpen) {
+      if (BLOCKED_WHEN_DOCKED.has(e.code)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+    }
+
+    if (gmap.isOpen || dock.status === 'DOCKED') return;
+    if (e.repeat) return;
+
+    if (e.code === 'Digit8') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      requestOrCancelDocking();
+    } else if (e.code === 'Digit9') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      toggleAutoDock();
+    } else if (e.code === 'Semicolon') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      dock.rotCorrection = !dock.rotCorrection;
+      audio.beep(dock.rotCorrection ? 760 : 460, 0.08, 0.16);
+      E.pushInfo(dock.rotCorrection ? 'ROTATIONAL CORRECTION ON' : 'ROTATIONAL CORRECTION OFF', dock.rotCorrection ? 'cyan' : 'warn');
+    }
+  }, true);
+
+  // Periodic light refresh of contextual docking buttons
+  let pillAccum = 0;
+  E.addTickHook((dt) => {
+    pillAccum += dt;
+    if (pillAccum >= 0.45) {
+      pillAccum = 0;
+      updateDockPills();
+    }
+  });
+
+  // Update hints bar with Phase 3 bindings
+  const hintBar = Array.from(document.body.children).find(
+    el => el.tagName === 'DIV' && el.textContent.includes('ARROWS: PITCH/YAW')
+  );
+  if (hintBar) {
+    hintBar.textContent =
+      'ARROWS: PITCH/YAW | Q/E: ROLL | W/S: SPEED | 1: NAV | B: GALAXY MAP | J: JUMP/SC | 8: DOCK | 9: AUTO-DOCK | ;: ROT-CORR';
+  }
+
+  // Build interior on initial system immediately
+  const initSys = E.getSystem();
+  if (initSys?.station) {
+    buildCoriolisInterior(initSys.station);
+    dock.lastStationMesh = initSys.station.mesh;
+  }
+  updateDockPills();
+
+  // Expose Phase 3 API for Phase 4 (Combat, Bounties & Mining)
+  window.ELITE_PHASE3 = {
+    cmdr, dock, saveCmdr, getCargoCap, getCargoUsed,
+    requestOrCancelDocking, toggleAutoDock, openStarportServices, undockAndLaunch
+  };
+
+  E.pushInfo('PHASE 3 ONLINE // PRESS [8] NEAR STATION TO REQUEST DOCKING', 'cyan');
+})();
+</script>
   
 </body>
 </html>
