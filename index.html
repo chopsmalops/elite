@@ -8767,6 +8767,1276 @@
   E.pushInfo(`PHASE 5 SHIPYARD ONLINE // PILOTING ${getActiveSpec().name}`, 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 6 (APPEND-ONLY PATCH): 2D SYSTEM MAP & SUPERCRUISE ORBIT LINES
+     Requires ELITE_PHASE2 (optionally integrates ELITE_PHASE3, PHASE4, PHASE5).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE PHASE 6] window.ELITE_PHASE2 not found. Append Phase 2 before Phase 6.');
+    return;
+  }
+
+  const P3 = window.ELITE_PHASE3 || null;
+  const P5 = window.ELITE_PHASE5 || null;
+
+  const { scene, camera, renderer, ship, audio, galaxy, hud, gmap } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  const CONST = {
+    LS: 299792458,
+    LOCAL_RADIUS: 50000,
+    HORIZON_LOG_STEP: 20000
+  };
+
+  const STAR_META = {
+    O: { color: 0x7cb8ff, hex: '#7cb8ff', radius: 1.45e9, scoop: true,  temp: 34000, mass: 22.0, label: 'CLASS O BLUE-WHITE GIANT' },
+    B: { color: 0xaad2ff, hex: '#aad2ff', radius: 1.15e9, scoop: true,  temp: 18500, mass: 7.4,  label: 'CLASS B BLUE-WHITE STAR' },
+    A: { color: 0xe6f0ff, hex: '#e6f0ff', radius: 9.20e8, scoop: true,  temp: 8900,  mass: 2.1,  label: 'CLASS A WHITE STAR' },
+    F: { color: 0xfff5d6, hex: '#fff5d6', radius: 8.10e8, scoop: true,  temp: 6750,  mass: 1.35, label: 'CLASS F YELLOW-WHITE STAR' },
+    G: { color: 0xffd27a, hex: '#ffd27a', radius: 6.96e8, scoop: true,  temp: 5780,  mass: 1.00, label: 'CLASS G MAIN SEQUENCE STAR' },
+    K: { color: 0xff9b4a, hex: '#ff9b4a', radius: 5.80e8, scoop: true,  temp: 4450,  mass: 0.72, label: 'CLASS K ORANGE DWARF' },
+    M: { color: 0xff5a36, hex: '#ff5a36', radius: 4.30e8, scoop: true,  temp: 3150,  mass: 0.38, label: 'CLASS M RED DWARF' },
+    L: { color: 0xb8385c, hex: '#b8385c', radius: 2.80e8, scoop: false, temp: 1850,  mass: 0.08, label: 'CLASS L BROWN DWARF' },
+    T: { color: 0x843b8c, hex: '#843b8c', radius: 2.40e8, scoop: false, temp: 1050,  mass: 0.04, label: 'CLASS T BROWN DWARF' }
+  };
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function fmtDist(m) {
+    if (m < 1000) return `${m.toFixed(0)} m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(2)} km`;
+    if (m < 0.1 * CONST.LS) return `${(m / 1e6).toFixed(2)} Mm`;
+    return `${(m / CONST.LS).toFixed(1)} Ls`;
+  }
+
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+
+  function colorHexFromMesh(mesh, fallback = '#99aabb') {
+    let found = null;
+    mesh?.traverse(ch => {
+      if (!found && ch.isMesh && ch.material && ch.material.color) {
+        found = '#' + ch.material.color.getHexString();
+      }
+    });
+    return found || fallback;
+  }
+
+  function disposeGroupChildren(group) {
+    while (group.children.length) {
+      const c = group.children[0];
+      group.remove(c);
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+        else c.material.dispose();
+      }
+    }
+  }
+
+  /* =========================================================================
+     01. 3D SUPERCRUISE ORBIT LINES & EXCLUSION ZONES (EXACT DUAL-SCALE PROJ)
+     ========================================================================= */
+  const orbitState = {
+    enabled: true,
+    fade: 0,
+    lastSystem: null,
+    rings: [],        // { type:'ORBIT'|'STATION'|'EXCLUSION', entity, cx,cy,cz, radius, ux,uy,uz, vx,vy,vz, segs, line, arr, baseOpacity }
+    group: new THREE.Group()
+  };
+  orbitState.group.name = 'p6-orbit-lines';
+  orbitState.group.visible = false;
+  scene.add(orbitState.group);
+
+  function orthoBasis(dx, dy, dz) {
+    const len = Math.max(1e-6, Math.hypot(dx, dy, dz));
+    const ux = dx / len, uy = dy / len, uz = dz / len;
+    // Pick reference vector not parallel to u
+    let rx = 0, ry = 1, rz = 0;
+    if (Math.abs(uy) > 0.92) { rx = 1; ry = 0; rz = 0; }
+    // v = normalize(cross(ref, u))
+    let vx = ry * uz - rz * uy;
+    let vy = rz * ux - rx * uz;
+    let vz = rx * uy - ry * ux;
+    const vLen = Math.max(1e-6, Math.hypot(vx, vy, vz));
+    vx /= vLen; vy /= vLen; vz /= vLen;
+    // w = cross(u, v)
+    const wx = uy * vz - uz * vy;
+    const wy = uz * vx - ux * vz;
+    const wz = ux * vy - uy * vx;
+    return { ux, uy, uz, vx, vy, vz, wx, wy, wz };
+  }
+
+  function createLoopEntry(segs, colorHex, baseOpacity) {
+    const arr = new Float32Array(segs * 3);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: baseOpacity,
+      depthWrite: false
+    });
+    const line = new THREE.LineLoop(geo, mat);
+    line.frustumCulled = false;
+    orbitState.group.add(line);
+    return { line, arr, mat, segs, baseOpacity };
+  }
+
+  function rebuildOrbitLines(sys) {
+    disposeGroupChildren(orbitState.group);
+    orbitState.rings.length = 0;
+    orbitState.lastSystem = sys;
+    if (!sys || !sys.entities) return;
+
+    const planets = sys.entities.filter(e => e.type === 'PLANET');
+
+    // 1. Primary Star Exclusion Zone Halo (at exact 1.45x emergency drop radius)
+    if (sys.primaryStar) {
+      const loop = createLoopEntry(64, 0xffaa33, 0.52);
+      orbitState.rings.push({
+        ...loop,
+        kind: 'STAR_EXCL',
+        entity: sys.primaryStar,
+        radius: sys.starSpec.radius * 1.46
+      });
+    }
+
+    // 2. Planetary Heliocentric Orbits + Planet Gravity-Well / Exclusion Halos
+    planets.forEach(p => {
+      const R = p.pos.length();
+      if (R < 1000) return;
+      const b = orthoBasis(p.pos.x, p.pos.y, p.pos.z);
+
+      const orb = createLoopEntry(128, 0xff8c24, 0.36);
+      orbitState.rings.push({
+        ...orb,
+        kind: 'PLANET_ORBIT',
+        entity: p,
+        cx: 0, cy: 0, cz: 0,
+        radius: R,
+        ux: b.ux, uy: b.uy, uz: b.uz,
+        vx: b.vx, vy: b.vy, vz: b.vz
+      });
+
+      const excl = createLoopEntry(56, 0x38d9ff, 0.42);
+      orbitState.rings.push({
+        ...excl,
+        kind: 'PLANET_EXCL',
+        entity: p,
+        radius: p.radius * 1.32
+      });
+    });
+
+    // 3. Coriolis Station Orbit Ring around its Anchor Planet
+    if (sys.station && planets.length) {
+      let anchor = planets[0], bestD = Infinity;
+      for (const p of planets) {
+        const d = sys.station.pos.distTo(p.pos);
+        if (d < bestD) { bestD = d; anchor = p; }
+      }
+      const rel = sys.station.pos.sub(anchor.pos);
+      const rS = rel.length();
+      if (rS > anchor.radius) {
+        const b = orthoBasis(rel.x, rel.y, rel.z);
+        const stOrb = createLoopEntry(72, 0x38d9ff, 0.48);
+        orbitState.rings.push({
+          ...stOrb,
+          kind: 'STATION_ORBIT',
+          entity: sys.station,
+          anchor,
+          cx: anchor.pos.x, cy: anchor.pos.y, cz: anchor.pos.z,
+          radius: rS,
+          ux: b.ux, uy: b.uy, uz: b.uz,
+          vx: b.vx, vy: b.vy, vz: b.vz
+        });
+      }
+    }
+  }
+
+  function projectToDualScale(wx, wy, wz, sx, sy, sz, outArr, idx) {
+    const rx = wx - sx, ry = wy - sy, rz = wz - sz;
+    const d = Math.hypot(rx, ry, rz);
+    if (d <= CONST.LOCAL_RADIUS || d < 1e-3) {
+      outArr[idx] = rx; outArr[idx + 1] = ry; outArr[idx + 2] = rz;
+    } else {
+      const pd = CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP;
+      const sc = pd / d;
+      outArr[idx] = rx * sc; outArr[idx + 1] = ry * sc; outArr[idx + 2] = rz * sc;
+    }
+  }
+
+  let lastOrbitTime = performance.now();
+
+  function updateOrbitLinesBeforeRender() {
+    const sys = E.getSystem();
+    if (sys !== orbitState.lastSystem) rebuildOrbitLines(sys);
+
+    const now = performance.now();
+    const dt = Math.min((now - lastOrbitTime) / 1000, 0.05);
+    lastOrbitTime = now;
+
+    const shouldShow = orbitState.enabled && ship.supercruise && ship.fsdState !== 'WITCHSPACE';
+    const targetFade = shouldShow ? 1.0 : 0.0;
+    orbitState.fade += (targetFade - orbitState.fade) * Math.min(1, dt * 6.5);
+
+    if (orbitState.fade < 0.01) {
+      orbitState.group.visible = false;
+      return;
+    }
+    orbitState.group.visible = true;
+
+    const sx = ship.pos.x, sy = ship.pos.y, sz = ship.pos.z;
+    const lockedTgt = E.getTarget();
+
+    for (const r of orbitState.rings) {
+      const n = r.segs;
+      const arr = r.arr;
+      const step = (Math.PI * 2) / n;
+
+      if (r.kind === 'PLANET_ORBIT' || r.kind === 'STATION_ORBIT') {
+        const isLocked = lockedTgt && !lockedTgt.isStarSystem && lockedTgt.id === r.entity.id;
+        r.line.visible = true;
+        r.mat.opacity = (isLocked ? Math.min(0.82, r.baseOpacity + 0.34) : r.baseOpacity) * orbitState.fade;
+
+        for (let i = 0; i < n; i++) {
+          const ang = i * step;
+          const ca = Math.cos(ang) * r.radius;
+          const sa = Math.sin(ang) * r.radius;
+          const wx = r.cx + ca * r.ux + sa * r.vx;
+          const wy = r.cy + ca * r.uy + sa * r.vy;
+          const wz = r.cz + ca * r.uz + sa * r.vz;
+          projectToDualScale(wx, wy, wz, sx, sy, sz, arr, i * 3);
+        }
+        r.line.geometry.attributes.position.needsUpdate = true;
+      } else {
+        // Camera-facing Exclusion Zone / Gravity-Well Halo (Star & Planets)
+        const ex = r.entity.pos.x, ey = r.entity.pos.y, ez = r.entity.pos.z;
+        const d = Math.hypot(sx - ex, sy - ey, sz - ez);
+        const maxVisDist = r.kind === 'STAR_EXCL' ? 420 * CONST.LS : 160 * CONST.LS;
+        if (d > maxVisDist || d < r.radius * 0.4) {
+          r.line.visible = false;
+          continue;
+        }
+        r.line.visible = true;
+
+        // Turn star exclusion halo red-orange when approaching dangerous drop distance
+        if (r.kind === 'STAR_EXCL') {
+          const danger = d < r.radius * 1.75;
+          r.mat.color.setHex(danger ? 0xff3b22 : 0xffaa33);
+          r.mat.opacity = (danger ? 0.78 : r.baseOpacity) * orbitState.fade;
+        } else {
+          const nearBoost = clamp(1 - d / maxVisDist, 0.2, 1);
+          r.mat.opacity = r.baseOpacity * nearBoost * orbitState.fade;
+        }
+
+        const b = orthoBasis(sx - ex, sy - ey, sz - ez);
+        for (let i = 0; i < n; i++) {
+          const ang = i * step;
+          const ca = Math.cos(ang) * r.radius;
+          const sa = Math.sin(ang) * r.radius;
+          const wx = ex + ca * b.vx + sa * b.wx;
+          const wy = ey + ca * b.vy + sa * b.wy;
+          const wz = ez + ca * b.vz + sa * b.wz;
+          projectToDualScale(wx, wy, wz, sx, sy, sz, arr, i * 3);
+        }
+        r.line.geometry.attributes.position.needsUpdate = true;
+      }
+    }
+  }
+
+  // Wrap renderer.render for exact zero-lag sync with Floating Origin camera
+  const origRender = renderer.render.bind(renderer);
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera) updateOrbitLinesBeforeRender();
+    return origRender(s, c);
+  };
+
+  /* =========================================================================
+     02. DETERMINISTIC SYSTEM CARTOGRAPHY (LIVE SYSTEM OR REMOTE GALAXY PREVIEW)
+     ========================================================================= */
+  function classifyPlanet(radiusM, distLs, hasRings, seedStr) {
+    const rng = createPRNG(`CLASS-${seedStr}`);
+    const rKm = Math.round(radiusM / 1000);
+    if (radiusM > 1.35e7) {
+      const types = ['CLASS I GAS GIANT', 'CLASS II GAS GIANT', 'CLASS III GAS GIANT', 'WATER GIANT'];
+      return {
+        bodyClass: types[Math.floor(rng() * types.length)],
+        massEarth: +(18 + (radiusM / 1e7) * 42 + rng() * 35).toFixed(2),
+        gravityG: +(1.2 + rng() * 1.8).toFixed(2),
+        tempK: Math.round(clamp(720 / Math.sqrt(Math.max(40, distLs) / 140), 65, 920)),
+        atmo: 'HYDROGEN / HELIUM',
+        ringType: hasRings ? (rng() > 0.45 ? 'METALLIC / PRISTINE' : 'ROCKY / MAJOR RESERVES') : 'NONE',
+        rKm
+      };
+    }
+    const isWarm = distLs >= 260 && distLs <= 560;
+    const bodyClass = isWarm && rng() > 0.55
+      ? (rng() > 0.5 ? 'EARTH-LIKE WORLD' : 'WATER WORLD')
+      : (distLs < 240 ? 'HIGH METAL CONTENT WORLD' : (rng() > 0.45 ? 'ROCKY BODY' : 'ICY BODY'));
+    return {
+      bodyClass,
+      massEarth: +(Math.pow(radiusM / 6.37e6, 2.7) * (0.85 + rng() * 0.35)).toFixed(2),
+      gravityG: +(clamp((radiusM / 6.37e6) * (0.85 + rng() * 0.35), 0.12, 2.6)).toFixed(2),
+      tempK: Math.round(clamp(620 / Math.sqrt(Math.max(50, distLs) / 150), 48, 880)),
+      atmo: bodyClass === 'EARTH-LIKE WORLD' ? 'NITROGEN / OXYGEN' : (rng() > 0.4 ? 'CARBON DIOXIDE' : 'NO ATMOSPHERE'),
+      ringType: hasRings ? 'ROCKY RING' : 'NONE',
+      rKm
+    };
+  }
+
+  function buildSystemMapModel(targetSysData) {
+    const liveSys = E.getSystem();
+    const isLive = !targetSysData || targetSysData.id === liveSys.data.id;
+    const sysData = isLive ? liveSys.data : targetSysData;
+    const starInfo = STAR_META[sysData.starClass] || STAR_META.G;
+
+    const nodes = [];
+    const starNode = {
+      id: 'star-0',
+      kind: 'STAR',
+      name: `${sysData.name} A`,
+      hex: starInfo.hex,
+      radiusPx: 46,
+      distLs: 0,
+      liveEntity: isLive ? liveSys.primaryStar : null,
+      meta: {
+        classification: starInfo.label,
+        scoopable: starInfo.scoop ? 'YES (KGBFOAM)' : 'NO (UNSCOOPABLE)',
+        solarMass: `${starInfo.mass.toFixed(2)} M☉`,
+        radiusKm: `${Math.round(starInfo.radius / 1000).toLocaleString()} KM`,
+        surfaceTemp: `${starInfo.temp.toLocaleString()} K`,
+        exclusionKm: `${Math.round((starInfo.radius * 1.45) / 1000).toLocaleString()} KM`
+      },
+      children: []
+    };
+    nodes.push(starNode);
+
+    const planets = [];
+    let anchorPlanetNode = null;
+
+    if (isLive) {
+      const livePlanets = liveSys.entities
+        .filter(e => e.type === 'PLANET')
+        .sort((a, b) => a.pos.length() - b.pos.length());
+
+      livePlanets.forEach((p, idx) => {
+        const distLs = p.pos.length() / CONST.LS;
+        const hasRings = p.mesh && p.mesh.children.length > 1;
+        const hex = colorHexFromMesh(p.mesh, '#8899aa');
+        const info = classifyPlanet(p.radius, distLs, hasRings, `${sysData.name}-${p.name}`);
+        const pNode = {
+          id: p.id,
+          kind: 'PLANET',
+          name: p.name,
+          hex,
+          hasRings,
+          radiusPx: clamp(12 + (p.radius / 2.6e7) * 20, 12, 31),
+          distLs,
+          liveEntity: p,
+          meta: {
+            classification: info.bodyClass,
+            distLs: `${distLs.toFixed(1)} LS`,
+            radiusKm: `${info.rKm.toLocaleString()} KM`,
+            massEarth: `${info.massEarth} M⊕`,
+            gravity: `${info.gravityG} G`,
+            temp: `${info.tempK} K`,
+            atmosphere: info.atmo,
+            rings: info.ringType,
+            period: `${Math.round(Math.pow(distLs / 100, 1.5) * 42)} DAYS`
+          },
+          children: []
+        };
+        planets.push(pNode);
+        nodes.push(pNode);
+      });
+
+      // Attach Coriolis Station to its nearest planet
+      if (liveSys.station && planets.length) {
+        let bestP = planets[0], bestD = Infinity;
+        planets.forEach(pn => {
+          const d = liveSys.station.pos.distTo(pn.liveEntity.pos);
+          if (d < bestD) { bestD = d; bestP = pn; }
+        });
+        anchorPlanetNode = bestP;
+        const stNode = {
+          id: liveSys.station.id,
+          kind: 'STATION',
+          name: liveSys.station.name,
+          hex: '#ffaa44',
+          radiusPx: 14,
+          distLs: liveSys.station.pos.length() / CONST.LS,
+          liveEntity: liveSys.station,
+          parent: bestP,
+          meta: {
+            classification: 'CORIOLIS STARPORT',
+            economy: sysData.economy.toUpperCase(),
+            security: sysData.security.toUpperCase(),
+            pads: 'SMALL & MEDIUM (4 BAYS)',
+            services: 'MARKET • MISSIONS • OUTFITTING • SHIPYARD • CONTACTS',
+            orbitAlt: `${Math.round(bestD / 1000).toLocaleString()} KM ABOVE ${bestP.name}`
+          }
+        };
+        bestP.children.push(stNode);
+        nodes.push(stNode);
+      }
+
+      // Attach Nav Beacon & Asteroid Cluster to anchor planet or star
+      const hubParent = anchorPlanetNode || starNode;
+      const beaconEnt = liveSys.entities.find(e => e.type === 'BEACON');
+      if (beaconEnt) {
+        const bNode = {
+          id: beaconEnt.id,
+          kind: 'BEACON',
+          name: beaconEnt.name,
+          hex: '#cccccc',
+          radiusPx: 10,
+          distLs: beaconEnt.pos.length() / CONST.LS,
+          liveEntity: beaconEnt,
+          parent: hubParent,
+          meta: {
+            classification: 'SYSTEM NAVIGATION BEACON',
+            security: sysData.security.toUpperCase(),
+            notes: 'High-traffic entry telemetry & bounty hunting point.'
+          }
+        };
+        hubParent.children.push(bNode);
+        nodes.push(bNode);
+      }
+
+      const astEnts = liveSys.entities.filter(e => e.type === 'ASTEROID');
+      if (astEnts.length) {
+        // Pick asteroid closest to cluster centroid for clean target lock
+        let cx = 0, cy = 0, cz = 0;
+        astEnts.forEach(a => { cx += a.pos.x; cy += a.pos.y; cz += a.pos.z; });
+        cx /= astEnts.length; cy /= astEnts.length; cz /= astEnts.length;
+        let centerAst = astEnts[0], bestAD = Infinity;
+        astEnts.forEach(a => {
+          const d = Math.hypot(a.pos.x - cx, a.pos.y - cy, a.pos.z - cz);
+          if (d < bestAD) { bestAD = d; centerAst = a; }
+        });
+        const beltNode = {
+          id: 'p6-belt-res',
+          kind: 'BELT',
+          name: `${sysData.name} ASTEROID CLUSTER`,
+          hex: '#b59a7a',
+          radiusPx: 11,
+          distLs: centerAst.pos.length() / CONST.LS,
+          liveEntity: centerAst,
+          parent: hubParent,
+          meta: {
+            classification: 'RESOURCE EXTRACTION CLUSTER',
+            bodies: `${astEnts.length} MINEABLE ASTEROIDS`,
+            reserves: (sysData.economy === 'Extraction' || sysData.economy === 'Refinery') ? 'PRISTINE (HIGH GOLD/SILVER)' : 'COMMON (BAUXITE / TITANIUM)',
+            hazard: `${sysData.security.toUpperCase()} SECURITY — WANTED PIRATES ACTIVE`
+          }
+        };
+        hubParent.children.push(beltNode);
+        nodes.push(beltNode);
+      }
+    } else {
+      // Exact deterministic replay of Phase 2's buildStarSystem PRNG for remote system scouting!
+      const rng = createPRNG(`P2-SYS-${sysData.name}`);
+      const pal = ['#b8744b', '#457ea8', '#c29e74', '#7b8c9e', '#5c6896', '#9b6e58', '#678f78'];
+      const pCount = 3 + Math.floor(rng() * 5);
+      let curLs = 150 + rng() * 90;
+
+      for (let i = 0; i < pCount; i++) {
+        const r = (3.4 + rng() * 22) * 1e6;
+        const hasRings = r > 1.3e7 && rng() > 0.35;
+        rng(); // ang
+        rng(); // y offset
+        const hex = pal[Math.floor(rng() * pal.length)];
+        const name = `${sysData.name} ${i + 1}`;
+        const info = classifyPlanet(r, curLs, hasRings, `${sysData.name}-${name}`);
+
+        const pNode = {
+          id: `planet-${i}`,
+          kind: 'PLANET',
+          name,
+          hex,
+          hasRings,
+          radiusPx: clamp(12 + (r / 2.6e7) * 20, 12, 31),
+          distLs: curLs,
+          liveEntity: null,
+          meta: {
+            classification: info.bodyClass,
+            distLs: `${curLs.toFixed(1)} LS`,
+            radiusKm: `${info.rKm.toLocaleString()} KM`,
+            massEarth: `${info.massEarth} M⊕`,
+            gravity: `${info.gravityG} G`,
+            temp: `${info.tempK} K`,
+            atmosphere: info.atmo,
+            rings: info.ringType,
+            period: `${Math.round(Math.pow(curLs / 100, 1.5) * 42)} DAYS`
+          },
+          children: []
+        };
+        planets.push(pNode);
+        nodes.push(pNode);
+        if (i === Math.min(2, pCount - 1)) anchorPlanetNode = pNode;
+        curLs += 190 + rng() * 260;
+      }
+
+      if (sysData.stationName && anchorPlanetNode) {
+        const stNode = {
+          id: 'station-main',
+          kind: 'STATION',
+          name: sysData.stationName,
+          hex: '#ffaa44',
+          radiusPx: 14,
+          distLs: anchorPlanetNode.distLs,
+          liveEntity: null,
+          parent: anchorPlanetNode,
+          meta: {
+            classification: 'CORIOLIS STARPORT',
+            economy: sysData.economy.toUpperCase(),
+            security: sysData.security.toUpperCase(),
+            pads: 'SMALL & MEDIUM (4 BAYS)',
+            services: 'MARKET • MISSIONS • OUTFITTING • SHIPYARD • CONTACTS',
+            orbitAlt: `LOW ORBIT AROUND ${anchorPlanetNode.name}`
+          }
+        };
+        anchorPlanetNode.children.push(stNode);
+        nodes.push(stNode);
+      }
+
+      const hubParent = anchorPlanetNode || starNode;
+      const bNode = {
+        id: 'nav-beacon',
+        kind: 'BEACON',
+        name: `${sysData.name} NAV BEACON`,
+        hex: '#cccccc',
+        radiusPx: 10,
+        distLs: hubParent.distLs,
+        liveEntity: null,
+        parent: hubParent,
+        meta: {
+          classification: 'SYSTEM NAVIGATION BEACON',
+          security: sysData.security.toUpperCase(),
+          notes: 'Jump to this system to scan local ships and bounties.'
+        }
+      };
+      hubParent.children.push(bNode);
+      nodes.push(bNode);
+    }
+
+    // Assign crisp schematic 2D coordinates (World space inside System Map canvas)
+    starNode.x = -380;
+    starNode.y = 0;
+
+    let cursorX = -215;
+    planets.forEach((p) => {
+      p.x = cursorX;
+      p.y = 0;
+      p.children.forEach((ch, ci) => {
+        ch.x = p.x;
+        ch.y = 88 + ci * 68;
+      });
+      cursorX += 148;
+    });
+
+    // Any children hanging directly off primary star (uninhabited systems)
+    starNode.children.forEach((ch, ci) => {
+      ch.x = starNode.x;
+      ch.y = 104 + ci * 68;
+    });
+
+    return { isLive, sysData, starInfo, starNode, planets, nodes };
+  }
+
+  /* =========================================================================
+     03. 2D SYSTEM MAP OVERLAY UI & INTERACTIVE CANVAS RENDERER
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'p6-style';
+  style.textContent = `
+    #p6-sysmap-btn, #p6-orbit-btn {
+      margin-top:6px;margin-left:6px;pointer-events:auto;display:inline-block;
+      background:rgba(255,113,0,0.14);color:#ffaa44;border:1px solid #ff7100;
+      padding:3px 9px;font-family:Consolas,monospace;font-size:10px;
+      letter-spacing:1.3px;cursor:pointer;text-shadow:0 0 6px #ff7100;
+    }
+    #p6-sysmap-btn:hover, #p6-orbit-btn:hover { background:rgba(255,113,0,0.34);box-shadow:0 0 10px #ff7100; }
+    #p6-orbit-btn.on { color:#38d9ff;border-color:#38d9ff;background:rgba(56,217,255,0.14);text-shadow:0 0 6px #38d9ff; }
+
+    #p6-sysmap-overlay {
+      position:fixed;inset:0;z-index:39;display:none;
+      background:radial-gradient(circle at 38% 50%, #0d131d 0%, #05070c 68%, #000 100%);
+      font-family:Consolas,'Courier New',monospace;color:#ffaa44;
+    }
+    #p6-sysmap-overlay.open { display:block; }
+    #p6-smap-canvas { position:absolute;inset:0;width:100%;height:100%;cursor:grab; }
+    #p6-smap-canvas:active { cursor:grabbing; }
+
+    #p6-smap-top {
+      position:absolute;top:14px;left:22px;right:22px;z-index:41;pointer-events:none;
+      display:flex;justify-content:space-between;align-items:center;
+    }
+    #p6-smap-top .t { font-size:18px;letter-spacing:4px;font-weight:bold;color:#ffbb55;text-shadow:0 0 12px #ff7100; }
+    #p6-smap-top .m {
+      font-size:11px;letter-spacing:1.4px;color:#38d9ff;
+      background:rgba(8,16,26,0.84);padding:6px 12px;border:1px solid rgba(56,217,255,0.45);
+    }
+
+    #p6-smap-insp {
+      position:absolute;right:22px;top:62px;width:330px;max-height:calc(100vh - 122px);
+      overflow-y:auto;z-index:41;background:rgba(18,8,2,0.90);border:1px solid #ff7100;
+      padding:15px 17px;box-shadow:0 0 28px rgba(0,0,0,0.75);
+    }
+    #p6-smap-insp h2 { margin:0 0 4px 0;font-size:18px;letter-spacing:2px;color:#ffbb55; }
+    .p6-sub {
+      font-size:11px;color:#38d9ff;letter-spacing:1.1px;padding-bottom:9px;
+      margin-bottom:10px;border-bottom:1px solid rgba(255,113,0,0.35);
+    }
+    .p6-stat {
+      display:flex;justify-content:space-between;gap:10px;font-size:11.5px;
+      padding:4px 0;border-bottom:1px dashed rgba(255,113,0,0.2);
+    }
+    .p6-stat span:first-child { opacity:0.8; }
+    .p6-stat span:last-child { color:#fff;font-weight:bold;text-align:right; }
+    .p6-btns { display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:13px; }
+    .p6-btn {
+      background:rgba(255,113,0,0.16);color:#ffbb55;border:1px solid #ff7100;
+      padding:8px 9px;font-family:inherit;font-size:11px;letter-spacing:1.2px;cursor:pointer;
+    }
+    .p6-btn:hover:not(:disabled) { background:rgba(255,113,0,0.38);box-shadow:0 0 10px #ff7100; }
+    .p6-btn:disabled { opacity:0.35;cursor:not-allowed; }
+    .p6-btn.pri { border-color:#38d9ff;color:#38d9ff;background:rgba(56,217,255,0.14); }
+    .p6-btn.pri:hover:not(:disabled) { background:rgba(56,217,255,0.34);box-shadow:0 0 10px #38d9ff; }
+    .p6-btn.full { grid-column:span 2; }
+
+    #p6-smap-bot {
+      position:absolute;bottom:14px;left:50%;transform:translateX(-50%);z-index:41;
+      pointer-events:none;font-size:11px;letter-spacing:1.2px;color:#ffaa44;
+      background:rgba(12,6,2,0.82);border:1px solid rgba(255,113,0,0.35);padding:5px 14px;
+      white-space:nowrap;
+    }
+  `;
+  document.head.appendChild(style);
+
+  // Add top-left HUD quick buttons next to GALAXY MAP [B]
+  const sysHeader = document.getElementById('sys-header');
+  const sysMapHudBtn = document.createElement('button');
+  sysMapHudBtn.id = 'p6-sysmap-btn';
+  sysMapHudBtn.textContent = '◈ SYSTEM MAP [\\]';
+  sysHeader?.appendChild(sysMapHudBtn);
+
+  const orbitHudBtn = document.createElement('button');
+  orbitHudBtn.id = 'p6-orbit-btn';
+  orbitHudBtn.className = 'on';
+  orbitHudBtn.textContent = 'ORBITS [=]: ON';
+  sysHeader?.appendChild(orbitHudBtn);
+
+  // Build System Map DOM overlay
+  const smapOverlay = document.createElement('div');
+  smapOverlay.id = 'p6-sysmap-overlay';
+  smapOverlay.innerHTML = `
+    <canvas id="p6-smap-canvas"></canvas>
+    <div id="p6-smap-top">
+      <div class="t" id="p6-smap-title">SYSTEM MAP // ERAVATE</div>
+      <div class="m" id="p6-smap-meta">ECONOMY: AGRICULTURE &nbsp;|&nbsp; SECURITY: HIGH</div>
+    </div>
+    <div id="p6-smap-insp">
+      <h2 id="p6-si-name">ERAVATE A</h2>
+      <div class="p6-sub" id="p6-si-sub">CLASS G MAIN SEQUENCE STAR</div>
+      <div id="p6-si-stats"></div>
+      <div class="p6-btns" id="p6-si-actions"></div>
+    </div>
+    <div id="p6-smap-bot">
+      CLICK BODY: INSPECT &nbsp;|&nbsp; LEFT-DRAG: PAN &nbsp;|&nbsp; SCROLL: ZOOM &nbsp;|&nbsp; [B]: GALAXY MAP &nbsp;|&nbsp; [\\ / F6]: CLOSE
+    </div>
+  `;
+  document.body.appendChild(smapOverlay);
+
+  const smapCanvas = document.getElementById('p6-smap-canvas');
+  const sctx = smapCanvas.getContext('2d');
+
+  const smap = {
+    isOpen: false,
+    model: null,
+    selected: null,
+    hovered: null,
+    panX: -80,
+    panY: 0,
+    zoom: 1.0,
+    dragging: false,
+    down: { x: 0, y: 0 },
+    last: { x: 0, y: 0 },
+    pulsePhase: 0
+  };
+
+  function resizeSysMap() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    smapCanvas.width = window.innerWidth * dpr;
+    smapCanvas.height = window.innerHeight * dpr;
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resizeSysMap();
+
+  function screenToMap(sx, sy) {
+    const cx = window.innerWidth * 0.42;
+    const cy = window.innerHeight * 0.46;
+    return {
+      x: (sx - cx - smap.panX) / smap.zoom,
+      y: (sy - cy - smap.panY) / smap.zoom
+    };
+  }
+
+  function mapToScreen(mx, my) {
+    const cx = window.innerWidth * 0.42;
+    const cy = window.innerHeight * 0.46;
+    return {
+      x: cx + smap.panX + mx * smap.zoom,
+      y: cy + smap.panY + my * smap.zoom
+    };
+  }
+
+  function findNodeAt(sx, sy) {
+    if (!smap.model) return null;
+    const pt = screenToMap(sx, sy);
+    let best = null, bestD = Infinity;
+    for (const n of smap.model.nodes) {
+      const d = Math.hypot(pt.x - n.x, pt.y - n.y);
+      const hitR = Math.max(22, n.radiusPx + 10);
+      if (d <= hitR && d < bestD) { bestD = d; best = n; }
+    }
+    return best;
+  }
+
+  function getNearestNodeToShip() {
+    if (!smap.model || !smap.model.isLive) return null;
+    let best = null, bestD = Infinity;
+    for (const n of smap.model.nodes) {
+      if (!n.liveEntity) continue;
+      const d = ship.pos.distTo(n.liveEntity.pos);
+      if (d < bestD) { bestD = d; best = n; }
+    }
+    return best;
+  }
+
+  function renderSysMapInspector() {
+    if (!smap.model || !smap.selected) return;
+    const m = smap.model;
+    const n = smap.selected;
+
+    document.getElementById('p6-smap-title').textContent =
+      `SYSTEM MAP // ${m.sysData.name}${m.isLive ? '' : ' (REMOTE CARTOGRAPHY)'}`;
+    document.getElementById('p6-smap-meta').textContent =
+      `CLASS ${m.sysData.starClass}  |  ECONOMY: ${m.sysData.economy.toUpperCase()}  |  SECURITY: ${m.sysData.security.toUpperCase()}`;
+
+    document.getElementById('p6-si-name').textContent = n.name;
+    document.getElementById('p6-si-sub').textContent = n.meta.classification || n.kind;
+
+    const statsEl = document.getElementById('p6-si-stats');
+    const rows = [];
+
+    if (m.isLive && n.liveEntity) {
+      const d = ship.pos.distTo(n.liveEntity.pos);
+      rows.push(['DIST FROM SHIP', fmtDist(d)]);
+      const scEst = d < 1e6 ? '< 0:15' : `${Math.max(12, Math.round(Math.sqrt(d / CONST.LS) * 5.2))} SEC (SC)`;
+      rows.push(['EST. TRANSIT', scEst]);
+    } else if (!m.isLive) {
+      const ly = distLy(E.getSystem().data, m.sysData);
+      rows.push(['DIST FROM CMDR', `${ly.toFixed(2)} LY`]);
+    }
+
+    const labelMap = {
+      scoopable: 'FUEL SCOOPABLE',
+      solarMass: 'SOLAR MASS',
+      radiusKm: 'RADIUS',
+      surfaceTemp: 'SURFACE TEMP',
+      exclusionKm: 'EXCLUSION ZONE',
+      distLs: 'SEMI-MAJOR AXIS',
+      massEarth: 'EARTH MASSES',
+      gravity: 'SURFACE GRAVITY',
+      temp: 'SURFACE TEMP',
+      atmosphere: 'ATMOSPHERE',
+      rings: 'PLANETARY RINGS',
+      period: 'ORBITAL PERIOD',
+      economy: 'ECONOMY',
+      security: 'SECURITY LEVEL',
+      pads: 'LANDING PADS',
+      services: 'STARPORT SERVICES',
+      orbitAlt: 'ORBITAL LOCATION',
+      bodies: 'CLUSTER DENSITY',
+      reserves: 'MINERAL RESERVES',
+      hazard: 'THREAT LEVEL',
+      notes: 'TELEMETRY'
+    };
+
+    Object.entries(n.meta).forEach(([k, v]) => {
+      if (k === 'classification') return;
+      rows.push([labelMap[k] || k.toUpperCase(), v]);
+    });
+
+    // Integrate Phase 3 missions & Phase 5 stored fleet badges into Station inspector
+    if (n.kind === 'STATION') {
+      if (P3?.cmdr?.missions) {
+        const mCount = P3.cmdr.missions.filter(ms => ms.destId === m.sysData.id).length;
+        if (mCount > 0) rows.push(['ACTIVE MISSIONS', `${mCount} TURN-IN READY`]);
+      }
+      if (P5 && P3?.cmdr?.fleet) {
+        const storedHere = P3.cmdr.fleet.filter(f => f.locationId === m.sysData.id && f.uid !== P3.cmdr.activeShipUid);
+        if (storedHere.length > 0) rows.push(['STORED SHIPS', `${storedHere.length} IN HANGAR`]);
+      }
+    }
+
+    statsEl.innerHTML = rows
+      .map(([k, v]) => `<div class="p6-stat"><span>${k}</span><span>${v}</span></div>`)
+      .join('');
+
+    const actEl = document.getElementById('p6-si-actions');
+    if (m.isLive) {
+      const isLocked = n.liveEntity && E.getTarget()?.id === n.liveEntity.id;
+      actEl.innerHTML = `
+        <button class="p6-btn pri full" id="p6-act-lock" ${!n.liveEntity ? 'disabled' : ''}>
+          ${isLocked ? '◈ TARGET LOCKED' : '◈ LOCK NAVIGATION TARGET'}
+        </button>
+        <button class="p6-btn" id="p6-act-reset">RESET VIEW</button>
+        <button class="p6-btn pri" id="p6-act-gmap">GALAXY MAP [B]</button>
+        <button class="p6-btn full" id="p6-act-close">RETURN TO COCKPIT [\\]</button>
+      `;
+      document.getElementById('p6-act-lock').onclick = () => {
+        if (!n.liveEntity) return;
+        E.setTarget(n.liveEntity);
+        audio.beep(880, 0.07, 0.16);
+        E.pushInfo(`SYSTEM MAP LOCK // ${n.name}`, 'cyan');
+        renderSysMapInspector();
+      };
+    } else {
+      actEl.innerHTML = `
+        <button class="p6-btn pri full" id="p6-act-plot">◈ PLOT ROUTE TO ${m.sysData.name}</button>
+        <button class="p6-btn" id="p6-act-reset">RESET VIEW</button>
+        <button class="p6-btn pri" id="p6-act-gmap">BACK TO GALAXY MAP</button>
+        <button class="p6-btn full" id="p6-act-close">RETURN TO COCKPIT [\\]</button>
+      `;
+      document.getElementById('p6-act-plot').onclick = () => {
+        gmap.cb.onPlot(m.sysData);
+        gmap.rebuildRoute();
+        gmap.refreshInsp();
+        closeSysMap();
+      };
+    }
+
+    document.getElementById('p6-act-reset').onclick = () => { smap.panX = -80; smap.panY = 0; smap.zoom = 1.0; audio.beep(680, 0.04, 0.1); };
+    document.getElementById('p6-act-gmap').onclick = () => { closeSysMap(); gmap.open(); };
+    document.getElementById('p6-act-close').onclick = () => closeSysMap();
+  }
+
+  function drawSysMap(dt) {
+    if (!smap.isOpen || !smap.model) return;
+    smap.pulsePhase += dt * 3.2;
+
+    const W = window.innerWidth, H = window.innerHeight;
+    const ctx = sctx;
+    ctx.clearRect(0, 0, W, H);
+
+    // 1. Subtle Blueprint Grid Background
+    const gridStep = 64 * smap.zoom;
+    const ox = ((window.innerWidth * 0.42 + smap.panX) % gridStep + gridStep) % gridStep;
+    const oy = ((window.innerHeight * 0.46 + smap.panY) % gridStep + gridStep) % gridStep;
+    ctx.strokeStyle = 'rgba(255, 113, 0, 0.06)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = ox; x < W; x += gridStep) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+    for (let y = oy; y < H; y += gridStep) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    ctx.stroke();
+
+    const m = smap.model;
+    const starPt = mapToScreen(m.starNode.x, m.starNode.y);
+    const lastPlanet = m.planets[m.planets.length - 1];
+    const endPt = lastPlanet ? mapToScreen(lastPlanet.x, lastPlanet.y) : starPt;
+
+    // 2. Main Horizontal Orbital Spine from Star through Planets
+    ctx.strokeStyle = 'rgba(255, 140, 40, 0.38)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(starPt.x, starPt.y);
+    ctx.lineTo(endPt.x, endPt.y);
+    ctx.stroke();
+
+    // 3. Vertical Orbital Branch Lines to Stations, Beacons & Asteroid Clusters
+    ctx.strokeStyle = 'rgba(56, 217, 255, 0.42)';
+    ctx.lineWidth = 1.5;
+    m.nodes.forEach(n => {
+      if (!n.children || !n.children.length) return;
+      const pPt = mapToScreen(n.x, n.y);
+      const lastChild = n.children[n.children.length - 1];
+      const cPt = mapToScreen(lastChild.x, lastChild.y);
+      ctx.beginPath();
+      ctx.moveTo(pPt.x, pPt.y + n.radiusPx * smap.zoom);
+      ctx.lineTo(cPt.x, cPt.y);
+      ctx.stroke();
+    });
+
+    const lockedTgt = m.isLive ? E.getTarget() : null;
+    const shipNode = getNearestNodeToShip();
+    const activeShipName = P5 ? P5.getActiveSpec().name : 'SIDEWINDER MK I';
+
+    // 4. Draw Every Celestial Body & Station Node
+    m.nodes.forEach(n => {
+      const pt = mapToScreen(n.x, n.y);
+      const r = n.radiusPx * smap.zoom;
+      const isSel = smap.selected === n;
+      const isHov = smap.hovered === n;
+      const isLocked = lockedTgt && !lockedTgt.isStarSystem && n.liveEntity && lockedTgt.id === n.liveEntity.id;
+
+      ctx.save();
+      if (n.kind === 'STAR') {
+        // Glowing Stellar Corona + Core
+        const grad = ctx.createRadialGradient(pt.x, pt.y, r * 0.25, pt.x, pt.y, r * 1.9);
+        grad.addColorStop(0, n.hex);
+        grad.addColorStop(0.55, n.hex + 'aa');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, r * 1.9, 0, Math.PI * 2); ctx.fill();
+
+        ctx.fillStyle = n.hex;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2); ctx.fill();
+      } else if (n.kind === 'PLANET') {
+        // Back half of rings
+        if (n.hasRings) {
+          ctx.strokeStyle = 'rgba(210, 185, 145, 0.72)';
+          ctx.lineWidth = Math.max(2, 4 * smap.zoom);
+          ctx.beginPath();
+          ctx.ellipse(pt.x, pt.y, r * 1.85, r * 0.52, -0.26, Math.PI, Math.PI * 2);
+          ctx.stroke();
+        }
+        // Shaded Planet Disc
+        const grad = ctx.createRadialGradient(pt.x - r * 0.35, pt.y - r * 0.3, r * 0.1, pt.x, pt.y, r);
+        grad.addColorStop(0, n.hex);
+        grad.addColorStop(1, '#10141c');
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.stroke();
+
+        // Front half of rings
+        if (n.hasRings) {
+          ctx.strokeStyle = 'rgba(225, 200, 158, 0.85)';
+          ctx.lineWidth = Math.max(2, 4 * smap.zoom);
+          ctx.beginPath();
+          ctx.ellipse(pt.x, pt.y, r * 1.85, r * 0.52, -0.26, 0, Math.PI);
+          ctx.stroke();
+        }
+      } else if (n.kind === 'STATION') {
+        // Iconic Coriolis Octagon Icon
+        ctx.fillStyle = 'rgba(30, 16, 4, 0.9)';
+        ctx.strokeStyle = '#ffaa44';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+          const px = pt.x + Math.cos(a) * r, py = pt.y + Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        // Mail-slot bar inside icon
+        ctx.fillStyle = '#38d9ff';
+        ctx.fillRect(pt.x - r * 0.45, pt.y - 2, r * 0.9, 4);
+
+        // Mission & Stored Ship indicator pips on Station
+        const hasMsn = P3?.cmdr?.missions?.some(ms => ms.destId === m.sysData.id);
+        const hasStored = P5 && P3?.cmdr?.fleet?.some(f => f.locationId === m.sysData.id && f.uid !== P3.cmdr.activeShipUid);
+        if (hasMsn) {
+          ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 10px Consolas,monospace'; ctx.textAlign = 'left';
+          ctx.fillText('★ MISSION', pt.x + r + 8, pt.y - 2);
+        }
+        if (hasStored) {
+          ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10px Consolas,monospace'; ctx.textAlign = 'left';
+          ctx.fillText('▲ STORED SHIP', pt.x + r + 8, pt.y + 11);
+        }
+      } else if (n.kind === 'BEACON') {
+        ctx.strokeStyle = '#dddddd'; ctx.fillStyle = 'rgba(40,48,58,0.85)'; ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(pt.x, pt.y - r); ctx.lineTo(pt.x + r, pt.y);
+        ctx.lineTo(pt.x, pt.y + r); ctx.lineTo(pt.x - r, pt.y);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      } else if (n.kind === 'BELT') {
+        ctx.fillStyle = '#b59a7a';
+        [[-7, -3, 4], [5, -4, 3.5], [1, 5, 4.5], [-6, 5, 3], [8, 4, 3]].forEach(([ox, oy, sr]) => {
+          ctx.beginPath();
+          ctx.arc(pt.x + ox * smap.zoom, pt.y + oy * smap.zoom, sr * smap.zoom, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+
+      // Selection / Hover / Active Target Brackets
+      if (isSel || isHov) {
+        const br = r + 10;
+        ctx.strokeStyle = isSel ? '#38d9ff' : 'rgba(255, 180, 90, 0.7)';
+        ctx.lineWidth = isSel ? 2 : 1.2;
+        ctx.strokeRect(pt.x - br, pt.y - br, br * 2, br * 2);
+      }
+      if (isLocked) {
+        const br = r + 15;
+        ctx.strokeStyle = '#ff9922'; ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, br, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      // Labels
+      ctx.textAlign = 'center';
+      ctx.font = (n.kind === 'STAR' || isSel) ? 'bold 11px Consolas,monospace' : '10px Consolas,monospace';
+      ctx.fillStyle = isSel ? '#ffffff' : (n.kind === 'STATION' ? '#ffbb55' : 'rgba(255, 185, 115, 0.88)');
+      const labelY = n.kind === 'STATION' || n.kind === 'BEACON' || n.kind === 'BELT'
+        ? pt.y + r + 14
+        : pt.y - r - 12;
+      ctx.fillText(n.name, pt.x, labelY);
+
+      if (n.kind === 'PLANET') {
+        ctx.font = '9px Consolas,monospace';
+        ctx.fillStyle = 'rgba(56, 217, 255, 0.78)';
+        ctx.fillText(`${n.distLs.toFixed(0)} LS`, pt.x, labelY - 12);
+      }
+
+      // Pulsing "YOU ARE HERE" Ship Chevron
+      if (shipNode === n) {
+        const pulse = Math.sin(smap.pulsePhase) * 3;
+        const sy = pt.y - r - (n.kind === 'PLANET' ? 40 : 28) + pulse;
+        ctx.fillStyle = '#38ff7a';
+        ctx.beginPath();
+        ctx.moveTo(pt.x, sy + 9);
+        ctx.lineTo(pt.x - 7, sy);
+        ctx.lineTo(pt.x + 7, sy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = 'bold 9px Consolas,monospace';
+        ctx.fillText(`YOU (${activeShipName})`, pt.x, sy - 5);
+      }
+
+      ctx.restore();
+    });
+  }
+
+  // Pointer Events (Patch 1.1 safe — never blocked by mousemove capture!)
+  smapCanvas.addEventListener('pointerdown', (e) => {
+    if (!smap.isOpen) return;
+    smap.dragging = true;
+    smap.down = { x: e.clientX, y: e.clientY };
+    smap.last = { x: e.clientX, y: e.clientY };
+    smapCanvas.setPointerCapture?.(e.pointerId);
+  });
+  smapCanvas.addEventListener('pointermove', (e) => {
+    if (!smap.isOpen) return;
+    if (smap.dragging) {
+      smap.panX += e.clientX - smap.last.x;
+      smap.panY += e.clientY - smap.last.y;
+      smap.last = { x: e.clientX, y: e.clientY };
+    } else {
+      smap.hovered = findNodeAt(e.clientX, e.clientY);
+    }
+  });
+  smapCanvas.addEventListener('pointerup', (e) => {
+    if (!smap.isOpen) return;
+    const moved = Math.hypot(e.clientX - smap.down.x, e.clientY - smap.down.y);
+    if (smap.dragging && moved < 6) {
+      const hit = findNodeAt(e.clientX, e.clientY);
+      if (hit) {
+        smap.selected = hit;
+        audio.beep(760, 0.04, 0.12);
+        renderSysMapInspector();
+      }
+    }
+    smap.dragging = false;
+  });
+  smapCanvas.addEventListener('wheel', (e) => {
+    if (!smap.isOpen) return;
+    e.preventDefault();
+    smap.zoom = clamp(smap.zoom * (e.deltaY > 0 ? 0.90 : 1.11), 0.55, 2.2);
+  }, { passive: false });
+
+  function openSysMap(remoteSysData = null) {
+    if (gmap.isOpen) gmap.close();
+    smap.model = buildSystemMapModel(remoteSysData);
+    // Pre-select station if present, else primary star
+    const stNode = smap.model.nodes.find(n => n.kind === 'STATION');
+    smap.selected = stNode || smap.model.starNode;
+    smap.panX = -80;
+    smap.panY = 0;
+    smap.zoom = 1.0;
+    smap.isOpen = true;
+    smapOverlay.classList.add('open');
+    resizeSysMap();
+    renderSysMapInspector();
+    audio.beep(720, 0.06, 0.14);
+    if (document.pointerLockElement && document.exitPointerLock) {
+      try { document.exitPointerLock(); } catch (_) {}
+    }
+  }
+
+  function closeSysMap() {
+    if (!smap.isOpen) return;
+    smap.isOpen = false;
+    smap.dragging = false;
+    smapOverlay.classList.remove('open');
+    audio.beep(520, 0.06, 0.12);
+  }
+
+  function toggleOrbitLines() {
+    orbitState.enabled = !orbitState.enabled;
+    orbitHudBtn.classList.toggle('on', orbitState.enabled);
+    orbitHudBtn.textContent = `ORBITS [=]: ${orbitState.enabled ? 'ON' : 'OFF'}`;
+    audio.beep(orbitState.enabled ? 820 : 480, 0.06, 0.14);
+    const note = !ship.supercruise && orbitState.enabled ? ' (ACTIVE IN SUPERCRUISE)' : '';
+    E.pushInfo(`ORBIT LINES ${orbitState.enabled ? 'ON' : 'OFF'}${note}`, orbitState.enabled ? 'cyan' : '');
+  }
+
+  /* =========================================================================
+     04. CROSS-INTEGRATION BUTTONS (HUD, 3D GALAXY MAP & STARPORT SERVICES)
+     ========================================================================= */
+  sysMapHudBtn.onclick = () => {
+    const ov = document.getElementById('overlay');
+    if (ov && !ov.classList.contains('hidden')) return;
+    if (smap.isOpen) closeSysMap(); else openSysMap(null);
+  };
+  orbitHudBtn.onclick = toggleOrbitLines;
+
+  // Add "SYSTEM MAP" scouting button inside 3D Galaxy Map Inspector
+  const gmapBtns = document.querySelector('#p2-gmap-insp .p2-btns');
+  if (gmapBtns) {
+    const scoutBtn = document.createElement('button');
+    scoutBtn.className = 'p2-btn pri full';
+    scoutBtn.id = 'p6-gmap-sysmap-btn';
+    scoutBtn.textContent = '◈ VIEW SYSTEM MAP';
+    const closeBtn = document.getElementById('p2-btn-close');
+    gmapBtns.insertBefore(scoutBtn, closeBtn || null);
+    scoutBtn.onclick = () => {
+      if (gmap.sel) openSysMap(gmap.sel);
+    };
+  }
+
+  // Add "SYSTEM MAP" shortcut inside Starport Services tab bar
+  const spTabs = document.querySelector('#p3-starport .p3-sp-tabs');
+  if (spTabs) {
+    const spSysBtn = document.createElement('button');
+    spSysBtn.className = 'p3-tab gmap';
+    spSysBtn.id = 'p6-sp-sysmap-btn';
+    spSysBtn.textContent = '◈ SYSTEM MAP [\\]';
+    const launchBtn = document.getElementById('p3-sp-launch');
+    spTabs.insertBefore(spSysBtn, launchBtn || null);
+    spSysBtn.onclick = () => openSysMap(null);
+  }
+
+  // Close System Map automatically if Pause overlay opens
+  const pauseOverlay = document.getElementById('overlay');
+  if (pauseOverlay) {
+    new MutationObserver(() => {
+      if (!pauseOverlay.classList.contains('hidden') && smap.isOpen) closeSysMap();
+    }).observe(pauseOverlay, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  /* =========================================================================
+     05. INPUT HANDLING, RENDER TICK & PUBLIC API
+     ========================================================================= */
+  const BLOCKED_IN_SYSMAP = new Set([
+    'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyR', 'KeyF', 'KeyQ', 'KeyE',
+    'KeyJ', 'KeyL', 'KeyZ', 'KeyV', 'KeyO', 'Tab', 'ShiftLeft', 'Space',
+    'ControlLeft', 'ControlRight', 'Digit1', 'Digit8', 'Digit9',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyI', 'KeyK'
+  ]);
+
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch) return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+    if (pauseOverlay && !pauseOverlay.classList.contains('hidden')) return;
+
+    // Open/Close 2D System Map (\ or F6)
+    if (e.code === 'Backslash' || e.code === 'F6') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      if (smap.isOpen) closeSysMap();
+      else openSysMap(gmap.isOpen && gmap.sel ? gmap.sel : null);
+      return;
+    }
+
+    // Toggle Supercruise Orbit Lines (=)
+    if (e.code === 'Equal') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!e.repeat) toggleOrbitLines();
+      return;
+    }
+
+    if (smap.isOpen) {
+      if (e.code === 'KeyB' || e.code === 'F5') {
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (!e.repeat) { closeSysMap(); gmap.open(); }
+        return;
+      }
+      if (e.code === 'Escape') {
+        e.preventDefault(); e.stopImmediatePropagation();
+        closeSysMap();
+        return;
+      }
+      if (BLOCKED_IN_SYSMAP.has(e.code)) {
+        e.preventDefault(); e.stopImmediatePropagation();
+      }
+    }
+  }, true);
+
+  window.addEventListener('resize', resizeSysMap);
+
+  // Subtle Supercruise HUD indicator for Orbit Lines
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (!s.supercruise || s.fsdState === 'WITCHSPACE' || gmap.isOpen || smap.isOpen) return;
+    const ctx = hud.ctx;
+    ctx.save();
+    ctx.fillStyle = orbitState.enabled ? 'rgba(56, 217, 255, 0.85)' : 'rgba(255, 113, 0, 0.45)';
+    ctx.font = '10px Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`ORBIT LINES: ${orbitState.enabled ? 'ACTIVE' : 'OFF'} [=]`, hud.w * 0.5, 24);
+    ctx.restore();
+  };
+
+  // Drive 2D System Map animation inside Phase 2's tick loop (plus own RAF when Galaxy Map is open)
+  let lastSmapT = performance.now();
+  function smapFrame(now) {
+    requestAnimationFrame(smapFrame);
+    if (!smap.isOpen) { lastSmapT = now; return; }
+    const dt = Math.min((now - lastSmapT) / 1000, 0.05);
+    lastSmapT = now;
+    drawSysMap(dt);
+  }
+  requestAnimationFrame(smapFrame);
+
+  // Update bottom hints bar
+  const hintBar = Array.from(document.body.children).find(
+    el => el.tagName === 'DIV' && el.textContent.includes('HARDPOINTS')
+  );
+  if (hintBar) {
+    hintBar.textContent =
+      'SPACE/CTRL: WEAPONS | .: MINING | O: SCOOP | /: PIRATE | 8/9: DOCK | B: GALAXY | \\: SYS MAP | =: ORBITS | J: FSD';
+  }
+
+  // Build orbit buffers for initial star system right away
+  rebuildOrbitLines(E.getSystem());
+
+  window.ELITE_PHASE6 = {
+    orbitState, smap,
+    openSysMap, closeSysMap, toggleOrbitLines, rebuildOrbitLines
+  };
+
+  E.pushInfo('PHASE 6 ONLINE // [\\] 2D SYSTEM MAP • [=] SUPERCRUISE ORBIT LINES', 'cyan');
+})();
+</script>
   
 </body>
 </html>
