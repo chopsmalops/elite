@@ -27353,6 +27353,991 @@
   E.pushInfo('SETTINGS & FULL CONTROLS ONLINE [F9] // BOTTOM HINTS HIDDEN BY DEFAULT', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+PHASE 15.1 (APPEND-ONLY): COCKPIT V3 POLISH & CROSS-PHASE BUGFIXES
+Improvements:
+- Upgraded low-poly 3D V-frame canopy (FOV-locked deep dash skirt, upper
+arch, glowing micro-LED switches, twin HOTAS silhouettes, zero textures)
+- Real 3D target orientation on left wireframe hologram (shows actual
+Coriolis/Orbis/Ocellus mail-slot & enemy ship facing!)
+- Dedicated low-poly wireframes for all 8 ships, 4 port types & SRV Buggy
+- Live Thermal Signature Waveform + live Docking Countdown Timer
+- Full Planetary Surface & SRV Dashboard Mode (POIs on 3D radar, integrated
+Wave Scanner, SRV Jump-Jet arc & 6-wheel wireframe)
+- Integrated Pirate Shields/Hull/Sub-Target bars & scaled Pad/Terrain Radar
+Bugfixes:
+- Fixes Phase 12 Settlement Services [ESC] surface-freeze bug
+- Fixes Phase 12 + [F11] invisible ship scale (0.0001) after leaving SRV
+- Fixes Phase 15 mid-Supercruise "0.00c" speed readout bug (adds Mm/s)
+- Fixes Phase 15 HUD collisions (Pirate box, Sub-Target, Pad/Terrain radar)
+- Restores Keyboard/Mouse & Pitch Invert status in the COMMS header
+- Auto-hides COMMS/INFO headers behind Settings [F9], Saves & Rebuy modals
+Paste directly after Phase 15, immediately before </body>.
+========================================================================= -->
+<script>
+(() => {
+'use strict';
+
+const E = window.ELITE_PHASE2;
+if (!E || typeof THREE === 'undefined') {
+console.warn('[ELITE COCKPIT V3] window.ELITE_PHASE2 not found.');
+return;
+}
+
+const P3 = window.ELITE_PHASE3 || null;
+const P4 = window.ELITE_PHASE4 || null;
+const P5 = window.ELITE_PHASE5 || null;
+const P6 = window.ELITE_PHASE6 || null;
+const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+const UI = window.ELITE_TRUE_UI || null;
+const P9 = window.ELITE_OUTFITTING_LIVERY || null;
+const PL = window.ELITE_PLANETARY || null;
+const SV = window.ELITE_SAVE_SYSTEM || null;
+const SET = window.ELITE_SETTINGS || null;
+const V2 = window.ELITE_COCKPIT_V2 || null;
+
+const { scene, camera, renderer, ship, hud, gmap } = E;
+const CONST = { C: 299792458, LS: 299792458, LOCAL_RADIUS: 50000, HORIZON_LOG_STEP: 20000 };
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const isDocked = () => (P61 ? P61.odock.status === 'DOCKED' : P3?.dock?.status === 'DOCKED');
+
+function fmtDist(m) {
+if (m < 1000) return `${Math.round(m)}m`;
+if (m < 1e6) return `${(m / 1000).toFixed(2)}km`;
+if (m < 0.1 * CONST.LS) return `${(m / 1e6).toFixed(2)}Mm`;
+return `${(m / CONST.LS).toFixed(1)}Ls`;
+}
+
+function fmtCompactSpeed(mps, inSC) {
+if (!inSC) return `${Math.round(mps)}`;
+if (mps < 1e5) return `${(mps / 1e3).toFixed(0)}k`;
+if (mps < 0.1 * CONST.C) return `${(mps / 1e6).toFixed(1)}M`;
+return `${(mps / CONST.C).toFixed(2)}c`;
+}
+
+function safeRelVec(aPos, bPos) {
+return { x: aPos.x - bPos.x, y: aPos.y - bPos.y, z: aPos.z - bPos.z };
+}
+
+/* =========================================================================
+1. CRITICAL CROSS-PHASE BUGFIXES (SETTLEMENT ESC FREEZE & 3RD-PERSON SCALE)
+========================================================================= */
+// Fix 1: Closing or minimizing Starport Services on a planet must unlock surface flight
+const spEl = document.getElementById('p3-starport');
+if (spEl && PL?.surf) {
+new MutationObserver(() => {
+if (!spEl.classList.contains('open') && PL.surf.servicesOpen) {
+PL.surf.servicesOpen = false;
+}
+}).observe(spEl, { attributes: true, attributeFilter: ['class'] });
+}
+
+// Fix 2: Restore 3rd-person [F11] ship mesh scale whenever exiting SRV back to ship
+let wasInSRV = false;
+function findThirdPersonShipMesh() {
+return scene.children.find(
+ch => ch.isGroup && ch.name === '' && ch.children.length === 4 && ch.children[0]?.geometry?.type === 'ConeGeometry'
+) || null;
+}
+
+// Track live docking countdown timer (starts at 10:00 whenever clearance is granted)
+const dockClock = { active: false, remaining: 600 };
+
+// Track control mode text from hidden Patch 1.1 badge so it displays in COMMS bar
+const p11BadgeEl = Array.from(document.getElementById('sys-header')?.children || []).find(
+el => el.textContent && el.textContent.includes('CONTROL:')
+);
+
+/* =========================================================================
+2. UPGRADED LOW-POLY 3D V-FRAME COCKPIT (FOV-LOCKED, ZERO TEXTURES)
+========================================================================= */
+function isThirdPersonActive() {
+return !!Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('CAM [F11]: 3RD'));
+}
+
+function buildEnhancedLowPolyCanopy() {
+let canopy = camera.getObjectByName('p5-dynamic-canopy');
+if (!canopy) {
+canopy = new THREE.Group();
+canopy.name = 'p5-dynamic-canopy';
+camera.add(canopy);
+}
+
+const ornament = canopy.getObjectByName('p9-cockpit-ornament');
+if (ornament) canopy.remove(ornament);
+
+while (canopy.children.length) {
+const c = canopy.children[0];
+canopy.remove(c);
+c.traverse(n => {
+if (n.geometry) n.geometry.dispose();
+if (n.material) (Array.isArray(n.material) ? n.material : [n.material]).forEach(m => m.dispose());
+});
+}
+
+const liv = P3?.cmdr?.livery;
+const trimHex = (P9 && liv)
+? ({ carbon: 0x1e232a, steel: 0x4b5666, olive: 0x2f3a2a, crimson: 0x4c191e, gold: 0x604a1e }[liv.cockpitTrim] || 0x1e232a)
+: 0x1e232a;
+const glowHex = (P9 && liv && liv.engineColor !== 'default')
+? (P9.FX_COLORS.find(c => c.id === liv.engineColor)?.eHex || 0xff7b14)
+: 0xff7b14;
+
+const mainMat = new THREE.MeshStandardMaterial({ color: trimHex, roughness: 0.68, metalness: 0.48, emissive: 0x090b0f, emissiveIntensity: 0.55, flatShading: true });
+const bevelMat = new THREE.MeshStandardMaterial({ color: 0x3b4350, roughness: 0.48, metalness: 0.68, emissive: 0x101318, emissiveIntensity: 0.45, flatShading: true });
+const recessMat = new THREE.MeshStandardMaterial({ color: 0x0d1016, roughness: 0.85, metalness: 0.30, flatShading: true });
+const latchMat = new THREE.MeshBasicMaterial({ color: 0x9aa6b5 });
+const glowMat = new THREE.MeshBasicMaterial({ color: glowHex, transparent: true, opacity: 0.58 });
+const cyanLed = new THREE.MeshBasicMaterial({ color: 0x38d9ff, transparent: true, opacity: 0.65 });
+
+const addBox = (mat, w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) => {
+const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+canopy.add(m);
+return m;
+};
+
+const addStrut = (pA, pB, width, depth, withDetails = false) => {
+const a = new THREE.Vector3(...pA), b = new THREE.Vector3(...pB);
+const mid = a.clone().add(b).multiplyScalar(0.5);
+const dir = b.clone().sub(a);
+const len = dir.length();
+const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+
+const sg = new THREE.Group();
+sg.position.copy(mid); sg.quaternion.copy(quat);
+sg.add(new THREE.Mesh(new THREE.BoxGeometry(width, len, depth), mainMat));
+
+const sideSign = pB[0] > 0 ? -1 : 1;
+const rail = new THREE.Mesh(new THREE.BoxGeometry(width * 0.34, len * 0.99, depth * 0.44), bevelMat);
+rail.position.set(sideSign * width * 0.38, 0, depth * 0.34);
+sg.add(rail);
+
+if (withDetails) {
+[0.06, 0.22, 0.36].forEach((f, idx) => {
+const tab = new THREE.Mesh(new THREE.BoxGeometry(width * 0.46, idx === 0 ? 0.048 : 0.022, 0.014), latchMat);
+tab.position.set(0, len * f, depth * 0.52);
+sg.add(tab);
+});
+// Subtle recessed vent slot near base of pillar
+const vent = new THREE.Mesh(new THREE.BoxGeometry(width * 0.32, 0.09, 0.012), recessMat);
+vent.position.set(0, -len * 0.22, depth * 0.51);
+sg.add(vent);
+}
+canopy.add(sg);
+};
+
+// 1. Primary Heavy Sloping V-Frame Canopy Struts + Upper Canopy Arch
+addStrut([-0.33, -0.44, -0.84], [-1.18, 0.74, -0.64], 0.080, 0.090, true);
+addStrut([ 0.33, -0.44, -0.84], [ 1.18, 0.74, -0.64], 0.080, 0.090, true);
+addStrut([-1.18, 0.74, -0.64], [ 1.18, 0.74, -0.64], 0.052, 0.068, false); // Overhead canopy cross-beam
+
+// Secondary outer wing mullions
+addStrut([-0.94, -0.44, -0.78], [-1.62, 0.28, -0.56], 0.044, 0.056, false);
+addStrut([ 0.94, -0.44, -0.78], [ 1.62, 0.28, -0.56], 0.044, 0.056, false);
+
+// 2. Deep Faceted Lower Dashboard (extends to y = -1.12 so wide FOV never shows bottom gap!)
+addBox(recessMat, 1.15, 0.72, 0.62, 0.00, -0.82, -0.84, 0.20, 0.00, 0.00);
+addBox(mainMat, 0.78, 0.08, 0.20, 0.00, -0.44, -0.88, 0.16, 0.00, 0.00);
+addBox(bevelMat, 0.74, 0.022,0.07, 0.00, -0.402,-0.85, 0.16, 0.00, 0.00);
+
+// Angled left & right console shoulders + deep side skirts
+addBox(mainMat, 0.92, 0.68, 0.48, -0.78, -0.79, -0.76, 0.18, 0.24, -0.05);
+addBox(mainMat, 0.92, 0.68, 0.48, 0.78, -0.79, -0.76, 0.18, -0.24, 0.05);
+addBox(bevelMat, 0.84, 0.024,0.06, -0.74, -0.43, -0.76, 0.18, 0.24, -0.05);
+addBox(bevelMat, 0.84, 0.024,0.06, 0.74, -0.43, -0.76, 0.18, -0.24, 0.05);
+
+// Low-poly glowing instrument micro-LED slits on console bevels
+addBox(glowMat, 0.48, 0.008, 0.015, 0.00, -0.455, -0.77, 0.18, 0, 0);
+addBox(glowMat, 0.16, 0.009, 0.014, -0.52, -0.465, -0.72, 0.18, 0.24, -0.05);
+addBox(cyanLed, 0.12, 0.009, 0.014, 0.52, -0.465, -0.72, 0.18, -0.24, 0.05);
+
+// Subtle HOTAS Flight Stick (right) & Throttle Quadrant (left) silhouettes in lower corners
+addBox(bevelMat, 0.045, 0.16, 0.05, 0.42, -0.54, -0.60, -0.18, 0, -0.08);
+addBox(mainMat, 0.11, 0.06, 0.09, -0.44, -0.56, -0.60, 0.22, 0, 0.05);
+
+if (ornament) {
+ornament.position.set(0.30, -0.38, -0.78);
+canopy.add(ornament);
+}
+
+// Never unhide canopy if currently in 3rd-person [F11] or driving SRV!
+if (isThirdPersonActive() || PL?.surf?.inSRV) canopy.visible = false;
+}
+
+if (V2) V2.buildLowPolyEliteCanopy = buildEnhancedLowPolyCanopy;
+buildEnhancedLowPolyCanopy();
+
+/* =========================================================================
+3. ALL 13 LOW-POLY 3D WIREFRAME MODELS (SHIPS, PORTS, PLANETS & SRV)
+========================================================================= */
+const WIRE = (() => {
+const ring = (r, segs, plane = 'xz', off = 0) => {
+const v = [], e = [];
+for (let i = 0; i < segs; i++) {
+const a = (i / segs) * Math.PI * 2, c = Math.cos(a) * r, s = Math.sin(a) * r;
+if (plane === 'xz') v.push([c, off, s]);
+else if (plane === 'xy') v.push([c, s, off]);
+else v.push([off, c, s]);
+e.push([i, (i + 1) % segs]);
+}
+return { v, e };
+};
+const box = (w, h, l, ox = 0, oy = 0, oz = 0) => {
+const hw = w / 2, hh = h / 2, hl = l / 2;
+return {
+v: [
+[ox-hw,oy-hh,oz-hl],[ox+hw,oy-hh,oz-hl],[ox+hw,oy+hh,oz-hl],[ox-hw,oy+hh,oz-hl],
+[ox-hw,oy-hh,oz+hl],[ox+hw,oy-hh,oz+hl],[ox+hw,oy+hh,oz+hl],[ox-hw,oy+hh,oz+hl]
+],
+e: [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]
+};
+};
+const merge = (...parts) => {
+const v = [], e = [];
+parts.forEach(p => {
+const off = v.length;
+p.v.forEach(pt => v.push(pt));
+p.e.forEach(([a, b]) => e.push([a + off, b + off]));
+});
+return { v, e };
+};
+const wedge = (w, h, l, tailFin = false) => {
+const v = [
+[0, 0, -l], [-w, -h * 0.25, l * 0.72], [w, -h * 0.25, l * 0.72],
+[0, h, l * 0.15], [-w * 0.45, h * 0.45, l * 0.85], [w * 0.45, h * 0.45, l * 0.85],
+[-w * 0.48, -h * 0.55, l * 0.82], [w * 0.48, -h * 0.55, l * 0.82]
+];
+const e = [[0,1],[0,2],[0,3],[1,4],[2,5],[4,5],[3,4],[3,5],[0,6],[0,7],[1,6],[2,7],[6,7],[4,6],[5,7]];
+if (tailFin) { v.push([0, h * 1.45, l * 0.82]); e.push([3, 8], [8, 4], [8, 5]); }
+return { v, e };
+};
+
+return {
+sidewinder: wedge(0.88, 0.30, 0.85, false),
+eagle: wedge(1.05, 0.30, 1.15, true),
+viper3: wedge(0.76, 0.28, 1.18, false),
+cobra3: wedge(1.18, 0.26, 0.84, false),
+python: wedge(0.96, 0.34, 1.24, false),
+hauler: merge(box(0.85, 0.55, 1.35, 0, 0, 0.1), { v: [[0,0,-1.05],[-0.42,0,-0.57],[0.42,0,-0.57]], e: [[0,1],[0,2]] }),
+type6: merge(box(1.02, 0.66, 1.48, 0, 0, 0.08), box(0.55, 0.40, 0.36, 0, 0.04, -0.82)),
+aspx: merge(ring(0.92, 6, 'xz', 0.20), ring(0.92, 6, 'xz', -0.20), { v: [[0,0.2,-0.92],[0,-0.2,-0.92],[0.8,0.2,0.45],[0.8,-0.2,0.45],[-0.8,0.2,0.45],[-0.8,-0.2,0.45]], e: [[0,1],[2,3],[4,5]] }),
+srv: merge(box(0.88, 0.36, 1.32, 0, 0.12, 0), box(0.58, 0.28, 0.62, 0, 0.42, -0.18), box(0.22, 0.24, 0.28, -0.58, -0.08, -0.45), box(0.22, 0.24, 0.28, 0.58, -0.08, -0.45), box(0.22, 0.24, 0.28, -0.58, -0.08, 0.45), box(0.22, 0.24, 0.28, 0.58, -0.08, 0.45)),
+coriolis: {
+v: [[0,0.95,0],[0,-0.95,0],[0.95,0,0],[-0.95,0,0],[0,0,0.95],[0,0,-0.95],[-0.34,-0.14,0.98],[0.34,-0.14,0.98],[0.34,0.14,0.98],[-0.34,0.14,0.98]],
+e: [[0,2],[0,3],[0,4],[0,5],[1,2],[1,3],[1,4],[1,5],[2,4],[4,3],[3,5],[5,2],[6,7],[7,8],[8,9],[9,6]]
+},
+ocellus: merge(ring(0.60,12,'xz',0.35), ring(0.60,12,'xy',0.35), ring(0.60,12,'yz',0), ring(0.32,8,'xy',-0.45), ring(0.42,8,'xy',-0.88), { v:[[0.32,0,-0.45],[0.42,0,-0.88],[-0.32,0,-0.45],[-0.42,0,-0.88],[0,0.32,-0.45],[0,0.42,-0.88],[0,-0.32,-0.45],[0,-0.42,-0.88]], e:[[0,1],[2,3],[4,5],[6,7]] }),
+orbis: merge(ring(0.92,16,'xy',0), ring(0.30,8,'xy',0.55), ring(0.24,8,'xy',-0.75), { v:[[0,-0.92,0],[0,0.92,0],[-0.92,0,0],[0.92,0,0],[0,0,0.65],[0,0,-0.85]], e:[[0,1],[2,3],[4,5]] }),
+outpost: merge(box(0.58,0.58,1.10,0,0,0), box(1.85,0.08,0.42,0,0.22,-0.12), box(1.85,0.08,0.42,0,-0.22,-0.12)),
+planet: merge(ring(0.75,14,'xz',0), ring(0.75,14,'xy',0), ring(0.75,14,'yz',0)),
+ringPlanet: merge(ring(0.72,14,'xz',0), ring(0.72,14,'xy',0), ring(0.72,14,'yz',0), ring(1.18,18,'xz',0))
+};
+})();
+
+const _tmpV = new THREE.Vector3();
+function drawWireframeQuat(ctx, model, cx, cy, scale, quat, color, lineW = 1.15) {
+const proj = model.v.map(([x, y, z]) => {
+_tmpV.set(x, y, z).applyQuaternion(quat);
+const persp = 3.8 / (3.8 - _tmpV.z * 0.42);
+return [cx + _tmpV.x * scale * persp, cy - _tmpV.y * scale * persp];
+});
+ctx.save();
+ctx.strokeStyle = color;
+ctx.lineWidth = lineW;
+ctx.beginPath();
+for (let i = 0; i < model.e.length; i++) {
+const [a, b] = model.e[i];
+ctx.moveTo(proj[a][0], proj[a][1]);
+ctx.lineTo(proj[b][0], proj[b][1]);
+}
+ctx.stroke();
+ctx.restore();
+}
+
+/* =========================================================================
+4. UPGRADED COCKPIT V3 DIEGETIC HUD RENDERER
+========================================================================= */
+let holoTime = 0, lastT = performance.now();
+const _relQ = new THREE.Quaternion();
+const _ownQ = new THREE.Quaternion();
+
+function drawCockpitV3(ctx, s, sys, target, jumpSys, cam, stick, savedPadM, savedLandM) {
+const now = performance.now();
+const dt = Math.min((now - lastT) / 1000, 0.05);
+lastT = now;
+holoTime += dt;
+
+const W = hud.w, H = hud.h, cx = W * 0.5, cy = H * 0.5;
+const uiScale = clamp(W / 1260, 0.62, 1.12);
+const onSurface = !!PL?.surf?.active;
+const inSRV = !!PL?.surf?.inSRV;
+
+ctx.save();
+ctx.translate(-s.gOffset.x * 235, s.gOffset.y * 235);
+
+// -----------------------------------------------------------------------
+// A. OPEN WINDSHIELD (Target Bracket, Jump Star, Subtle Reticle, Bars)
+// -----------------------------------------------------------------------
+if (!onSurface && target && !target.isStarSystem && target.pos) {
+const rel = safeRelVec(target.pos, s.pos);
+const d = Math.hypot(rel.x, rel.y, rel.z);
+const p = new THREE.Vector3(rel.x, rel.y, rel.z);
+if (d > CONST.LOCAL_RADIUS) {
+p.multiplyScalar((CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP) / d);
+}
+const v = p.project(cam);
+if (v.z <= 1) {
+const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H, sz = 20;
+if (sx > -40 && sx < W + 40 && sy > -40 && sy < H + 40) {
+ctx.strokeStyle = target._p4Pirate ? '#ff3b3b' : '#ff942e';
+ctx.lineWidth = 1.5; ctx.beginPath();
+ctx.moveTo(sx - sz, sy - sz + 7); ctx.lineTo(sx - sz, sy - sz); ctx.lineTo(sx - sz + 7, sy - sz);
+ctx.moveTo(sx + sz - 7, sy - sz); ctx.lineTo(sx + sz, sy - sz); ctx.lineTo(sx + sz, sy - sz + 7);
+ctx.moveTo(sx - sz, sy + sz - 7); ctx.lineTo(sx - sz, sy + sz); ctx.lineTo(sx - sz + 7, sy + sz);
+ctx.moveTo(sx + sz - 7, sy + sz); ctx.lineTo(sx + sz, sy + sz); ctx.lineTo(sx + sz, sy + sz - 7);
+ctx.stroke();
+ctx.fillStyle = target._p4Pirate ? '#ff6666' : '#ffaa44';
+ctx.font = '10.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(target.name, sx, sy - sz - 7);
+ctx.fillText(fmtDist(d), sx, sy + sz + 14);
+}
+}
+}
+
+if (!onSurface && jumpSys && jumpSys.id !== sys.data.id) {
+const dir = s.jumpDir(sys.data, jumpSys);
+const v = dir.clone().multiplyScalar(200000).project(cam);
+if (v.z <= 1) {
+const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+if (sx > -50 && sx < W + 50 && sy > -50 && sy < H + 50) {
+ctx.save(); ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+ctx.beginPath(); ctx.arc(sx, sy, 22, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(`◈ ${jumpSys.name}`, sx, sy - 27);
+ctx.restore();
+}
+}
+}
+
+// Minimal center boresight dot & virtual stick
+ctx.fillStyle = inSRV ? '#38ff7a' : 'rgba(255, 175, 70, 0.9)';
+ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+if (!inSRV) {
+const mx = (stick?.x || 0) * 52, my = (stick?.y || 0) * 52;
+if (Math.hypot(mx, my) > 3) {
+ctx.strokeStyle = 'rgba(255, 170, 68, 0.85)'; ctx.lineWidth = 1.4;
+ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + mx, cy + my); ctx.stroke();
+ctx.beginPath(); ctx.arc(cx + mx, cy + my, 2.8, 0, Math.PI * 2); ctx.fill();
+}
+}
+
+if (s.fsdState === 'CHARGING_SC' || s.fsdState === 'CHARGING_JUMP' || s.fsdState === 'ALIGN_WAIT') {
+ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 105, cy + 52, 210, 8);
+ctx.fillStyle = '#38d9ff'; ctx.fillRect(cx - 104, cy + 53, 208 * s.fsdCharge, 6);
+}
+if (s.scooping) {
+const maxFuel = P5 ? P5.getActiveSpec().fuelCap : 2.0;
+ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(`FUEL SCOOPING ${(s.scoopRate * 1000).toFixed(0)} KG/S`, cx, cy - 68);
+ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 100, cy - 60, 200, 9);
+ctx.fillRect(cx - 99, cy - 59, 198 * clamp(s.fuel / maxFuel, 0, 1), 7);
+}
+
+// -----------------------------------------------------------------------
+// B. DIEGETIC BOTTOM DASHBOARD CONSOLE (SCALED AROUND BOTTOM CENTER)
+// -----------------------------------------------------------------------
+const baseY = H - 102 * uiScale;
+ctx.save();
+ctx.translate(cx, baseY);
+ctx.scale(uiScale, uiScale);
+
+const radX = 148, radY = 56;
+const dockObj = P61 ? P61.odock : P3?.dock;
+
+// 1. BLUE DOCKING CLEARANCE BANNER WITH LIVE COUNTDOWN TIMER (matches screenshot!)
+if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.pad) {
+const mm = Math.floor(dockClock.remaining / 60);
+const ss = String(Math.floor(dockClock.remaining % 60)).padStart(2, '0');
+ctx.save();
+ctx.fillStyle = 'rgba(20, 68, 132, 0.58)';
+ctx.fillRect(-124, -112, 248, 30);
+ctx.strokeStyle = '#5ac0ff'; ctx.lineWidth = 1.6;
+ctx.beginPath(); ctx.moveTo(-124, -112); ctx.lineTo(124, -112); ctx.moveTo(-124, -82); ctx.lineTo(124, -82); ctx.stroke();
+ctx.fillStyle = '#dff4ff'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText('PROCEED TO LANDING PAD', 0, -98);
+ctx.fillStyle = '#8ce0ff'; ctx.font = 'bold 11px Consolas, monospace';
+ctx.fillText(`${dockObj.pad.label} - ${mm}:${ss}`, 0, -86);
+ctx.restore();
+}
+
+// 2. CENTER 3D ELLIPTICAL RADAR / PAD ALIGNMENT / TERRAIN FLATNESS HOLOGRAM
+if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.inBay && savedPadM) {
+// Perfectly scaled Station Pad Alignment Hologram inside center radar ellipse
+const m = savedPadM;
+ctx.fillStyle = 'rgba(6, 12, 18, 0.90)';
+ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+const okCol = (m.centered && m.aligned && m.gearOk) ? '#38ff7a' : '#38d9ff';
+ctx.strokeStyle = okCol; ctx.lineWidth = 2.0;
+ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+ctx.strokeStyle = 'rgba(56, 217, 255, 0.35)'; ctx.lineWidth = 1;
+ctx.beginPath(); ctx.moveTo(-116, 0); ctx.lineTo(116, 0); ctx.moveTo(0, -46); ctx.lineTo(0, 46); ctx.stroke();
+ctx.strokeStyle = m.centered ? '#38ff7a' : '#ffaa44'; ctx.lineWidth = 1.8;
+ctx.beginPath(); ctx.ellipse(0, 0, 34, 18, 0, 0, Math.PI * 2); ctx.stroke();
+
+const px = clamp(m.dx / 120, -1, 1) * 108;
+const py = -clamp(m.dz / 120, -1, 1) * 44;
+const altPx = clamp((m.dy - 16) / 140, 0, 1) * 42;
+ctx.strokeStyle = okCol; ctx.lineWidth = 1.6;
+ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - altPx); ctx.stroke();
+ctx.fillStyle = okCol;
+ctx.beginPath(); ctx.moveTo(px, py - altPx - 8); ctx.lineTo(px - 8, py - altPx + 6); ctx.lineTo(px + 8, py - altPx + 6); ctx.closePath(); ctx.fill();
+
+let cue = 'DESCEND GENTLY [F] TO TOUCHDOWN';
+let cueCol = '#38ff7a';
+if (!m.gearOk) { cue = 'DEPLOY LANDING GEAR [L]'; cueCol = '#ff3b3b'; }
+else if (m.fwdDot < 0.25) { cue = 'TURN 180° TO FACE BLAST SHIELD'; cueCol = '#ff3b3b'; }
+else if (!m.aligned) { cue = 'LEVEL SHIP WITH PAD [Q/E/ARROWS]'; cueCol = '#ffaa44'; }
+else if (Math.abs(m.dx) >= 44) { cue = m.dx > 0 ? 'STRAFE LEFT [A]' : 'STRAFE RIGHT [D]'; cueCol = '#ffaa44'; }
+else if (Math.abs(m.dz) >= 50) { cue = m.dz > 0 ? 'REVERSE [S]' : 'FORWARD [W]'; cueCol = '#ffaa44'; }
+else if (!m.speedOk) { cue = 'REDUCE SPEED [X]'; cueCol = '#ff3b3b'; }
+ctx.fillStyle = cueCol; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(`${cue} • ALT ${Math.max(0, Math.round(m.dy - 16))}M`, 0, radY + 18);
+
+} else if (onSurface && !inSRV && !PL.surf.landed && savedLandM) {
+// Perfectly scaled Planetary Surface Flatness Hologram
+const m = savedLandM;
+ctx.fillStyle = 'rgba(6, 12, 18, 0.90)';
+ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+const col = (m.flatOk && m.gearOk) ? '#38ff7a' : '#ffaa44';
+ctx.strokeStyle = col; ctx.lineWidth = 2.0;
+ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+ctx.strokeStyle = m.flatOk ? 'rgba(56,255,122,0.5)' : 'rgba(255,60,60,0.55)'; ctx.lineWidth = 1.2;
+for (let r = -3; r <= 3; r++) {
+ctx.beginPath(); ctx.moveTo(-98, r * 12); ctx.lineTo(98, r * 12 + (1 - m.norm.y) * 40); ctx.stroke();
+}
+const cue = !m.gearOk ? 'DEPLOY LANDING GEAR [L]' : (!m.flatOk ? 'MOVE TO FLAT GROUND OR [9] AUTO-LAND' : 'DESCEND [F] TO TOUCHDOWN');
+ctx.fillStyle = !m.gearOk ? '#ff3b3b' : '#38ff7a';
+ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(`${m.onPad ? 'PAD ALIGNED' : cue} • ALT ${Math.round(m.alt)}M`, 0, radY + 18);
+
+} else {
+// Standard 3D Sensor Disc (Space Contacts OR Planetary Surface POIs!)
+const rg = ctx.createRadialGradient(0, 0, 8, 0, 0, radX);
+rg.addColorStop(0, inSRV ? 'rgba(56, 217, 255, 0.20)' : 'rgba(255, 108, 0, 0.24)');
+rg.addColorStop(0.75, inSRV ? 'rgba(56, 217, 255, 0.08)' : 'rgba(255, 92, 0, 0.10)');
+rg.addColorStop(1, 'rgba(0,0,0,0.02)');
+ctx.fillStyle = rg;
+ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+
+[0.34, 0.67, 1.0].forEach((sc, idx) => {
+ctx.strokeStyle = inSRV
+? (idx === 2 ? 'rgba(56, 217, 255, 0.85)' : 'rgba(56, 217, 255, 0.35)')
+: (idx === 2 ? 'rgba(255, 130, 20, 0.85)' : 'rgba(255, 113, 0, 0.40)');
+ctx.lineWidth = idx === 2 ? 2.0 : 1.0;
+ctx.beginPath(); ctx.ellipse(0, 0, radX * sc, radY * sc, 0, 0, Math.PI * 2); ctx.stroke();
+});
+
+ctx.strokeStyle = inSRV ? 'rgba(56,255,122,0.5)' : 'rgba(255,155,50,0.55)'; ctx.lineWidth = 1.2;
+ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-radX * 0.42, -radY * 0.90); ctx.moveTo(0, 0); ctx.lineTo(radX * 0.42, -radY * 0.90); ctx.stroke();
+
+ctx.fillStyle = '#ffdd55';
+ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(-4.5, 3); ctx.lineTo(4.5, 3); ctx.closePath(); ctx.fill();
+
+if (onSurface && PL?.surf) {
+// LIVE PLANETARY SURFACE RADAR (POIs + Shards + Parked Ship!)
+const sf = PL.surf;
+const ox = inSRV ? sf.srvPos.x : sf.shipPos.x;
+const oz = inSRV ? sf.srvPos.z : sf.shipPos.z;
+const yaw = inSRV ? sf.srvYaw : new THREE.Euler().setFromQuaternion(sf.shipQuat, 'YXZ').y;
+const cyw = Math.cos(-yaw), syw = Math.sin(-yaw);
+const sRange = inSRV ? 650 : 1200;
+
+const plotSurfBlip = (wx, wz, col, sz = 3.5) => {
+const dx = wx - ox, dz = wz - oz;
+if (Math.hypot(dx, dz) > sRange) return;
+const lx = dx * cyw - dz * syw;
+const lz = dx * syw + dz * cyw;
+const px = (lx / sRange) * radX, py = (lz / sRange) * radY;
+ctx.fillStyle = col;
+ctx.fillRect(px - sz, py - sz, sz * 2, sz * 2);
+};
+
+if (sf.profile?.isInhabited) plotSurfBlip(0, 0, '#38d9ff', 5.5);
+if (inSRV) plotSurfBlip(sf.shipPos.x, sf.shipPos.z, '#38ff7a', 5.0);
+for (const p of sf.pois) { if (!p.done) plotSurfBlip(p.x, p.z, p.color, 3.8); }
+for (const sh of sf.srvShards) plotSurfBlip(sh.pos.x, sh.pos.z, '#ffffff', 2.2);
+} else {
+// SPACE 3D RADAR CONTACTS
+const invQ = s.quat.clone().invert();
+const rRange = hud.range || 6000;
+for (const e of sys.entities) {
+if (!e.radarVisible || !e.pos) continue;
+const rel = safeRelVec(e.pos, s.pos);
+if (Math.hypot(rel.x, rel.y, rel.z) > rRange) continue;
+const loc = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(invQ);
+const px = (loc.x / rRange) * radX;
+const py = (loc.z / rRange) * radY;
+const stalk = clamp((loc.y / rRange) * 76, -54, 54);
+const by = py - stalk;
+const isLk = target && !target.isStarSystem && target.id === e.id;
+
+ctx.strokeStyle = e.radarColor || '#ffaa33';
+ctx.fillStyle = e.radarColor || '#ffaa33';
+ctx.lineWidth = isLk ? 1.8 : 1.1;
+ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, by); ctx.stroke();
+ctx.fillRect(px - 2, py - 1, 4, 2);
+const bSz = e.type === 'STATION' ? 5 : 3.5;
+ctx.fillRect(px - bSz, by - bSz, bSz * 2, bSz * 2);
+if (isLk) { ctx.strokeStyle = '#ffffff'; ctx.strokeRect(px - bSz - 3, by - bSz - 3, (bSz + 3) * 2, (bSz + 3) * 2); }
+}
+}
+}
+
+// 3. LEFT HEAT ARC + THERMAL SIGNATURE WAVEFORM & RIGHT SPEED / JET ARC
+const arcRx = radX + 18, arcRy = radY + 14;
+// Left Heat Arc
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.30)'; ctx.lineWidth = 6;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.66, Math.PI * 1.24); ctx.stroke();
+const heatRatio = clamp(s.heat / 100, 0, 1);
+const hStart = Math.PI * 1.24 - heatRatio * (Math.PI * 0.58);
+ctx.strokeStyle = s.heat > 80 ? '#ff2e2e' : (s.silentRunning ? '#38d9ff' : '#ff7b00');
+ctx.lineWidth = 6;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, hStart, Math.PI * 1.24); ctx.stroke();
+
+// Live Thermal Signature Waveform next to Heat % (flattens in Silent Running!)
+const sigAmp = s.silentRunning ? 0.8 : clamp((s.heat - 18) / 70, 0.15, 1.3) * (s.boostTimer > 0 ? 1.6 : 1.0);
+ctx.strokeStyle = s.silentRunning ? '#38d9ff' : (s.heat > 80 ? '#ff3b3b' : '#ff8c28');
+ctx.lineWidth = 1.25;
+ctx.beginPath();
+for (let i = 0; i <= 14; i++) {
+const wx = -radX - 18 + i * 2.1;
+const wy = -radY - 16 + Math.sin(holoTime * 14 + i * 1.9) * Math.sin((i / 14) * Math.PI) * 5.2 * sigAmp;
+if (i === 0) ctx.moveTo(wx, wy); else ctx.lineTo(wx, wy);
+}
+ctx.stroke();
+
+ctx.fillStyle = s.heat > 80 ? '#ff2e2e' : '#ffaa44';
+ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+ctx.fillText(`${Math.round(s.heat)}%`, -radX + 16, -radY - 12);
+
+// Right Speed / Throttle Arc (or SRV Jump-Jet Fuel Arc in Buggy!)
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.30)'; ctx.lineWidth = 6;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.24, Math.PI * 0.34); ctx.stroke();
+
+if (inSRV) {
+const jetR = clamp((PL.surf.srvJetFuel || 0) / 100, 0, 1);
+ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 6;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.34 - jetR * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+ctx.fillText(`${Math.round(Math.abs(PL.surf.srvSpeed || 0))}m/s`, radX - 24, -radY - 12);
+} else {
+ctx.strokeStyle = s.inBlueZone ? '#38d9ff' : 'rgba(56, 217, 255, 0.55)'; ctx.lineWidth = 7;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.03, Math.PI * 0.13); ctx.stroke();
+
+const spd = s.vel.length();
+const spdRatio = clamp(spd / Math.max(1, s.currentMaxSpeed), 0, 1);
+ctx.strokeStyle = s.boostTimer > 0 ? '#38d9ff' : '#ff8c1a'; ctx.lineWidth = 5;
+ctx.beginPath(); ctx.ellipse(0, 0, arcRx - 6, arcRy - 4, 0, Math.PI * 0.34 - spdRatio * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+
+const thrAng = Math.PI * 0.34 - clamp(Math.max(0, s.throttle), 0, 1) * Math.PI * 0.58;
+ctx.fillStyle = '#ffdd66';
+ctx.beginPath(); ctx.arc(Math.cos(thrAng) * (arcRx + 7), Math.sin(thrAng) * (arcRy + 6), 3.2, 0, Math.PI * 2); ctx.fill();
+
+ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+ctx.fillText(fmtCompactSpeed(spd, s.supercruise), radX - 24, -radY - 12);
+}
+
+// 4. SPHERICAL NAV COMPASS (TUCKED LEFT OF HEAT ARC)
+const compX = -182, compY = -44, compR = 19;
+ctx.strokeStyle = 'rgba(255, 130, 30, 0.85)'; ctx.lineWidth = 1.5;
+ctx.beginPath(); ctx.arc(compX, compY, compR, 0, Math.PI * 2); ctx.stroke();
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.35)'; ctx.lineWidth = 1;
+ctx.beginPath(); ctx.moveTo(compX - compR, compY); ctx.lineTo(compX + compR, compY); ctx.moveTo(compX, compY - compR); ctx.lineTo(compX, compY + compR); ctx.stroke();
+
+const invShipQ = s.quat.clone().invert();
+let compDir = null;
+if (inSRV && PL?.surf) {
+const dx = PL.surf.shipPos.x - PL.surf.srvPos.x;
+const dy = PL.surf.shipPos.y - PL.surf.srvPos.y;
+const dz = PL.surf.shipPos.z - PL.surf.srvPos.z;
+compDir = new THREE.Vector3(dx, dy, dz).normalize().applyQuaternion(invShipQ);
+} else {
+const navTgt = target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, systemData: jumpSys } : null);
+if (navTgt) {
+compDir = navTgt.isStarSystem
+? s.jumpDir(sys.data, navTgt.systemData).clone().applyQuaternion(invShipQ)
+: new THREE.Vector3(navTgt.pos.x - s.pos.x, navTgt.pos.y - s.pos.y, navTgt.pos.z - s.pos.z).normalize().applyQuaternion(invShipQ);
+}
+}
+if (compDir) {
+ctx.fillStyle = inSRV ? '#38ff7a' : '#38d9ff';
+ctx.strokeStyle = inSRV ? '#38ff7a' : '#38d9ff';
+ctx.lineWidth = 1.8;
+ctx.beginPath();
+ctx.arc(compX + clamp(compDir.x, -1, 1) * (compR - 3), compY + clamp(-compDir.y, -1, 1) * (compR - 3), 3.6, 0, Math.PI * 2);
+if (compDir.z < 0) ctx.fill(); else ctx.stroke();
+}
+
+// 5. LEFT 3D WIREFRAME TARGET HOLOGRAM (LIVE REAL ORIENTATION RELATIVE TO SHIP!)
+const thX = -275, thY = 4;
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.26)'; ctx.lineWidth = 1.1;
+ctx.beginPath(); ctx.ellipse(thX, thY + 32, 48, 12, 0, 0, Math.PI * 2); ctx.stroke();
+
+if (onSurface && PL?.surf) {
+// Show planet/settlement or parked ship hologram on surface
+_relQ.setFromEuler(new THREE.Euler(0.42, holoTime * 0.55, 0, 'YXZ'));
+const m = inSRV ? (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder) : WIRE.planet;
+drawWireframeQuat(ctx, m, thX, thY, 32, _relQ, inSRV ? '#38ff7a' : '#38d9ff', 1.15);
+} else if (target && !target.isStarSystem) {
+let wire = WIRE.eagle;
+if (target.type === 'STATION') {
+const pt = target.portType || sys.data?.portType || 'CORIOLIS';
+wire = pt === 'OCELLUS' ? WIRE.ocellus : (pt === 'ORBIS' ? WIRE.orbis : (pt === 'OUTPOST' ? WIRE.outpost : WIRE.coriolis));
+} else if (target.type === 'PLANET' || target.type === 'MOON' || target.type === 'STAR') {
+wire = (target.mesh?.children?.length > 1) ? WIRE.ringPlanet : WIRE.planet;
+}
+// Project true 3D relative orientation if target has a mesh (mail-slot faces where it really faces!)
+if (target.mesh?.quaternion && (target.type === 'STATION' || target.type === 'SHIP')) {
+_relQ.copy(invShipQ).multiply(target.mesh.quaternion).normalize();
+} else {
+_relQ.setFromEuler(new THREE.Euler(0.38, holoTime * 0.55, 0, 'YXZ'));
+}
+drawWireframeQuat(ctx, wire, thX, thY, 34, _relQ, target._p4Pirate ? '#ff4433' : '#ff8c28', 1.15);
+} else if (target?.isStarSystem) {
+_relQ.setFromEuler(new THREE.Euler(0.35, holoTime * 0.65, 0, 'YXZ'));
+drawWireframeQuat(ctx, WIRE.planet, thX, thY, 28, _relQ, '#38d9ff', 1.15);
+}
+
+// 6. FAR BOTTOM-LEFT ANGLED TARGET READOUT (WITH INTEGRATED PIRATE SHIELDS/HULL/SUB-TARGET!)
+ctx.save();
+ctx.translate(-565, -26);
+ctx.rotate(-0.072);
+ctx.textAlign = 'left';
+
+if (onSurface && PL?.surf) {
+const sf = PL.surf;
+const title = inSRV ? 'PARKED VESSEL' : (sf.profile?.isInhabited ? sf.profile.settlementName : sf.profile.biome.name);
+const distVal = inSRV ? `${Math.round(Math.hypot(sf.shipPos.x - sf.srvPos.x, sf.shipPos.z - sf.srvPos.z))}m` : `${sf.profile.gravityG}G`;
+ctx.fillStyle = 'rgba(56, 217, 255, 0.18)'; ctx.fillRect(0, 0, 222, 19);
+ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.6;
+ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(222, 19); ctx.stroke();
+ctx.fillStyle = '#8ce8ff'; ctx.font = 'bold 11px Consolas, monospace';
+ctx.fillText(title.slice(0, 18), 6, 13);
+ctx.textAlign = 'right'; ctx.fillText(distVal, 218, 13);
+ctx.textAlign = 'left'; ctx.fillStyle = '#ffbb55'; ctx.font = 'bold 11.5px Consolas, monospace';
+ctx.fillText(sf.body?.name || 'SURFACE', 6, 36);
+ctx.fillStyle = '#38ff7a'; ctx.font = '10px Consolas, monospace';
+ctx.fillText(inSRV ? '[8] BOARD • [9] RECALL SHIP' : '[8] SRV • [9] AUTO-LAND/ORBIT', 6, 54);
+} else if (!target) {
+ctx.fillStyle = 'rgba(255, 113, 0, 0.16)'; ctx.fillRect(0, 0, 214, 18);
+ctx.strokeStyle = '#ff7100'; ctx.lineWidth = 1.4;
+ctx.beginPath(); ctx.moveTo(0, 18); ctx.lineTo(214, 18); ctx.stroke();
+ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 11.5px Consolas, monospace';
+ctx.fillText('NO TARGET LOCKED', 6, 13);
+ctx.font = '10px Consolas, monospace'; ctx.fillStyle = 'rgba(255, 145, 55, 0.75)';
+ctx.fillText('[T] LOCK AHEAD • [1] NAV', 6, 34);
+} else {
+const isStar = !!target.isStarSystem;
+const distStr = isStar
+? `${Math.hypot(target.systemData.coords.x - sys.data.coords.x, target.systemData.coords.y - sys.data.coords.y, target.systemData.coords.z - sys.data.coords.z).toFixed(1)} LY`
+: fmtDist(Math.hypot(target.pos.x - s.pos.x, target.pos.y - s.pos.y, target.pos.z - s.pos.z));
+const headerTxt = isStar ? `CLASS ${target.systemData.starClass} STAR` : (target.portType ? `${target.portType} STARPORT` : target.type);
+const isPirate = !!target._p4Pirate;
+
+ctx.fillStyle = isPirate ? 'rgba(255, 40, 40, 0.28)' : 'rgba(255, 113, 0, 0.22)';
+ctx.fillRect(0, 0, 222, 19);
+ctx.strokeStyle = isPirate ? '#ff3b3b' : '#ff7b00'; ctx.lineWidth = 1.8;
+ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(222, 19); ctx.stroke();
+
+ctx.fillStyle = isPirate ? '#ff6666' : '#ffbb55';
+ctx.font = 'bold 11.5px Consolas, monospace';
+ctx.fillText(headerTxt.slice(0, 18), 6, 13);
+ctx.textAlign = 'right'; ctx.fillText(distStr, 218, 13);
+
+ctx.textAlign = 'left';
+ctx.fillStyle = '#ff9c3b'; ctx.font = 'bold 11.5px Consolas, monospace';
+ctx.fillText(target.name.slice(0, 23), 6, 35);
+
+if (isPirate) {
+const p = target._p4Pirate;
+// Clean integrated Shield & Hull bars + Sub-Target status (replaces colliding Phase 4/7 boxes!)
+ctx.fillStyle = 'rgba(56,217,255,0.22)'; ctx.fillRect(6, 42, 210, 5);
+ctx.fillStyle = '#38d9ff'; ctx.fillRect(6, 42, 210 * clamp(p.shields / p.maxShields, 0, 1), 5);
+ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(6, 50, 210, 5);
+ctx.fillStyle = '#ff7100'; ctx.fillRect(6, 50, 210 * clamp(p.hull / p.maxHull, 0, 1), 5);
+
+ctx.fillStyle = '#ff4444'; ctx.font = 'bold 10px Consolas, monospace';
+ctx.fillText(`WANTED // ${p.bounty.toLocaleString()} CR`, 6, 68);
+const subKey = UI?.state?.selectedSubKey;
+if (target._eduiSub && subKey) {
+const hp = Math.round(target._eduiSub[subKey]);
+ctx.fillStyle = hp <= 0 ? '#ff3b3b' : '#38d9ff';
+ctx.fillText(`SUB: ${subKey.toUpperCase()} ${hp <= 0 ? 'OFFLINE' : hp + '%'}`, 6, 82);
+}
+} else {
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.45)'; ctx.lineWidth = 1;
+ctx.beginPath(); ctx.moveTo(0, 54); ctx.lineTo(222, 54); ctx.stroke();
+const facTxt = isStar
+? (target.systemData.allegiance || target.systemData.economy || 'SYSTEM').toUpperCase()
+: (sys.data.allegiance || sys.data.economy || 'INDEPENDENT').toUpperCase();
+ctx.fillStyle = 'rgba(255, 165, 75, 0.88)'; ctx.font = '10.5px Consolas, monospace';
+ctx.fillText(`◈ ${sys.name}`, 6, 69);
+ctx.fillText(facTxt.slice(0, 26), 6, 84);
+}
+}
+ctx.restore();
+
+// 7. RIGHT 3D OWN-SHIP (OR 6-WHEEL SRV) WIREFRAME + 3 SHIELD RINGS + HULL ARC
+const shX = 278, shY = -2;
+for (let i = 0; i < 3; i++) {
+const on = inSRV ? true : (s.shieldsOnline && s.shields > i * 33);
+ctx.strokeStyle = on ? (inSRV ? '#38ff7a' : (i === 2 ? '#55d8ff' : '#2aa8ff')) : 'rgba(56, 217, 255, 0.14)';
+ctx.lineWidth = on ? 2.1 : 1.1;
+ctx.beginPath(); ctx.ellipse(shX, shY, 44 + i * 11, 22 + i * 6.5, 0.08, 0, Math.PI * 2); ctx.stroke();
+}
+
+const ownModel = inSRV ? WIRE.srv : (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder);
+_ownQ.setFromEuler(new THREE.Euler(0.46, -0.58 + Math.sin(holoTime * 0.42) * 0.12, 0, 'YXZ'));
+drawWireframeQuat(ctx, ownModel, shX, shY + 2, 34, _ownQ, inSRV ? '#38ff7a' : '#ff8c28', 1.25);
+
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.28)'; ctx.lineWidth = 5;
+ctx.beginPath(); ctx.ellipse(shX, shY, 74, 46, 0.08, Math.PI * 0.18, Math.PI * 0.78); ctx.stroke();
+const hullRatio = clamp(s.hull / 100, 0, 1);
+ctx.strokeStyle = s.hull < 30 ? '#ff2e2e' : '#ff8414'; ctx.lineWidth = 5;
+ctx.beginPath(); ctx.ellipse(shX, shY, 74, 46, 0.08, Math.PI * 0.78 - hullRatio * Math.PI * 0.60, Math.PI * 0.78); ctx.stroke();
+ctx.fillStyle = s.hull < 30 ? '#ff3b3b' : '#ffaa44';
+ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'right';
+ctx.fillText(`${Math.round(s.hull)}%`, shX - 24, shY + 54);
+
+// 8. SEGMENTED POWER DISTRIBUTOR (SYS / ENG / WEP + RST)
+ctx.save();
+ctx.translate(388, -28); ctx.rotate(0.065);
+[{ k: 'sys', l: 'SYS' }, { k: 'eng', l: 'ENG' }, { k: 'wep', l: 'WEP' }].forEach((c, idx) => {
+const bx = idx * 32, segs = 12, filled = Math.round((s.cap[c.k] / 100) * segs);
+for (let i = 0; i < segs; i++) {
+ctx.fillStyle = i < filled ? '#ff8a18' : 'rgba(255, 113, 0, 0.16)';
+ctx.fillRect(bx, 44 - i * 4.2, 20, 2.7);
+}
+const pv = s.pips[c.k];
+for (let p = 0; p < 4; p++) {
+ctx.fillStyle = pv >= p + 1 ? '#ffcc55' : (pv >= p + 0.5 ? '#ff8811' : 'rgba(255, 113, 0, 0.22)');
+ctx.fillRect(bx + p * 5.2, 52, 4, 4);
+}
+ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText(c.l, bx + 10, 68);
+});
+ctx.strokeStyle = 'rgba(255, 113, 0, 0.45)'; ctx.lineWidth = 1; ctx.strokeRect(30, 72, 24, 12);
+ctx.fillStyle = 'rgba(255, 170, 68, 0.85)'; ctx.font = '8.5px Consolas, monospace'; ctx.textAlign = 'center';
+ctx.fillText('RST', 42, 81);
+ctx.restore();
+
+// 9. FAR BOTTOM-RIGHT FUEL + BURN RATE + INDICATOR LAMPS
+ctx.save();
+ctx.translate(495, -20); ctx.rotate(0.085);
+const maxFuel = P5 ? P5.getActiveSpec().fuelCap : 2.0;
+const fuelPct = clamp(s.fuel / maxFuel, 0, 1);
+const burnRate = (inSRV ? 0.14 : (s.supercruise ? 0.68 : 0.28 + Math.abs(s.throttle) * 0.22)).toFixed(2);
+
+ctx.fillStyle = fuelPct < 0.22 ? '#ff3b3b' : '#ffaa44';
+ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'left';
+ctx.fillText('FUEL', 0, 0);
+ctx.textAlign = 'right'; ctx.fillText(`${burnRate}/h`, 112, 0);
+ctx.fillStyle = '#ff9922'; ctx.fillRect(0, 5, 112, 2.2);
+
+const fSegs = 12, fFilled = Math.round(fuelPct * fSegs);
+for (let i = 0; i < fSegs; i++) {
+ctx.fillStyle = i < fFilled ? (fuelPct < 0.22 ? '#ff3b3b' : (s.scooping ? '#38d9ff' : '#ff8414')) : 'rgba(255, 113, 0, 0.18)';
+ctx.fillRect(i * 9.4, 10, 7.6, 5.5);
+}
+
+const lamps = inSRV
+? [
+{ l: 'SRV LIGHTS', on: !!PL.surf.srvLights, c: '#38ff7a' },
+{ l: 'CARGO SCOOP', on: !!PL.surf.srvScoop, c: '#4cc3ff' },
+{ l: 'JUMP JETS', on: (PL.surf.srvJetFuel || 0) > 15, c: '#4cc3ff' }
+]
+: [
+{ l: 'MASS LOCKED', on: s.massLocked, c: '#4cc3ff' },
+{ l: 'LANDING GEAR', on: s.landingGear, c: '#4cc3ff' },
+{ l: 'CARGO SCOOP', on: !!(P4?.combat?.cargoScoop), c: '#4cc3ff' }
+];
+if (!inSRV && s.silentRunning) lamps.push({ l: 'SILENT RUN', on: true, c: '#ff2e2e' });
+
+lamps.forEach((b, i) => {
+const ly = 24 + i * 14;
+ctx.fillStyle = b.on ? b.c : 'rgba(255, 113, 0, 0.16)'; ctx.fillRect(0, ly, 9, 9);
+ctx.strokeStyle = b.on ? b.c : 'rgba(255, 113, 0, 0.45)'; ctx.lineWidth = 1; ctx.strokeRect(0, ly, 9, 9);
+ctx.fillStyle = b.on ? b.c : 'rgba(255, 150, 60, 0.62)';
+ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'left';
+ctx.fillText(b.l, 14, ly + 8);
+});
+ctx.restore();
+
+ctx.restore(); // End bottom console transform
+ctx.restore(); // End G-force sway
+}
+
+/* =========================================================================
+5. CLEAN HUD REPLACEMENT WRAPPER (ZERO COLLISIONS WITH PHASES 3–15)
+========================================================================= */
+const HAS_P15 = !!V2;
+const prevHudRender = hud.render.bind(hud);
+
+hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+if (s.fsdState === 'WITCHSPACE' || gmap?.isOpen || P6?.smap?.isOpen || isDocked() || PL?.surf?.servicesOpen) {
+return prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+}
+
+// Temporarily borrow Pad & Surface landing metrics so we draw them perfectly scaled inside our radar
+const savedPadM = P61?.odock?.padMetrics || null;
+const savedLandM = PL?.surf?.landingMetrics || null;
+if (P61?.odock) P61.odock.padMetrics = null;
+if (PL?.surf) PL.surf.landingMetrics = null;
+
+const ctx = hud.ctx;
+const W = hud.w, H = hud.h, cx = W * 0.5;
+const oSave = ctx.save, oRestore = ctx.restore, oFill = ctx.fill, oStroke = ctx.stroke;
+const oFR = ctx.fillRect, oSR = ctx.strokeRect, oFT = ctx.fillText;
+
+let depth = 0, mutingP15 = false, sawScoop = false, v3Drawn = false;
+
+const isCollidingPirateBox = (x, y) => (
+(Math.abs(x - (cx - 385)) < 2 && Math.abs(y - (H - 196)) < 2) ||
+(Math.abs(x - (cx - 377)) < 2 && (Math.abs(y - (H - 177)) < 2 || Math.abs(y - (H - 167)) < 2))
+);
+const isCollidingPirateText = (txt, x, y) => (
+typeof txt === 'string' &&
+Math.abs(x - (cx - 377)) < 2 &&
+((Math.abs(y - (H - 183)) < 2 && txt.startsWith('WANTED')) ||
+(Math.abs(y - (H - 203)) < 2 && txt.startsWith('SUB:')))
+);
+
+ctx.save = function () { depth++; return oSave.call(this); };
+ctx.fill = function (...a) { if (!mutingP15) return oFill.apply(this, a); };
+ctx.stroke = function (...a) { if (!mutingP15) return oStroke.apply(this, a); };
+ctx.fillRect = function (x, y, w, h) {
+if (mutingP15 || isCollidingPirateBox(x, y)) return;
+return oFR.call(this, x, y, w, h);
+};
+ctx.strokeRect = function (x, y, w, h) {
+if (mutingP15 || isCollidingPirateBox(x, y)) return;
+return oSR.call(this, x, y, w, h);
+};
+ctx.fillText = function (txt, x, y, mw) {
+if (mutingP15) {
+if (txt === 'CARGO SCOOP') sawScoop = true;
+return;
+}
+if (isCollidingPirateText(txt, x, y)) return;
+return oFT.call(this, txt, x, y, mw);
+};
+ctx.restore = function () {
+depth = Math.max(0, depth - 1);
+oRestore.call(this);
+if (HAS_P15 && depth === 0 && !v3Drawn) {
+if (!mutingP15) {
+// Phase 2 just closed -> Phase 15 is about to run drawEliteCockpitHUD; mute it!
+mutingP15 = true;
+} else if (sawScoop) {
+// Phase 15's drawEliteCockpitHUD just closed -> draw V3 HUD cleanly!
+mutingP15 = false;
+v3Drawn = true;
+ctx.save = oSave; ctx.restore = oRestore; ctx.fill = oFill; ctx.stroke = oStroke;
+ctx.fillRect = oFR; ctx.strokeRect = oSR; ctx.fillText = oFT;
+drawCockpitV3(ctx, s, sys, target, jumpSys, cam, stick, savedPadM, savedLandM);
+// Re-arm only the tiny pirate-box collision filter for Phases 4 & 7
+ctx.fillRect = (x, y, w, h) => isCollidingPirateBox(x, y) ? undefined : oFR.call(ctx, x, y, w, h);
+ctx.strokeRect = (x, y, w, h) => isCollidingPirateBox(x, y) ? undefined : oSR.call(ctx, x, y, w, h);
+ctx.fillText = (t, x, y, mw) => isCollidingPirateText(t, x, y) ? undefined : oFT.call(ctx, t, x, y, mw);
+}
+}
+};
+
+try {
+prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+} finally {
+ctx.save = oSave; ctx.restore = oRestore; ctx.fill = oFill; ctx.stroke = oStroke;
+ctx.fillRect = oFR; ctx.strokeRect = oSR; ctx.fillText = oFT;
+if (P61?.odock) P61.odock.padMetrics = savedPadM;
+if (PL?.surf) PL.surf.landingMetrics = savedLandM;
+if (!v3Drawn) drawCockpitV3(ctx, s, sys, target, jumpSys, cam, stick, savedPadM, savedLandM);
+}
+};
+
+/* =========================================================================
+6. FOV-LOCKED CANOPY SCALE, MODAL VISIBILITY & LIVE TIMERS
+========================================================================= */
+const prevRender = renderer.render.bind(renderer);
+renderer.render = function (s, c) {
+if (s === scene && c === camera) {
+const canopy = camera.getObjectByName('p5-dynamic-canopy');
+if (canopy && canopy.visible) {
+// Compensate gently for Boost/Supercruise FOV kicks so dash stays anchored to bottom edge
+const fovScale = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) / Math.tan(THREE.MathUtils.degToRad(34));
+canopy.scale.setScalar(fovScale);
+}
+}
+return prevRender(s, c);
+};
+
+let tickAccum = 0;
+E.addTickHook((dt) => {
+// 1. Live Docking Clearance Countdown Timer
+const dockObj = P61 ? P61.odock : P3?.dock;
+if (dockObj?.status === 'CLEARED') {
+if (!dockClock.active) { dockClock.active = true; dockClock.remaining = 600; }
+else dockClock.remaining = Math.max(0, dockClock.remaining - dt);
+} else {
+dockClock.active = false;
+}
+
+// 2. Fix Phase 12 + [F11] invisible 3rd-person ship scale when leaving SRV
+const inSRVNow = !!PL?.surf?.inSRV;
+if (wasInSRV && !inSRVNow) {
+const m3p = findThirdPersonShipMesh();
+if (m3p) {
+const sc = ({ sidewinder: 1, eagle: 1.05, hauler: 1.05, viper3: 1.1, cobra3: 1.25, type6: 1.35, aspx: 1.45, python: 1.65 })[P5?.getActiveSpec?.().id] || 1;
+m3p.scale.setScalar(sc);
+}
+}
+wasInSRV = inSRVNow;
+
+// 3. Hide COMMS/INFO glass headers cleanly behind Settings, Saves, Rebuy & Pause modals
+tickAccum += dt;
+if (tickAccum < 0.25) return;
+tickAccum = 0;
+
+const commsBox = document.getElementById('p15-comms-box');
+const infoHdr = document.getElementById('p15-info-hdr');
+const sysLbl = document.getElementById('p15-comms-sys');
+const modalOpen = !!(
+SET?.cfg?.open ||
+document.getElementById('sv-modal')?.classList.contains('open') ||
+document.getElementById('p4-rebuy')?.classList.contains('open') ||
+!document.getElementById('overlay')?.classList.contains('hidden') ||
+isDocked() || gmap?.isOpen || P6?.smap?.isOpen || PL?.surf?.servicesOpen ||
+ship.fsdState === 'WITCHSPACE'
+);
+
+if (commsBox) commsBox.style.display = modalOpen ? 'none' : 'block';
+if (infoHdr) infoHdr.style.display = modalOpen ? 'none' : 'block';
+
+// Restore Keyboard/Mouse mode & Pitch Invert readout inside top-left COMMS bar
+if (sysLbl && !modalOpen) {
+const sys = E.getSystem();
+const ctrlTag = p11BadgeEl?.textContent.includes('RELATIVE MOUSE') ? 'MOUSE' : 'KB';
+const invTag = p11BadgeEl?.textContent.includes('INVERTED') ? ' INV' : '';
+const locTag = PL?.surf?.active ? (PL.surf.inSRV ? 'SRV' : 'SURFACE') : (ship.supercruise ? 'SC' : (ship.flightAssist ? 'FA-ON' : 'FA-OFF'));
+sysLbl.textContent = `${sys.name} // ${locTag} • ${ctrlTag}${invTag}`;
+}
+});
+
+window.ELITE_COCKPIT_V3 = { buildEnhancedLowPolyCanopy, WIRE, dockClock };
+E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE RADAR ONLINE', 'cyan');
+})();
+</script>
   
 </body>
 </html>
