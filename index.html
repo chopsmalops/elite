@@ -12761,6 +12761,696 @@
   E.pushInfo('VISUAL OVERHAUL ONLINE // CORIOLIS ARMOR, PLANET ATMOSPHERES & STAR SHADERS', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PATCH 6.3 (APPEND-ONLY): UI & FLIGHT QoL OVERHAUL
+     - Zero-overlap unified HUD layout + telemetry bar
+     - Off-screen target chevron & Supercruise 6-7s Approach Assistant [-]
+     - Live Route & Mission HUD tracker
+     - HUD Matrix Color Themes [F8], Quick Controls Drawer [F9] & Clean HUD [F10]
+     Requires ELITE_PHASE2 (auto-integrates PHASE3, 4, 5, 6, 6.1, 6.2).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE UI QoL] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3 = window.ELITE_PHASE3 || null;
+  const P4 = window.ELITE_PHASE4 || null;
+  const P5 = window.ELITE_PHASE5 || null;
+  const P6 = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+
+  const { ship, audio, galaxy, hud, gmap } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const fmtCr = (n) => `${Math.round(n).toLocaleString()} CR`;
+  const CONST_LS = 299792458;
+
+  function fmtDist(m) {
+    if (m < 1000) return `${Math.round(m)} m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(1)} km`;
+    if (m < 0.1 * CONST_LS) return `${(m / 1e6).toFixed(2)} Mm`;
+    return `${(m / CONST_LS).toFixed(1)} Ls`;
+  }
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+
+  /* =========================================================================
+     01. HUD COLOR MATRIX THEMES (PERSISTED) & GLOBAL UI POLISH CSS
+     ========================================================================= */
+  const THEME_KEY = 'elite_core_hud_theme_v1';
+  const THEMES = [
+    { id: 'amber',   name: 'AMBER',   amber: '#ff7100', bright: '#ffaa44', canvasFilter: 'none' },
+    { id: 'cyan',    name: 'CYAN',    amber: '#22b8ff', bright: '#80e5ff', canvasFilter: 'hue-rotate(172deg) saturate(1.15)' },
+    { id: 'emerald', name: 'EMERALD', amber: '#28d86b', bright: '#7dffae', canvasFilter: 'hue-rotate(96deg) saturate(1.08)' },
+    { id: 'crimson', name: 'CRIMSON', amber: '#ff2e3b', bright: '#ff8a8a', canvasFilter: 'hue-rotate(-24deg) saturate(1.28)' }
+  ];
+
+  const qol = {
+    themeIdx: Math.max(0, THEMES.findIndex(t => t.id === localStorage.getItem(THEME_KEY))),
+    scAssist: false,
+    scAssistEngaged: false,
+    drawerOpen: false,
+    cleanHud: false
+  };
+
+  const style = document.createElement('style');
+  style.id = 'qol-style';
+  style.textContent = `
+    /* Sleek thin scrollbars across all Starport, Nav & Galaxy Map lists */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: rgba(0,0,0,0.45); }
+    ::-webkit-scrollbar-thumb { background: rgba(255,113,0,0.52); border-radius: 2px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--amber-bright, #ffaa44); }
+
+    /* Unified Zero-Overlap Left HUD Column */
+    #sys-header {
+      top: 12px !important; left: 18px !important;
+      background: rgba(8, 10, 16, 0.56);
+      border-left: 2px solid var(--amber, #ff7100);
+      padding: 6px 12px 7px 10px;
+      backdrop-filter: blur(4px);
+    }
+
+    #qol-left-stack {
+      position: fixed; top: 82px; left: 18px; z-index: 22;
+      display: flex; flex-direction: column; gap: 6px; align-items: flex-start;
+      max-width: 540px; pointer-events: none;
+      font-family: Consolas, 'Courier New', monospace;
+    }
+    #qol-left-stack > * { pointer-events: auto; }
+
+    #qol-telemetry {
+      display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+      background: rgba(8, 12, 18, 0.78);
+      border: 1px solid rgba(255, 113, 0, 0.42);
+      padding: 4px 10px; font-size: 11px; letter-spacing: 1px;
+      color: var(--amber-bright, #ffaa44);
+      backdrop-filter: blur(4px);
+    }
+    #qol-telemetry .sep { opacity: 0.35; }
+    #qol-telemetry .val { color: #fff; font-weight: bold; }
+    #qol-telemetry .bounty { color: #38ff7a; font-weight: bold; }
+
+    #qol-toolbar {
+      display: flex; gap: 5px; flex-wrap: wrap; align-items: center;
+    }
+    #qol-toolbar button {
+      margin: 0 !important;
+      background: rgba(12, 16, 24, 0.84) !important;
+      color: var(--amber-bright, #ffaa44) !important;
+      border: 1px solid rgba(255, 113, 0, 0.52) !important;
+      padding: 4px 8px !important; font-family: Consolas, monospace !important;
+      font-size: 10px !important; letter-spacing: 1.1px !important;
+      cursor: pointer; text-shadow: none !important;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    #qol-toolbar button:hover {
+      background: rgba(255, 113, 0, 0.28) !important;
+      border-color: var(--amber-bright, #ffaa44) !important; color: #fff !important;
+    }
+    #qol-toolbar button.qol-on {
+      color: #38d9ff !important; border-color: #38d9ff !important;
+      background: rgba(12, 32, 46, 0.88) !important;
+    }
+
+    /* Pull Patch 6.1 Dock Bar & Phase 4 Combat Pills cleanly into the stack */
+    #qol-left-stack #p61-dock-bar,
+    #qol-left-stack #p4-combat-pills {
+      position: static !important; top: auto !important; left: auto !important;
+      margin: 0 !important;
+    }
+    #qol-left-stack #p61-dock-bar:empty,
+    #qol-left-stack #p4-combat-pills:empty { display: none; }
+
+    /* Right-Edge Active Route & Mission Tracker */
+    #qol-tracker {
+      position: fixed; top: 180px; right: 20px; width: 262px; z-index: 18;
+      display: none; flex-direction: column; gap: 6px;
+      font-family: Consolas, 'Courier New', monospace;
+    }
+    #qol-tracker.show { display: flex; }
+    .qol-card {
+      background: rgba(8, 12, 18, 0.80);
+      border: 1px solid rgba(56, 217, 255, 0.42);
+      border-right: 3px solid #38d9ff;
+      padding: 7px 10px; font-size: 10.5px; color: #ffba6b;
+      backdrop-filter: blur(4px);
+    }
+    .qol-card.msn { border-color: rgba(56, 255, 122, 0.42); border-right-color: #38ff7a; }
+    .qol-card-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-weight: bold; color: #38d9ff; letter-spacing: 1.2px; margin-bottom: 4px;
+    }
+    .qol-card.msn .qol-card-head { color: #38ff7a; }
+    .qol-mini-btn {
+      background: rgba(56, 217, 255, 0.14); color: #38d9ff;
+      border: 1px solid rgba(56, 217, 255, 0.55); padding: 1px 6px;
+      font-family: inherit; font-size: 9.5px; cursor: pointer;
+    }
+    .qol-mini-btn:hover { background: rgba(56, 217, 255, 0.35); color: #fff; }
+    .qol-msn-line {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      padding: 3px 0; border-top: 1px dashed rgba(255, 113, 0, 0.22);
+    }
+
+    /* Slide-Out Controls Reference Drawer [F9] */
+    #qol-drawer {
+      position: fixed; top: 64px; right: 20px; bottom: 48px; width: 340px;
+      z-index: 44; display: none; flex-direction: column;
+      background: rgba(10, 13, 20, 0.94); border: 1px solid var(--amber, #ff7100);
+      box-shadow: 0 0 32px rgba(0, 0, 0, 0.85); backdrop-filter: blur(8px);
+      font-family: Consolas, 'Courier New', monospace; color: var(--amber-bright, #ffaa44);
+    }
+    #qol-drawer.open { display: flex; }
+    #qol-drawer-head {
+      padding: 10px 14px; border-bottom: 1px solid rgba(255, 113, 0, 0.45);
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; font-weight: bold; letter-spacing: 2px;
+      background: rgba(255, 113, 0, 0.14);
+    }
+    #qol-drawer-body { flex: 1; overflow-y: auto; padding: 10px 14px; font-size: 11px; }
+    .qol-sec {
+      color: #38d9ff; font-weight: bold; letter-spacing: 1.5px;
+      margin: 10px 0 5px 0; border-bottom: 1px solid rgba(56, 217, 255, 0.3); padding-bottom: 2px;
+    }
+    .qol-sec:first-child { margin-top: 0; }
+    .qol-row {
+      display: flex; justify-content: space-between; padding: 3px 0;
+      border-bottom: 1px dashed rgba(255, 113, 0, 0.16);
+    }
+    .qol-row kbd { color: #fff; font-weight: bold; }
+
+    /* Clean Cinematic Screenshot Mode [F10] */
+    body.qol-clean-hud #hud-canvas,
+    body.qol-clean-hud #sys-header,
+    body.qol-clean-hud #qol-left-stack,
+    body.qol-clean-hud #qol-tracker,
+    body.qol-clean-hud #info-panel,
+    body.qol-clean-hud #center-alert,
+    body.qol-clean-hud #nav-panel,
+    body.qol-clean-hud #qol-hint-bar {
+      opacity: 0 !important; pointer-events: none !important;
+    }
+    #qol-clean-toast {
+      position: fixed; bottom: 14px; right: 18px; z-index: 45;
+      display: none; font-family: Consolas, monospace; font-size: 10px;
+      color: rgba(255, 255, 255, 0.55); background: rgba(0, 0, 0, 0.5);
+      padding: 4px 10px; border: 1px solid rgba(255, 255, 255, 0.2); pointer-events: none;
+    }
+    body.qol-clean-hud #qol-clean-toast { display: block; }
+  `;
+  document.head.appendChild(style);
+
+  /* =========================================================================
+     02. BUILD UNIFIED LEFT HUD COLUMN, TRACKER & CONTROLS DRAWER
+     ========================================================================= */
+  const leftStack = document.createElement('div');
+  leftStack.id = 'qol-left-stack';
+  document.body.appendChild(leftStack);
+
+  const telemetryBar = document.createElement('div');
+  telemetryBar.id = 'qol-telemetry';
+  leftStack.appendChild(telemetryBar);
+
+  const toolbar = document.createElement('div');
+  toolbar.id = 'qol-toolbar';
+  leftStack.appendChild(toolbar);
+
+  // Relocate existing scattered buttons neatly into #qol-toolbar (preserving all click listeners!)
+  ['p2-gmap-btn', 'p6-sysmap-btn', 'p6-orbit-btn', 'p62-fx-btn'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) toolbar.appendChild(el);
+  });
+
+  // Add new QoL buttons directly into #qol-toolbar
+  const scAssistBtn = document.createElement('button');
+  scAssistBtn.id = 'qol-sc-btn';
+  scAssistBtn.textContent = 'SC ASSIST [-]: OFF';
+  toolbar.appendChild(scAssistBtn);
+
+  const themeBtn = document.createElement('button');
+  themeBtn.id = 'qol-theme-btn';
+  themeBtn.textContent = 'HUD [F8]: AMBER';
+  toolbar.appendChild(themeBtn);
+
+  const keysBtn = document.createElement('button');
+  keysBtn.id = 'qol-keys-btn';
+  keysBtn.textContent = 'KEYS [F9]';
+  toolbar.appendChild(keysBtn);
+
+  const cleanBtn = document.createElement('button');
+  cleanBtn.id = 'qol-clean-btn';
+  cleanBtn.textContent = 'CLEAN [F10]';
+  toolbar.appendChild(cleanBtn);
+
+  // Move Patch 6.1 Dock Bar & Phase 4 Combat Pills into the Flexbox stack for zero overlap
+  const dockBar = document.getElementById('p61-dock-bar');
+  const combatPills = document.getElementById('p4-combat-pills');
+  if (dockBar) leftStack.appendChild(dockBar);
+  if (combatPills) leftStack.appendChild(combatPills);
+
+  // Tag existing bottom hint bar so Clean HUD [F10] hides it cleanly
+  const existingHint = Array.from(document.body.children).find(
+    el => el.tagName === 'DIV' && (el.textContent.includes('HARDPOINTS') || el.textContent.includes('ARROWS: PITCH'))
+  );
+  if (existingHint) {
+    existingHint.id = 'qol-hint-bar';
+    existingHint.textContent =
+      'ARROWS/QE: FLY | W/S: SPEED | 8/9: DOCK | B: GALAXY | \\: SYS MAP | -: SC ASSIST | F8: THEME | F9: KEYS | F10: CLEAN HUD';
+  }
+
+  // Right-Edge Route & Mission Tracker
+  const trackerEl = document.createElement('div');
+  trackerEl.id = 'qol-tracker';
+  document.body.appendChild(trackerEl);
+
+  // Clean HUD restore hint
+  const cleanToast = document.createElement('div');
+  cleanToast.id = 'qol-clean-toast';
+  cleanToast.textContent = 'CLEAN HUD ACTIVE — PRESS [F10] TO RESTORE';
+  document.body.appendChild(cleanToast);
+
+  // Quick Slide-Out Controls Reference Drawer [F9]
+  const drawer = document.createElement('div');
+  drawer.id = 'qol-drawer';
+  drawer.innerHTML = `
+    <div id="qol-drawer-head">
+      <span>FLIGHT CONTROLS [F9]</span>
+      <button class="qol-mini-btn" id="qol-drawer-close">CLOSE</button>
+    </div>
+    <div id="qol-drawer-body">
+      <div class="qol-sec">BASIC FLIGHT</div>
+      <div class="qol-row"><span>Pitch / Yaw</span><kbd>ARROWS (or I / K)</kbd></div>
+      <div class="qol-row"><span>Roll Left / Right</span><kbd>Q / E</kbd></div>
+      <div class="qol-row"><span>Throttle Up / Down</span><kbd>W / S</kbd></div>
+      <div class="qol-row"><span>Stop / 50% / 75% / 100%</span><kbd>X / 5 / 7 / 0</kbd></div>
+      <div class="qol-row"><span>Strafe L/R &amp; Up/Down</span><kbd>A / D / R / F</kbd></div>
+      <div class="qol-row"><span>Boost / Flight Assist</span><kbd>SHIFT / Z</kbd></div>
+      <div class="qol-row"><span>Mouse Mode / Invert / Swap</span><kbd>M / P / Y</kbd></div>
+      <div class="qol-row"><span>PIPs (SYS / ENG / WEP / RST)</span><kbd>F1 / F2 / F3 / F4</kbd></div>
+
+      <div class="qol-sec">NAVIGATION &amp; SUPERCRUISE</div>
+      <div class="qol-row"><span>Left Nav / Galaxy / Sys Map</span><kbd>1 / B / \\</kbd></div>
+      <div class="qol-row"><span>Hyperspace / Supercruise</span><kbd>J / SHIFT+J</kbd></div>
+      <div class="qol-row"><span>SC Auto-Throttle Assist</span><kbd>- (MINUS)</kbd></div>
+      <div class="qol-row"><span>Orbit Lines / Next Route Hop</span><kbd>= / 6</kbd></div>
+      <div class="qol-row"><span>Target Ahead / Cycle / Pirate</span><kbd>T / G / /</kbd></div>
+
+      <div class="qol-sec">DOCKING &amp; COMBAT / MINING</div>
+      <div class="qol-row"><span>Request Dock / Auto-Dock</span><kbd>8 / 9</kbd></div>
+      <div class="qol-row"><span>Landing Gear / Rot. Corr.</span><kbd>L / ;</kbd></div>
+      <div class="qol-row"><span>Hardpoints / Fire Group</span><kbd>\` / .</kbd></div>
+      <div class="qol-row"><span>Laser / Multicannon</span><kbd>SPACE / CTRL</kbd></div>
+      <div class="qol-row"><span>Cargo Scoop / Silent Run</span><kbd>O / V</kbd></div>
+
+      <div class="qol-sec">INTERFACE QoL</div>
+      <div class="qol-row"><span>HUD Color Theme</span><kbd>F8</kbd></div>
+      <div class="qol-row"><span>Ultra / Simple Shaders</span><kbd>F7</kbd></div>
+      <div class="qol-row"><span>Clean HUD (Screenshots)</span><kbd>F10</kbd></div>
+      <div class="qol-row"><span>Radar Zoom / Mute Audio</span><kbd>[ ] / N</kbd></div>
+    </div>
+  `;
+  document.body.appendChild(drawer);
+  document.getElementById('qol-drawer-close').onclick = () => toggleDrawer(false);
+
+  /* =========================================================================
+     03. ACTIONS: THEME SWITCHER, SC ASSIST, DRAWER & CLEAN HUD
+     ========================================================================= */
+  function applyTheme(idx) {
+    qol.themeIdx = ((idx % THEMES.length) + THEMES.length) % THEMES.length;
+    const t = THEMES[qol.themeIdx];
+    document.documentElement.style.setProperty('--amber', t.amber);
+    document.documentElement.style.setProperty('--amber-bright', t.bright);
+    const hc = document.getElementById('hud-canvas');
+    if (hc) hc.style.filter = t.canvasFilter;
+    themeBtn.textContent = `HUD [F8]: ${t.name}`;
+    try { localStorage.setItem(THEME_KEY, t.id); } catch (_) {}
+  }
+  applyTheme(qol.themeIdx);
+
+  function cycleTheme() {
+    applyTheme(qol.themeIdx + 1);
+    audio.beep(840, 0.05, 0.14);
+    E.pushInfo(`HUD MATRIX THEME // ${THEMES[qol.themeIdx].name}`, 'cyan');
+  }
+
+  function toggleScAssist() {
+    qol.scAssist = !qol.scAssist;
+    qol.scAssistEngaged = false;
+    scAssistBtn.textContent = `SC ASSIST [-]: ${qol.scAssist ? 'ON' : 'OFF'}`;
+    scAssistBtn.classList.toggle('qol-on', qol.scAssist);
+    audio.beep(qol.scAssist ? 860 : 480, 0.06, 0.14);
+    E.pushInfo(
+      qol.scAssist ? 'SUPERCRUISE AUTO-THROTTLE ASSIST ON (HOLDS 0:07 ETA)' : 'SUPERCRUISE ASSIST OFF',
+      qol.scAssist ? 'cyan' : ''
+    );
+  }
+
+  function toggleDrawer(force = null) {
+    qol.drawerOpen = force === null ? !qol.drawerOpen : !!force;
+    drawer.classList.toggle('open', qol.drawerOpen);
+    keysBtn.classList.toggle('qol-on', qol.drawerOpen);
+    audio.beep(qol.drawerOpen ? 760 : 520, 0.05, 0.12);
+  }
+
+  function toggleCleanHud() {
+    qol.cleanHud = !qol.cleanHud;
+    document.body.classList.toggle('qol-clean-hud', qol.cleanHud);
+    audio.beep(qol.cleanHud ? 620 : 820, 0.05, 0.12);
+  }
+
+  scAssistBtn.onclick = toggleScAssist;
+  themeBtn.onclick = cycleTheme;
+  keysBtn.onclick = () => toggleDrawer();
+  cleanBtn.onclick = toggleCleanHud;
+
+  /* =========================================================================
+     04. TELEMETRY STRIP & RIGHT-EDGE MISSION / ROUTE TRACKER SYNC
+     ========================================================================= */
+  let lastTrackerHtml = '';
+
+  function syncQoLOverlays() {
+    const docked = P61 ? P61.odock.status === 'DOCKED' : (P3?.dock?.status === 'DOCKED');
+    const inMap = gmap.isOpen || !!P6?.smap?.isOpen;
+    const hideHUD = docked || inMap || ship.fsdState === 'WITCHSPACE';
+
+    leftStack.style.display = hideHUD ? 'none' : 'flex';
+
+    if (!hideHUD) {
+      const cr = P3 ? fmtCr(P3.cmdr.credits) : '—';
+      const used = P3 ? P3.getCargoUsed() : 0;
+      const cap = P5 ? P5.getActiveCargoCap() : (P3 ? P3.getCargoCap() : 4);
+      const bty = P3?.cmdr?.bounties || 0;
+      const rotOn = P61 ? P61.odock.rotCorrection : (P3?.dock?.rotCorrection !== false);
+
+      telemetryBar.innerHTML = `
+        <span>CR <span class="val">${cr}</span></span>
+        <span class="sep">|</span>
+        <span>CARGO <span class="val">${used}/${cap} T</span></span>
+        ${bty > 0 ? `<span class="sep">|</span><span class="bounty">BOUNTIES ${fmtCr(bty)}</span>` : ''}
+        <span class="sep">|</span>
+        <span>ROT <span class="val">${rotOn ? 'ON' : 'OFF'}</span> [;]</span>
+      `;
+    }
+
+    // Sync Right-Edge Active Route & Mission Tracker
+    if (hideHUD) {
+      trackerEl.classList.remove('show');
+      return;
+    }
+
+    const route = gmap?.cb?.route ? gmap.cb.route() : [];
+    const missions = P3?.cmdr?.missions || [];
+    const curSys = E.getSystem().data;
+
+    if (!route.length && !missions.length) {
+      trackerEl.classList.remove('show');
+      return;
+    }
+
+    let html = '';
+    if (route.length) {
+      const next = route[0];
+      const finalDest = route[route.length - 1];
+      const dLy = distLy(curSys, next).toFixed(2);
+      html += `
+        <div class="qol-card">
+          <div class="qol-card-head">
+            <span>◈ ROUTE (${route.length} ${route.length === 1 ? 'HOP' : 'HOPS'})</span>
+            <button class="qol-mini-btn" id="qol-lock-hop">LOCK [6]</button>
+          </div>
+          <div>NEXT: <b style="color:#fff">${next.name}</b> (${dLy} LY)</div>
+          ${route.length > 1 ? `<div style="opacity:0.78;margin-top:2px;">DEST: ${finalDest.name}</div>` : ''}
+        </div>
+      `;
+    }
+
+    if (missions.length) {
+      html += `<div class="qol-card msn"><div class="qol-card-head"><span>★ MISSIONS (${missions.length})</span></div>`;
+      missions.slice(0, 3).forEach((m, i) => {
+        const here = m.destId === curSys.id;
+        html += `
+          <div class="qol-msn-line">
+            <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <b style="color:${here ? '#38ff7a' : '#fff'}">${m.destName}</b>
+              <span style="opacity:0.78;"> • ${here ? 'DOCK TO TURN IN' : fmtCr(m.reward)}</span>
+            </div>
+            <button class="qol-mini-btn" data-msn-idx="${i}">MAP</button>
+          </div>
+        `;
+      });
+      if (missions.length > 3) {
+        html += `<div style="opacity:0.7;font-size:9.5px;margin-top:2px;">+${missions.length - 3} more active contracts</div>`;
+      }
+      html += `</div>`;
+    }
+
+    trackerEl.classList.add('show');
+    if (html !== lastTrackerHtml) {
+      lastTrackerHtml = html;
+      trackerEl.innerHTML = html;
+
+      document.getElementById('qol-lock-hop')?.addEventListener('click', () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit6', key: '6', bubbles: true }));
+      });
+      trackerEl.querySelectorAll('[data-msn-idx]').forEach(btn => {
+        btn.onclick = () => {
+          const m = missions[Number(btn.dataset.msnIdx)];
+          if (!m) return;
+          const sysObj = galaxy.find(s => s.id === m.destId);
+          gmap.open();
+          if (sysObj) gmap.select(sysObj);
+        };
+      });
+    }
+  }
+
+  /* =========================================================================
+     05. SUPERCRUISE 6-7s AUTO-THROTTLE + HUD CHEVRON & APPROACH GAUGE
+     ========================================================================= */
+  // Supercruise Assist auto-throttle logic
+  E.addTickHook((dt) => {
+    if (!qol.scAssist || !ship.supercruise || ship.fsdState !== 'IDLE') {
+      qol.scAssistEngaged = false;
+      return;
+    }
+    const tgt = E.getTarget();
+    if (!tgt || tgt.isStarSystem || !tgt.pos) { qol.scAssistEngaged = false; return; }
+
+    const dist = ship.pos.distTo(tgt.pos);
+    const spd = Math.max(1, ship.vel.length());
+    const eta = dist / spd;
+    const rel = tgt.pos.sub(ship.pos);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat);
+    const facing = new THREE.Vector3(rel.x, rel.y, rel.z).normalize().dot(fwd) > 0.85;
+
+    if (facing && eta <= 7.8 && dist > 1.05e6) {
+      qol.scAssistEngaged = true;
+      const desiredThr = dist < 4e6 ? 0.50 : 0.75;
+      ship.throttle += (desiredThr - ship.throttle) * Math.min(1, dt * 4.5);
+    } else if (dist <= 1.05e6) {
+      qol.scAssistEngaged = true;
+      ship.throttle += (0.0 - ship.throttle) * Math.min(1, dt * 4.0);
+    } else {
+      qol.scAssistEngaged = false;
+    }
+  });
+
+  // Wrap hud.render cleanly:
+  // 1) Suppress redundant overlapping Phase 3/4 top-left canvas text lines surgically
+  // 2) Draw Off-Screen Target Directional Chevron
+  // 3) Draw Elite Supercruise Approach Panel (Distance/Speed safe-drop zones + 0:07 ETA)
+  const prevHudRender = hud.render.bind(hud);
+
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    const ctx = hud.ctx;
+    const origFillText = ctx.fillText;
+    ctx.fillText = function (text, x, y, maxW) {
+      if (x === 22 && (y === 92 || y === 108) && typeof text === 'string' &&
+          (text.startsWith('CR:') || text.startsWith('BOUNTY CLAIMS:'))) {
+        return; // Rendered cleanly inside #qol-telemetry instead!
+      }
+      return origFillText.call(this, text, x, y, maxW);
+    };
+
+    try {
+      prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    } finally {
+      ctx.fillText = origFillText;
+    }
+
+    const docked = P61 ? P61.odock.status === 'DOCKED' : (P3?.dock?.status === 'DOCKED');
+    if (s.fsdState === 'WITCHSPACE' || gmap.isOpen || P6?.smap?.isOpen || docked) return;
+
+    const W = hud.w, H = hud.h, cx = W * 0.5, cy = H * 0.5;
+    ctx.save();
+    ctx.translate(-s.gOffset.x * 250, s.gOffset.y * 250);
+
+    // A. OFF-SCREEN TARGET DIRECTIONAL CHEVRON (Ring around center arcs)
+    const trackTarget = target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, name: jumpSys.name, systemData: jumpSys } : null);
+    if (trackTarget) {
+      let worldDir, distLabel = '';
+      if (trackTarget.isStarSystem) {
+        worldDir = s.jumpDir(sys.data, trackTarget.systemData);
+        distLabel = `${distLy(sys.data, trackTarget.systemData).toFixed(1)} LY`;
+      } else if (trackTarget.pos) {
+        const rel = trackTarget.pos.sub(s.pos);
+        const d = rel.length();
+        worldDir = new THREE.Vector3(rel.x, rel.y, rel.z).divideScalar(Math.max(1e-5, d));
+        distLabel = fmtDist(d);
+      }
+
+      if (worldDir) {
+        const localDir = worldDir.clone().applyQuaternion(s.quat.clone().invert());
+        // Project to check if already comfortably inside view cone (~24 deg)
+        const forwardDot = -localDir.z;
+        if (forwardDot < 0.90) {
+          const sx = localDir.x;
+          const sy = -localDir.y;
+          const ang = Math.atan2(sy, sx);
+          const ringR = 198;
+          const ax = cx + Math.cos(ang) * ringR;
+          const ay = cy + Math.sin(ang) * ringR;
+
+          const isPirate = !!trackTarget._p4Pirate;
+          const isStar = !!trackTarget.isStarSystem;
+          const col = isPirate ? '#ff3b3b' : (isStar ? '#38d9ff' : '#ffaa44');
+
+          ctx.save();
+          ctx.translate(ax, ay);
+          ctx.rotate(ang);
+          ctx.fillStyle = col;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(10, 0);
+          ctx.lineTo(-7, -7);
+          ctx.lineTo(-3, 0);
+          ctx.lineTo(-7, 7);
+          ctx.closePath();
+          if (forwardDot >= 0) ctx.fill(); else ctx.stroke(); // Solid = forward hemisphere, Hollow = behind!
+          ctx.restore();
+
+          ctx.fillStyle = col;
+          ctx.font = 'bold 9.5px Consolas, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(distLabel, ax, ay + (sy > 0 ? 18 : -11));
+        }
+      }
+    }
+
+    // B. SUPERCRUISE APPROACH ALIGNMENT PANEL (Distance / Speed Safe-Drop Zones + 6-7s Rule)
+    if (s.supercruise && target && !target.isStarSystem && target.pos) {
+      const dist = s.pos.distTo(target.pos);
+      const spd = Math.max(1, s.vel.length());
+      const eta = dist / spd;
+      const safeDist = dist < 1e6;       // < 1.00 Mm
+      const safeSpd = spd < 1e6;         // < 1,000 km/s
+      const canDrop = safeDist && safeSpd;
+
+      const bx = cx - 385, by = H - 238;
+      ctx.fillStyle = 'rgba(8, 12, 18, 0.80)';
+      ctx.strokeStyle = canDrop ? '#38ff7a' : 'rgba(56, 217, 255, 0.55)';
+      ctx.lineWidth = 1.3;
+      ctx.fillRect(bx, by, 185, 84);
+      ctx.strokeRect(bx, by, 185, 84);
+
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = canDrop ? '#38ff7a' : '#38d9ff';
+      ctx.fillText(
+        canDrop ? 'SAFE DISENGAGE [SHIFT+J]' : (qol.scAssistEngaged ? 'SC ASSIST // HOLDING 0:07' : 'SUPERCRUISE APPROACH'),
+        bx + 8, by + 14
+      );
+
+      // Log-scaled Distance Bar (1000 Ls down to 100 km)
+      const dLog = clamp((Math.log10(Math.max(1e5, dist)) - 5) / 6.5, 0, 1);
+      ctx.fillStyle = 'rgba(255, 170, 68, 0.85)';
+      ctx.font = '9.5px Consolas, monospace';
+      ctx.fillText(`DIST  ${fmtDist(dist)}`, bx + 8, by + 29);
+      ctx.fillStyle = 'rgba(255, 113, 0, 0.2)'; ctx.fillRect(bx + 8, by + 33, 169, 6);
+      ctx.fillStyle = 'rgba(56, 217, 255, 0.45)'; ctx.fillRect(bx + 8, by + 33, 28, 6); // Safe zone
+      ctx.fillStyle = safeDist ? '#38ff7a' : '#ffaa44';
+      ctx.fillRect(bx + 8 + dLog * 165, by + 31, 4, 10);
+
+      // Log-scaled Speed Bar (30 km/s up to 50c)
+      const sLog = clamp((Math.log10(Math.max(3e4, spd)) - 4.47) / 5.7, 0, 1);
+      const spdStr = spd < 1e5 ? `${(spd / 1000).toFixed(0)} km/s` : (spd < 3e7 ? `${(spd / 1e6).toFixed(2)} Mm/s` : `${(spd / CONST_LS).toFixed(2)} c`);
+      ctx.fillStyle = 'rgba(255, 170, 68, 0.85)';
+      ctx.fillText(`SPEED ${spdStr}`, bx + 8, by + 53);
+      ctx.fillStyle = 'rgba(255, 113, 0, 0.2)'; ctx.fillRect(bx + 8, by + 57, 169, 6);
+      ctx.fillStyle = 'rgba(56, 217, 255, 0.45)'; ctx.fillRect(bx + 8, by + 57, 44, 6); // Safe zone
+      ctx.fillStyle = safeSpd ? '#38ff7a' : '#ffaa44';
+      ctx.fillRect(bx + 8 + sLog * 165, by + 55, 4, 10);
+
+      // 6-7 Second Rule ETA indicator
+      const etaTxt = eta < 3600 ? `${Math.floor(eta / 60)}:${String(Math.floor(eta % 60)).padStart(2, '0')}` : '>1 HR';
+      const inSweet = eta >= 5.5 && eta <= 8.5;
+      const tooFast = eta < 5.5 && dist > 1.2e6;
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillStyle = tooFast ? '#ff3b3b' : (inSweet ? '#38d9ff' : '#ffaa44');
+      ctx.fillText(
+        tooFast ? `ETA ${etaTxt} // SLOW DOWN [7]` : (inSweet ? `ETA ${etaTxt} // OPTIMAL` : `ETA ${etaTxt}`),
+        bx + 8, by + 77
+      );
+    }
+
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     06. KEYBOARD SHORTCUTS & PERIODIC OVERLAY SYNC
+     ========================================================================= */
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch || document.activeElement?.tagName === 'INPUT') return;
+    if (e.repeat) return;
+
+    if (e.code === 'F8') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      cycleTheme();
+    } else if (e.code === 'F9') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      toggleDrawer();
+    } else if (e.code === 'F10') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      toggleCleanHud();
+    } else if (e.code === 'Minus') {
+      const ov = document.getElementById('overlay');
+      if (ov && !ov.classList.contains('hidden')) return;
+      if (gmap.isOpen || P6?.smap?.isOpen) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      toggleScAssist();
+    } else if (e.code === 'Escape' && qol.drawerOpen) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      toggleDrawer(false);
+    }
+  }, true);
+
+  let uiAccum = 0;
+  E.addTickHook((dt) => {
+    uiAccum += dt;
+    if (uiAccum >= 0.35) {
+      uiAccum = 0;
+      syncQoLOverlays();
+    }
+  });
+
+  syncQoLOverlays();
+
+  window.ELITE_UI_QOL = {
+    qol, THEMES, cycleTheme, toggleScAssist, toggleDrawer, toggleCleanHud, syncQoLOverlays
+  };
+
+  E.pushInfo('UI QoL ONLINE // [-] SC ASSIST • [F8] HUD THEME • [F9] KEYS • [F10] CLEAN HUD', 'cyan');
+})();
+</script>
   
 </body>
 </html>
