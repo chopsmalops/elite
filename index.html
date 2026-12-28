@@ -5943,6 +5943,1523 @@
   E.pushInfo('PHASE 3 ONLINE // PRESS [8] NEAR STATION TO REQUEST DOCKING', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PHASE 4 (APPEND-ONLY PATCH): COMBAT HARDPOINTS, PIRATES, BOUNTIES & MINING
+     Requires Phase 2 (window.ELITE_PHASE2) & Phase 3 (window.ELITE_PHASE3).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  const P3 = window.ELITE_PHASE3;
+  if (!E || !P3 || typeof THREE === 'undefined') {
+    console.warn('[ELITE PHASE 4] Requires window.ELITE_PHASE2 and window.ELITE_PHASE3.');
+    return;
+  }
+
+  const { scene, camera, renderer, worldGroup, ship, audio, hud, gmap } = E;
+  const { cmdr, dock } = P3;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  // Persistent Phase 4 commander telemetry stored alongside Phase 3 save
+  if (typeof cmdr.bounties !== 'number') cmdr.bounties = 0;
+  if (typeof cmdr.kills !== 'number') cmdr.kills = 0;
+  if (typeof cmdr.totalBountiesEarned !== 'number') cmdr.totalBountiesEarned = 0;
+  if (!cmdr.refinery || typeof cmdr.refinery !== 'object') cmdr.refinery = {};
+
+  function fmtCr(n) { return `${Math.round(n).toLocaleString()} CR`; }
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Float64 Vec3D matching Phase 2's world coordinate API
+  class Vec3D {
+    constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+    clone() { return new Vec3D(this.x, this.y, this.z); }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    addScaled(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+    sub(v) { return new Vec3D(this.x - v.x, this.y - v.y, this.z - v.z); }
+    length() { return Math.hypot(this.x, this.y, this.z); }
+    distTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
+  }
+
+  function disposeObj(obj) {
+    obj.traverse(c => {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+        else c.material.dispose();
+      }
+    });
+  }
+
+  /* =========================================================================
+     01. WEAPON AUDIO SYNTHESIZER (USES PHASE 2 WEB AUDIO CONTEXT)
+     ========================================================================= */
+  const sfx = {
+    pulseLaser() {
+      if (!audio.ready || audio.muted || !audio.ctx) return;
+      const t = audio.ctx.currentTime;
+      const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(920, t);
+      o.frequency.exponentialRampToValueAtTime(190, t + 0.13);
+      g.gain.setValueAtTime(0.22, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      o.connect(g); g.connect(audio.master);
+      o.start(t); o.stop(t + 0.15);
+    },
+    multicannon() {
+      if (!audio.ready || audio.muted || !audio.ctx) return;
+      const t = audio.ctx.currentTime;
+      const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+      o.type = 'square';
+      o.frequency.setValueAtTime(210, t);
+      o.frequency.exponentialRampToValueAtTime(55, t + 0.06);
+      g.gain.setValueAtTime(0.18, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.065);
+      o.connect(g); g.connect(audio.master);
+      o.start(t); o.stop(t + 0.07);
+    },
+    enemyShot() {
+      if (!audio.ready || audio.muted || !audio.ctx) return;
+      const t = audio.ctx.currentTime;
+      const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(520, t);
+      o.frequency.exponentialRampToValueAtTime(140, t + 0.11);
+      g.gain.setValueAtTime(0.12, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      o.connect(g); g.connect(audio.master);
+      o.start(t); o.stop(t + 0.13);
+    },
+    explosion() {
+      if (!audio.ready || audio.muted || !audio.ctx) return;
+      const t = audio.ctx.currentTime;
+      const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(115, t);
+      o.frequency.exponentialRampToValueAtTime(22, t + 0.95);
+      g.gain.setValueAtTime(0.42, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 1.0);
+      o.connect(g); g.connect(audio.master);
+      o.start(t); o.stop(t + 1.05);
+    },
+    miningTick() {
+      if (!audio.ready || audio.muted || !audio.ctx) return;
+      const t = audio.ctx.currentTime;
+      const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(310 + Math.random() * 45, t);
+      g.gain.setValueAtTime(0.07, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+      o.connect(g); g.connect(audio.master);
+      o.start(t); o.stop(t + 0.095);
+    }
+  };
+
+  /* =========================================================================
+     02. 3D HARDPOINT BARRELS, PROJECTILE / BEAM / EXPLOSION FX GROUP
+     ========================================================================= */
+  const fxGroup = new THREE.Group();
+  fxGroup.name = 'p4-combat-fx';
+  scene.add(fxGroup);
+
+  // Deployable left & right weapon pods mounted to cockpit camera
+  const hpVisuals = new THREE.Group();
+  const podMat = new THREE.MeshStandardMaterial({ color: 0x252c36, metalness: 0.7, roughness: 0.45 });
+  const tipMat = new THREE.MeshBasicMaterial({ color: 0xff7100 });
+  const makePod = (side) => {
+    const g = new THREE.Group();
+    const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.06, 0.55), podMat);
+    const tip = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.035, 0.06), tipMat);
+    tip.position.z = -0.29;
+    g.add(barrel, tip);
+    g.position.set(side * 0.76, -0.44, -0.55);
+    return g;
+  };
+  const leftPod = makePod(-1);
+  const rightPod = makePod(1);
+  hpVisuals.add(leftPod, rightPod);
+  camera.add(hpVisuals);
+
+  // Continuous Mining Laser beam mesh (in camera/world relative space)
+  const miningBeamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -10)]);
+  const miningBeamMat = new THREE.LineBasicMaterial({
+    color: 0x66eeff, transparent: true, opacity: 0.92, blending: THREE.AdditiveBlending
+  });
+  const miningBeamLine = new THREE.Line(miningBeamGeo, miningBeamMat);
+  miningBeamLine.visible = false;
+  fxGroup.add(miningBeamLine);
+
+  const miningSpark = new THREE.Mesh(
+    new THREE.SphereGeometry(4.5, 8, 8),
+    new THREE.MeshBasicMaterial({ color: 0x99f6ff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending })
+  );
+  miningSpark.visible = false;
+  fxGroup.add(miningSpark);
+
+  const beams = [];       // { line, ttl, maxTtl }
+  const projectiles = []; // { pos, vel, mesh, fromPlayer, dmgShield, dmgHull, ttl, ownerId }
+  const explosions = [];  // { pos, mesh, age, maxAge }
+  const pirates = [];     // references to active pirate entities in system.entities
+  const pickups = [];     // references to floating fragments/canisters in system.entities
+
+  function clearAllFX() {
+    beams.forEach(b => { fxGroup.remove(b.line); disposeObj(b.line); });
+    beams.length = 0;
+    projectiles.forEach(p => { fxGroup.remove(p.mesh); disposeObj(p.mesh); });
+    projectiles.length = 0;
+    explosions.forEach(x => { fxGroup.remove(x.mesh); disposeObj(x.mesh); });
+    explosions.length = 0;
+    pirates.length = 0;
+    pickups.length = 0;
+    miningBeamLine.visible = false;
+    miningSpark.visible = false;
+  }
+
+  function spawnBeam(startWorld, endWorld, colorHex = 0xff4422, ttl = 0.095) {
+    const p0 = new THREE.Vector3(startWorld.x - ship.pos.x, startWorld.y - ship.pos.y, startWorld.z - ship.pos.z);
+    const p1 = new THREE.Vector3(endWorld.x - ship.pos.x, endWorld.y - ship.pos.y, endWorld.z - ship.pos.z);
+    const geo = new THREE.BufferGeometry().setFromPoints([p0, p1]);
+    const mat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending });
+    const line = new THREE.Line(geo, mat);
+    fxGroup.add(line);
+    beams.push({ line, startWorld: startWorld.clone(), endWorld: endWorld.clone(), ttl, maxTtl: ttl });
+  }
+
+  function spawnProjectile(originPos, dirVec3, speed, fromPlayer, colorHex, dmgShield, dmgHull, ownerId = 'player') {
+    const geo = new THREE.BoxGeometry(fromPlayer ? 1.4 : 2.1, fromPlayer ? 1.4 : 2.1, fromPlayer ? 14 : 18);
+    const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(originPos.x - ship.pos.x, originPos.y - ship.pos.y, originPos.z - ship.pos.z);
+    mesh.lookAt(mesh.position.x + dirVec3.x * 20, mesh.position.y + dirVec3.y * 20, mesh.position.z + dirVec3.z * 20);
+    fxGroup.add(mesh);
+
+    const vel = new Vec3D(
+      dirVec3.x * speed + (fromPlayer ? ship.vel.x * 0.45 : 0),
+      dirVec3.y * speed + (fromPlayer ? ship.vel.y * 0.45 : 0),
+      dirVec3.z * speed + (fromPlayer ? ship.vel.z * 0.45 : 0)
+    );
+    projectiles.push({ pos: originPos.clone(), vel, mesh, fromPlayer, dmgShield, dmgHull, ttl: 2.3, ownerId });
+  }
+
+  function spawnExplosion(worldPos, scale = 1.0) {
+    const mesh = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(12 * scale, 1),
+      new THREE.MeshBasicMaterial({
+        color: 0xff8822, transparent: true, opacity: 0.95, wireframe: false, blending: THREE.AdditiveBlending
+      })
+    );
+    mesh.position.set(worldPos.x - ship.pos.x, worldPos.y - ship.pos.y, worldPos.z - ship.pos.z);
+    fxGroup.add(mesh);
+    explosions.push({ pos: worldPos.clone(), mesh, age: 0, maxAge: 0.95 });
+    sfx.explosion();
+  }
+
+  /* =========================================================================
+     03. COMBAT, WEAPON, MINING & REBUY STATE
+     ========================================================================= */
+  const WEAPON_SPEC = {
+    pulseRange: 2600,
+    pulseCooldown: 0.30,
+    pulseWepCost: 6.2,
+    pulseHeat: 2.1,
+    pulseDmgShield: 16,
+    pulseDmgHull: 8,
+    mcRange: 2800,
+    mcSpeed: 1550,
+    mcCooldown: 0.115,
+    mcSpoolTime: 0.32,
+    mcMagSize: 90,
+    mcMaxReserve: 2100,
+    mcReloadTime: 2.4,
+    mcWepCost: 1.35,
+    mcHeat: 0.65,
+    mcDmgShield: 5.5,
+    mcDmgHull: 12.5,
+    miningRange: 650,
+    miningWepRate: 13.5,
+    miningHeatRate: 6.5
+  };
+
+  const combat = {
+    hardpoints: false,
+    deployProgress: 0,        // 0..1
+    fireGroup: 0,             // 0 = COMBAT, 1 = MINING
+    firingPrimary: false,
+    firingSecondary: false,
+    pulseTimer: 0,
+    pulseSide: 1,
+    mcTimer: 0,
+    mcSpool: 0,
+    mcClip: WEAPON_SPEC.mcMagSize,
+    mcReserve: WEAPON_SPEC.mcMaxReserve,
+    mcReloadTimer: 0,
+    cargoScoop: false,
+    miningSoundTimer: 0,
+    miningTargetInfo: null,   // { name, remaining, ores }
+    noFireWarnTimer: 0,
+    pirateRespawnTimer: 0,
+    rebuyOpen: false,
+    lastSystemObj: null,
+    underAttackTimer: 0
+  };
+
+  const PIRATE_ARCHETYPES = [
+    { ship: 'SIDEWINDER', maxShd: 55,  maxHull: 65,  speed: 148, bounty: 3200,  color: 0xcc4433, radius: 18 },
+    { ship: 'EAGLE',      maxShd: 70,  maxHull: 80,  speed: 175, bounty: 5800,  color: 0xd9553b, radius: 20 },
+    { ship: 'VIPER MK III', maxShd: 95, maxHull: 105, speed: 185, bounty: 9600, color: 0xe03e2d, radius: 22 },
+    { ship: 'COBRA MK III', maxShd: 125, maxHull: 145, speed: 162, bounty: 14500, color: 0xb82b2b, radius: 25 }
+  ];
+
+  const ORE_TABLE = [
+    { id: 'bauxite',  name: 'BAUXITE',  color: 0xc2936b },
+    { id: 'titanium', name: 'TITANIUM', color: 0x99b4cc },
+    { id: 'silver',   name: 'SILVER',   color: 0xdde8f2 },
+    { id: 'gold',     name: 'GOLD',     color: 0xffcc33 }
+  ];
+
+  function createPirateMesh(arch) {
+    const g = new THREE.Group();
+    const hull = new THREE.Mesh(
+      new THREE.ConeGeometry(arch.radius * 0.72, arch.radius * 1.45, 4),
+      new THREE.MeshStandardMaterial({ color: arch.color, flatShading: true, metalness: 0.55, roughness: 0.42 })
+    );
+    hull.rotation.x = -Math.PI * 0.5;
+    hull.scale.set(1.45, 1.0, 0.36);
+    const wing = new THREE.Mesh(
+      new THREE.BoxGeometry(arch.radius * 1.8, 3.2, arch.radius * 0.45),
+      new THREE.MeshStandardMaterial({ color: 0x2c2224, flatShading: true })
+    );
+    wing.position.z = arch.radius * 0.22;
+    const thr = new THREE.Mesh(
+      new THREE.BoxGeometry(arch.radius * 0.55, 3.2, 2.5),
+      new THREE.MeshBasicMaterial({ color: 0xff5522 })
+    );
+    thr.position.z = arch.radius * 0.72;
+    g.add(hull, wing, thr);
+    return g;
+  }
+
+  function createPickupMesh(isCanister, colorHex) {
+    if (isCanister) {
+      return new THREE.Mesh(
+        new THREE.CylinderGeometry(4.2, 4.2, 11, 8),
+        new THREE.MeshStandardMaterial({ color: colorHex, metalness: 0.7, roughness: 0.3, emissive: colorHex, emissiveIntensity: 0.25 })
+      );
+    }
+    return new THREE.Mesh(
+      new THREE.DodecahedronGeometry(5.5, 0),
+      new THREE.MeshStandardMaterial({ color: colorHex, flatShading: true, roughness: 0.75, emissive: colorHex, emissiveIntensity: 0.18 })
+    );
+  }
+
+  function spawnPirateInSystem(sys, idx) {
+    const rng = createPRNG(`PIR-${sys.name}-${idx}-${Date.now() % 997}`);
+    const sec = sys.data.security;
+    const maxTier = sec === 'Anarchy' ? 4 : (sec === 'Low' ? 4 : (sec === 'Medium' ? 3 : 2));
+    const arch = PIRATE_ARCHETYPES[Math.floor(rng() * maxTier)];
+
+    // Anchor patrols around the asteroid cluster (safely outside station's 3.5 km no-fire zone)
+    const hub = sys.station ? sys.station.pos : new Vec3D(sys.starSpec.radius * 5.8, 0, 0);
+    const beltCenter = new Vec3D(hub.x + 6000, hub.y - 1100, hub.z + 5000);
+    const ang = rng() * Math.PI * 2;
+    const r = 900 + rng() * 1900;
+    const pos = new Vec3D(
+      beltCenter.x + Math.cos(ang) * r,
+      beltCenter.y + (rng() - 0.5) * 900,
+      beltCenter.z + Math.sin(ang) * r
+    );
+
+    const mesh = createPirateMesh(arch);
+    worldGroup.add(mesh);
+
+    const pirateNames = ['CRIMSON RAIDER', 'BLACKJACK CORSAIR', 'VOID REAVER', 'IRON VULTURE', 'RED SKULL BANDIT'];
+    const callsign = `${pirateNames[idx % pirateNames.length]} (${arch.ship})`;
+    const ent = {
+      id: `pirate-${Date.now()}-${idx}`,
+      name: callsign,
+      type: 'SHIP',
+      pos,
+      vel: new Vec3D(0, 0, 0),
+      radius: arch.radius,
+      mesh,
+      navVisible: false,
+      radarVisible: true,
+      radarColor: '#ff3b3b',
+      massWell: 0,
+      _p4Pirate: {
+        arch,
+        shields: arch.maxShd,
+        maxShields: arch.maxShd,
+        hull: arch.maxHull,
+        maxHull: arch.maxHull,
+        bounty: Math.round(arch.bounty * (sec === 'Anarchy' ? 1.45 : (sec === 'Low' ? 1.2 : 1.0))),
+        hostile: false,
+        scannedPlayer: false,
+        homeCenter: beltCenter.clone(),
+        patrolAngle: ang,
+        patrolRadius: r,
+        fireCooldown: 1.0,
+        firingFlash: 0,
+        shieldRegenDelay: 0,
+        strafeDir: rng() > 0.5 ? 1 : -1
+      }
+    };
+
+    sys.entities.push(ent);
+    pirates.push(ent);
+    return ent;
+  }
+
+  function initSystemCombatAndMining(sys) {
+    clearAllFX();
+    combat.lastSystemObj = sys;
+    combat.miningTargetInfo = null;
+
+    // 1. Tag every asteroid with deterministic mineral veins
+    const isExtraction = sys.data.economy === 'Extraction' || sys.data.economy === 'Refinery';
+    sys.entities.forEach((e, i) => {
+      if (e.type !== 'ASTEROID') return;
+      const rng = createPRNG(`ORE-${sys.name}-${e.id}-${i}`);
+      const primaryIdx = isExtraction && rng() > 0.55
+        ? (rng() > 0.5 ? 3 : 2)
+        : Math.floor(rng() * 3);
+      const secIdx = (primaryIdx + 1 + Math.floor(rng() * 2)) % ORE_TABLE.length;
+      e._p4Mining = {
+        remaining: 100,
+        heatAccum: 0,
+        ores: [
+          { ore: ORE_TABLE[primaryIdx], weight: 0.65 },
+          { ore: ORE_TABLE[secIdx], weight: 0.35 }
+        ]
+      };
+    });
+
+    // 2. Spawn Wanted Pirates around Asteroid Cluster
+    const count = sys.data.security === 'Anarchy' ? 5 : (sys.data.security === 'High' ? 3 : 4);
+    for (let i = 0; i < count; i++) {
+      spawnPirateInSystem(sys, i);
+    }
+  }
+
+  function spawnPickup(sys, worldPos, ore, isCanister = false) {
+    const mesh = createPickupMesh(isCanister, ore.color);
+    worldGroup.add(mesh);
+    const drift = new Vec3D((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 18);
+    const ent = {
+      id: `pickup-${Date.now()}-${Math.floor(Math.random() * 9999)}`,
+      name: isCanister ? `CANISTER: ${ore.name}` : `FRAGMENT: ${ore.name}`,
+      type: 'CARGO',
+      pos: worldPos.clone(),
+      vel: drift,
+      radius: 8,
+      mesh,
+      navVisible: false,
+      radarVisible: true,
+      radarColor: '#d9e6f2',
+      spinAxis: new THREE.Vector3(0.4, 0.8, 0.3).normalize(),
+      spinRate: 1.4,
+      massWell: 0,
+      _p4Pickup: {
+        ore,
+        isCanister,
+        ttl: 120 // 2 minutes before decaying
+      }
+    };
+    sys.entities.push(ent);
+    pickups.push(ent);
+  }
+
+  function removeEntityFromSystem(sys, ent) {
+    if (ent.mesh) {
+      worldGroup.remove(ent.mesh);
+      disposeObj(ent.mesh);
+    }
+    const idx = sys.entities.indexOf(ent);
+    if (idx !== -1) sys.entities.splice(idx, 1);
+    const pIdx = pirates.indexOf(ent);
+    if (pIdx !== -1) pirates.splice(pIdx, 1);
+    const pkIdx = pickups.indexOf(ent);
+    if (pkIdx !== -1) pickups.splice(pkIdx, 1);
+    if (E.getTarget() === ent) E.setTarget(null);
+  }
+
+  /* =========================================================================
+     04. DAMAGE, BOUNTY AWARD, REBUY & REFINERY LOGIC
+     ========================================================================= */
+  function damagePirate(sys, ent, dmgShield, dmgHull) {
+    const p = ent._p4Pirate;
+    if (!p) return;
+    p.hostile = true;
+    p.shieldRegenDelay = 5.5;
+
+    if (p.shields > 0) {
+      p.shields = Math.max(0, p.shields - dmgShield);
+      if (p.shields === 0) {
+        audio.beep(780, 0.08, 0.16);
+        E.pushInfo(`TARGET SHIELDS OFFLINE // ${ent.name}`, 'cyan');
+      }
+    } else {
+      p.hull = Math.max(0, p.hull - dmgHull);
+    }
+
+    if (p.hull <= 0) {
+      spawnExplosion(ent.pos, 1.35);
+      cmdr.bounties += p.bounty;
+      cmdr.kills += 1;
+      cmdr.totalBountiesEarned += p.bounty;
+      P3.saveCmdr();
+
+      audio.speak('Target destroyed');
+      E.pushInfo(`BOUNTY AWARDED // ${fmtCr(p.bounty)} (${ent.name})`, 'cyan');
+
+      // Drop 1-2 valuable canisters
+      const dropCount = Math.random() > 0.45 ? 2 : 1;
+      for (let i = 0; i < dropCount; i++) {
+        const dropOre = ORE_TABLE[1 + Math.floor(Math.random() * 3)]; // Titanium / Silver / Gold
+        const dPos = ent.pos.clone();
+        dPos.x += (Math.random() - 0.5) * 45;
+        dPos.y += (Math.random() - 0.5) * 35;
+        spawnPickup(sys, dPos, dropOre, true);
+      }
+
+      removeEntityFromSystem(sys, ent);
+      combat.pirateRespawnTimer = 22;
+      updateP4Pills();
+    }
+  }
+
+  function damagePlayer(dmgShield, dmgHull) {
+    if (dock.status === 'DOCKED' || combat.rebuyOpen) return;
+    combat.underAttackTimer = 1.6;
+
+    if (ship.shieldsOnline && ship.shields > 0) {
+      ship.shields = Math.max(0, ship.shields - dmgShield);
+      if (ship.shields === 0) {
+        ship.shieldsOnline = false;
+        audio.beep(190, 0.26, 0.32);
+        audio.speak('Shields offline');
+        E.pushInfo('SHIELDS OFFLINE // EVASIVE MANEUVERS', 'warn');
+      } else {
+        audio.beep(310, 0.06, 0.14);
+      }
+    } else {
+      ship.hull = Math.max(0, ship.hull - dmgHull);
+      audio.beep(150, 0.16, 0.28);
+      if (ship.hull <= 25 && ship.hull > 0) {
+        E.pushInfo(`HULL CRITICAL // ${Math.round(ship.hull)}%`, 'warn');
+      }
+    }
+
+    if (ship.hull <= 0) {
+      triggerShipDestroyed();
+    }
+  }
+
+  function triggerShipDestroyed() {
+    if (combat.rebuyOpen) return;
+    combat.rebuyOpen = true;
+    combat.firingPrimary = false;
+    combat.firingSecondary = false;
+    ship.vel.set(0, 0, 0);
+    ship.throttle = 0;
+    sfx.explosion();
+    audio.speak('Eject. Eject. Ship destroyed');
+
+    const rebuyCost = Math.min(cmdr.credits, 500);
+    const lostBounties = cmdr.bounties;
+    document.getElementById('p4-rebuy-details').innerHTML = `
+      <div>SHIP LOST: <b>SIDEWINDER MK I</b></div>
+      <div>UNREDEEMED BOUNTIES LOST: <b style="color:#ff5555">${fmtCr(lostBounties)}</b></div>
+      <div>CARGO HOLD LOST: <b style="color:#ff5555">${P3.getCargoUsed()} T</b></div>
+      <div style="margin-top:8px;">INSURANCE REBUY (5%): <b style="color:#38d9ff">${fmtCr(rebuyCost)}</b></div>
+    `;
+    rebuyModal.classList.add('open');
+  }
+
+  function respawnAfterRebuy() {
+    const sys = E.getSystem();
+    const rebuyCost = Math.min(cmdr.credits, 500);
+    cmdr.credits = Math.max(0, cmdr.credits - rebuyCost);
+    cmdr.bounties = 0;
+    cmdr.cargo = {};
+    cmdr.avgCost = {};
+    cmdr.refinery = {};
+    P3.saveCmdr();
+
+    ship.pos.set(sys.stationSpawn.x, sys.stationSpawn.y, sys.stationSpawn.z);
+    ship.vel.set(0, 0, 0);
+    ship.quat.setFromEuler(new THREE.Euler(0, Math.PI * 0.5, 0, 'YXZ'));
+    ship.angVel.set(0, 0, 0);
+    ship.hull = 100;
+    ship.shields = 100;
+    ship.shieldsOnline = true;
+    ship.fuel = 2.0;
+    ship.heat = 28;
+    ship.supercruise = false;
+    ship.fsdState = 'IDLE';
+    combat.hardpoints = false;
+    combat.deployProgress = 0;
+    combat.cargoScoop = false;
+    combat.mcClip = WEAPON_SPEC.mcMagSize;
+    combat.mcReserve = WEAPON_SPEC.mcMaxReserve;
+    combat.rebuyOpen = false;
+
+    // De-aggro pirates on respawn
+    pirates.forEach(p => { if (p._p4Pirate) p._p4Pirate.hostile = false; });
+
+    rebuyModal.classList.remove('open');
+    audio.beep(780, 0.14, 0.2);
+    E.pushInfo('INSURANCE REBUY COMPLETE // SHIP RESTORED', 'cyan');
+    updateP4Pills();
+  }
+
+  function scoopPickup(sys, ent) {
+    const pk = ent._p4Pickup;
+    if (!pk) return;
+    const freeSpace = P3.getCargoCap() - P3.getCargoUsed();
+
+    if (pk.isCanister) {
+      if (freeSpace < 1) {
+        E.pushInfo('CARGO HOLD FULL // SELL AT STARPORT', 'warn');
+        audio.beep(240, 0.14, 0.2);
+        return false;
+      }
+      cmdr.cargo[pk.ore.id] = (cmdr.cargo[pk.ore.id] || 0) + 1;
+      if (!cmdr.avgCost[pk.ore.id]) cmdr.avgCost[pk.ore.id] = 0;
+      P3.saveCmdr();
+      audio.beep(980, 0.1, 0.2);
+      audio.speak('Cargo acquired');
+      E.pushInfo(`CARGO ACQUIRED // +1 T ${pk.ore.name}`, 'cyan');
+      removeEntityFromSystem(sys, ent);
+      return true;
+    }
+
+    // Ore fragment goes into Refinery (3 fragments = 1 Ton!)
+    const curPct = (cmdr.refinery[pk.ore.id] || 0) + 34;
+    if (curPct >= 100) {
+      if (freeSpace < 1) {
+        cmdr.refinery[pk.ore.id] = 99;
+        E.pushInfo(`REFINERY BIN FULL (${pk.ore.name}) // CARGO HOLD FULL`, 'warn');
+        audio.beep(240, 0.14, 0.2);
+        return false;
+      }
+      cmdr.refinery[pk.ore.id] = curPct - 100;
+      if (cmdr.refinery[pk.ore.id] <= 0) delete cmdr.refinery[pk.ore.id];
+      cmdr.cargo[pk.ore.id] = (cmdr.cargo[pk.ore.id] || 0) + 1;
+      if (!cmdr.avgCost[pk.ore.id]) cmdr.avgCost[pk.ore.id] = 0;
+      P3.saveCmdr();
+      audio.beep(1080, 0.12, 0.22);
+      audio.speak(`1 ton ${pk.ore.name.toLowerCase()} refined`);
+      E.pushInfo(`REFINERY COMPLETE // +1 T ${pk.ore.name} IN HOLD`, 'cyan');
+    } else {
+      cmdr.refinery[pk.ore.id] = curPct;
+      P3.saveCmdr();
+      audio.beep(840, 0.07, 0.16);
+      E.pushInfo(`SCOOPED ${pk.ore.name} FRAGMENT (${curPct}% REFINED)`, 'cyan');
+    }
+    removeEntityFromSystem(sys, ent);
+    return true;
+  }
+
+  /* =========================================================================
+     05. WEAPON FIRING, GIMBAL TRACKING & PIRATE AI SIMULATION
+     ========================================================================= */
+  function getAimDirection(maxGimbalCos, leadSpeed = 0) {
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat).normalize();
+    const tgt = E.getTarget();
+    if (!tgt || tgt.isStarSystem || !tgt.pos) return fwd;
+
+    const rel = tgt.pos.sub(ship.pos);
+    const dist = rel.length();
+    if (dist > 3000 || dist < 10) return fwd;
+
+    // Lead prediction if firing ballistic multicannons
+    let aimX = rel.x, aimY = rel.y, aimZ = rel.z;
+    if (leadSpeed > 0 && tgt.vel) {
+      const tFlight = dist / leadSpeed;
+      aimX += (tgt.vel.x - ship.vel.x * 0.45) * tFlight;
+      aimY += (tgt.vel.y - ship.vel.y * 0.45) * tFlight;
+      aimZ += (tgt.vel.z - ship.vel.z * 0.45) * tFlight;
+    }
+    const toTgt = new THREE.Vector3(aimX, aimY, aimZ).normalize();
+    return toTgt.dot(fwd) >= maxGimbalCos ? toTgt : fwd;
+  }
+
+  function raySphereHit(origin, dir, maxRange, entities, filterFn) {
+    let bestEnt = null, bestT = maxRange;
+    for (const e of entities) {
+      if (!filterFn(e)) continue;
+      const ox = e.pos.x - origin.x, oy = e.pos.y - origin.y, oz = e.pos.z - origin.z;
+      const proj = ox * dir.x + oy * dir.y + oz * dir.z;
+      if (proj < 0 || proj > bestT) continue;
+      const d2 = (ox * ox + oy * oy + oz * oz) - proj * proj;
+      const hitR = e.radius * 1.18 + 6;
+      if (d2 <= hitR * hitR) {
+        bestT = Math.max(0, proj - Math.sqrt(Math.max(0, hitR * hitR - d2)));
+        bestEnt = e;
+      }
+    }
+    return { ent: bestEnt, dist: bestT };
+  }
+
+  function stepWeaponsAndMining(dt, sys) {
+    // Hardpoint deployment animation
+    const targetDeploy = (combat.hardpoints && !ship.supercruise && dock.status !== 'DOCKED') ? 1 : 0;
+    combat.deployProgress = lerp(combat.deployProgress, targetDeploy, 1 - Math.exp(-7.5 * dt));
+    leftPod.position.z  = lerp(-0.35, -0.82, combat.deployProgress);
+    rightPod.position.z = lerp(-0.35, -0.82, combat.deployProgress);
+    hpVisuals.visible = combat.deployProgress > 0.04;
+    tipMat.color.setHex(combat.fireGroup === 0 ? 0xff7100 : 0x38d9ff);
+
+    // Cooldowns & Multicannon Reload
+    if (combat.pulseTimer > 0) combat.pulseTimer -= dt;
+    if (combat.mcTimer > 0) combat.mcTimer -= dt;
+    if (combat.noFireWarnTimer > 0) combat.noFireWarnTimer -= dt;
+    if (combat.underAttackTimer > 0) combat.underAttackTimer -= dt;
+    if (combat.mcReloadTimer > 0) {
+      combat.mcReloadTimer -= dt;
+      if (combat.mcReloadTimer <= 0) {
+        const take = Math.min(WEAPON_SPEC.mcMagSize, combat.mcReserve);
+        combat.mcClip = take;
+        combat.mcReserve -= take;
+        audio.beep(780, 0.07, 0.14);
+      }
+    }
+
+    miningBeamLine.visible = false;
+    miningSpark.visible = false;
+    combat.miningTargetInfo = null;
+
+    // Auto-deploy hardpoints when trigger pressed in Normal Space
+    const canShoot = !ship.supercruise && ship.fsdState === 'IDLE' && dock.status !== 'DOCKED' && !combat.rebuyOpen;
+    if (!canShoot) { combat.mcSpool = 0; return; }
+    if ((combat.firingPrimary || combat.firingSecondary) && !combat.hardpoints) {
+      toggleHardpoints(true);
+    }
+    if (combat.deployProgress < 0.72) { combat.mcSpool = 0; return; }
+
+    // Check Station No-Fire Zone warning
+    if ((combat.firingPrimary || combat.firingSecondary) && sys.station && ship.pos.distTo(sys.station.pos) < 3200 && combat.noFireWarnTimer <= 0) {
+      combat.noFireWarnTimer = 4.0;
+      E.pushInfo('WARNING // STATION NO-FIRE ZONE', 'warn');
+      audio.beep(260, 0.14, 0.2);
+    }
+
+    const lowWepHeatMult = 1 + (1 - ship.cap.wep / 100) * 1.45;
+
+    // GROUP 0: COMBAT (Primary = Gimballed Pulse Lasers, Secondary = Gimballed Multicannons)
+    if (combat.fireGroup === 0) {
+      if (combat.firingPrimary && combat.pulseTimer <= 0 && ship.cap.wep >= WEAPON_SPEC.pulseWepCost) {
+        combat.pulseTimer = WEAPON_SPEC.pulseCooldown;
+        combat.pulseSide *= -1;
+        ship.cap.wep = Math.max(0, ship.cap.wep - WEAPON_SPEC.pulseWepCost);
+        ship.heat += WEAPON_SPEC.pulseHeat * lowWepHeatMult;
+
+        const aim = getAimDirection(0.986, 0); // ~9.5 deg gimbal cone
+        const muzzleOff = new THREE.Vector3(combat.pulseSide * 4.5, -2.2, -7).applyQuaternion(ship.quat);
+        const startW = new Vec3D(ship.pos.x + muzzleOff.x, ship.pos.y + muzzleOff.y, ship.pos.z + muzzleOff.z);
+
+        const hit = raySphereHit(ship.pos, aim, WEAPON_SPEC.pulseRange, sys.entities, e => e._p4Pirate || e.type === 'ASTEROID');
+        const endW = new Vec3D(ship.pos.x + aim.x * hit.dist, ship.pos.y + aim.y * hit.dist, ship.pos.z + aim.z * hit.dist);
+        spawnBeam(startW, endW, 0xff5522, 0.09);
+        sfx.pulseLaser();
+
+        if (hit.ent && hit.ent._p4Pirate) {
+          damagePirate(sys, hit.ent, WEAPON_SPEC.pulseDmgShield, WEAPON_SPEC.pulseDmgHull);
+        }
+      }
+
+      if (combat.firingSecondary && combat.mcReloadTimer <= 0 && combat.mcClip > 0 && ship.cap.wep >= WEAPON_SPEC.mcWepCost) {
+        combat.mcSpool = Math.min(WEAPON_SPEC.mcSpoolTime, combat.mcSpool + dt);
+        if (combat.mcSpool >= WEAPON_SPEC.mcSpoolTime && combat.mcTimer <= 0) {
+          combat.mcTimer = WEAPON_SPEC.mcCooldown;
+          combat.mcClip -= 1;
+          ship.cap.wep = Math.max(0, ship.cap.wep - WEAPON_SPEC.mcWepCost);
+          ship.heat += WEAPON_SPEC.mcHeat * lowWepHeatMult;
+
+          const aim = getAimDirection(0.982, WEAPON_SPEC.mcSpeed);
+          // Slight natural dispersion
+          aim.x += (Math.random() - 0.5) * 0.012;
+          aim.y += (Math.random() - 0.5) * 0.012;
+          aim.normalize();
+
+          const side = (combat.mcClip % 2 === 0 ? 1 : -1);
+          const mOff = new THREE.Vector3(side * 5.2, -2.5, -8).applyQuaternion(ship.quat);
+          const startW = new Vec3D(ship.pos.x + mOff.x, ship.pos.y + mOff.y, ship.pos.z + mOff.z);
+          spawnProjectile(startW, aim, WEAPON_SPEC.mcSpeed, true, 0xffdd55, WEAPON_SPEC.mcDmgShield, WEAPON_SPEC.mcDmgHull);
+          sfx.multicannon();
+
+          if (combat.mcClip === 0 && combat.mcReserve > 0) {
+            combat.mcReloadTimer = WEAPON_SPEC.mcReloadTime;
+            E.pushInfo('MULTICANNONS RELOADING...', '');
+          }
+        }
+      } else {
+        combat.mcSpool = Math.max(0, combat.mcSpool - dt * 1.4);
+      }
+    }
+
+    // GROUP 1: MINING (Primary = Continuous 1D Mining Laser)
+    if (combat.fireGroup === 1 && combat.firingPrimary && ship.cap.wep > 3) {
+      ship.cap.wep = Math.max(0, ship.cap.wep - WEAPON_SPEC.miningWepRate * dt);
+      ship.heat += WEAPON_SPEC.miningHeatRate * lowWepHeatMult * dt;
+
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat).normalize();
+      const hit = raySphereHit(ship.pos, fwd, WEAPON_SPEC.miningRange, sys.entities, e => e.type === 'ASTEROID');
+
+      const mOff = new THREE.Vector3(0, -2.4, -7).applyQuaternion(ship.quat);
+      const endRel = new THREE.Vector3(fwd.x * hit.dist, fwd.y * hit.dist, fwd.z * hit.dist);
+      miningBeamGeo.setFromPoints([mOff, endRel]);
+      miningBeamLine.visible = true;
+
+      combat.miningSoundTimer -= dt;
+      if (combat.miningSoundTimer <= 0) { combat.miningSoundTimer = 0.09; sfx.miningTick(); }
+
+      if (hit.ent && hit.ent._p4Mining) {
+        miningSpark.position.copy(endRel);
+        miningSpark.scale.setScalar(0.8 + Math.random() * 0.55);
+        miningSpark.visible = true;
+
+        const m = hit.ent._p4Mining;
+        combat.miningTargetInfo = { name: hit.ent.name, remaining: m.remaining, ores: m.ores };
+
+        if (m.remaining > 0) {
+          m.heatAccum += dt;
+          if (m.heatAccum >= 1.05) {
+            m.heatAccum = 0;
+            m.remaining = Math.max(0, m.remaining - 17);
+            const pickOre = Math.random() < m.ores[0].weight ? m.ores[0].ore : m.ores[1].ore;
+            // Spawn fragment right at the impact point nudged toward player
+            const fragPos = new Vec3D(
+              ship.pos.x + fwd.x * Math.max(25, hit.dist - 12),
+              ship.pos.y + fwd.y * Math.max(25, hit.dist - 12),
+              ship.pos.z + fwd.z * Math.max(25, hit.dist - 12)
+            );
+            spawnPickup(sys, fragPos, pickOre, false);
+            audio.beep(660, 0.06, 0.14);
+            if (m.remaining === 0) E.pushInfo(`${hit.ent.name} DEPLETED`, '');
+          }
+        }
+      }
+    }
+  }
+
+  function stepPiratesAndPickups(dt, sys) {
+    if (ship.supercruise || ship.fsdState !== 'IDLE') return;
+
+    // 1. Respawn pirates periodically if below cap
+    if (combat.pirateRespawnTimer > 0) {
+      combat.pirateRespawnTimer -= dt;
+      if (combat.pirateRespawnTimer <= 0 && pirates.length < 3) {
+        spawnPirateInSystem(sys, pirates.length + Math.floor(Math.random() * 10));
+      }
+    }
+
+    // 2. Update Pirate AI
+    const nearStationSafe = sys.station && ship.pos.distTo(sys.station.pos) < 3400;
+
+    for (let i = pirates.length - 1; i >= 0; i--) {
+      const ent = pirates[i];
+      const p = ent._p4Pirate;
+      if (!p) continue;
+
+      if (p.firingFlash > 0) {
+        p.firingFlash -= dt;
+        ent.radarColor = (Math.floor(p.firingFlash * 16) % 2 === 0) ? '#ffffff' : '#ff3b3b';
+      } else {
+        ent.radarColor = p.hostile ? '#ff2e2e' : '#ff8822';
+      }
+
+      if (p.shieldRegenDelay > 0) p.shieldRegenDelay -= dt;
+      else if (p.shields < p.maxShields) p.shields = Math.min(p.maxShields, p.shields + 4.5 * dt);
+
+      const dPlayer = ent.pos.distTo(ship.pos);
+      const detectRange = ship.silentRunning ? 520 : 2500;
+
+      // Pirate scan & aggro logic (don't attack docked or station-safe players)
+      if (!p.hostile && !nearStationSafe && dock.status !== 'DOCKED' && dPlayer < detectRange) {
+        if (!p.scannedPlayer) {
+          p.scannedPlayer = true;
+          const hasLoot = P3.getCargoUsed() > 0 || cmdr.bounties > 0;
+          if (hasLoot || Math.random() < 0.45) {
+            p.hostile = true;
+            E.pushInfo(`${ent.name}: "${hasLoot ? 'NICE CARGO — HAND IT OVER!' : 'YOU PICKED THE WRONG BELT, CMDR!'}"`, 'warn');
+            audio.beep(420, 0.12, 0.18);
+          } else {
+            E.pushInfo(`${ent.name}: "Hmph... empty hold. Move along."`, '');
+          }
+        }
+      }
+
+      // Disengage if player flees far or enters station safe zone
+      if (p.hostile && (dPlayer > 5200 || nearStationSafe || dock.status === 'DOCKED')) {
+        p.hostile = false;
+      }
+
+      if (p.hostile) {
+        // Combat orbit & firing AI
+        const toP = new THREE.Vector3(ship.pos.x - ent.pos.x, ship.pos.y - ent.pos.y, ship.pos.z - ent.pos.z);
+        const dist = Math.max(1, toP.length());
+        const dirToP = toP.clone().divideScalar(dist);
+        const tangent = new THREE.Vector3(-dirToP.z * p.strafeDir, 0.15, dirToP.x * p.strafeDir).normalize();
+
+        // Approach if > 700m, strafe/orbit between 350m and 700m, peel if < 350m
+        let moveDir;
+        if (dist > 720) moveDir = dirToP.clone().multiplyScalar(0.85).addScaledVector(tangent, 0.35).normalize();
+        else if (dist < 320) moveDir = dirToP.clone().multiplyScalar(-0.6).addScaledVector(tangent, 0.8).normalize();
+        else moveDir = dirToP.clone().multiplyScalar(0.25).addScaledVector(tangent, 0.92).normalize();
+
+        const spd = p.arch.speed;
+        ent.vel.set(lerp(ent.vel.x, moveDir.x * spd, 2.2 * dt), lerp(ent.vel.y, moveDir.y * spd, 2.2 * dt), lerp(ent.vel.z, moveDir.z * spd, 2.2 * dt));
+        ent.pos.addScaled(ent.vel, dt);
+
+        // Orient mesh toward player while firing
+        ent.mesh.lookAt(
+          ent.mesh.position.x + dirToP.x * 50,
+          ent.mesh.position.y + dirToP.y * 50,
+          ent.mesh.position.z + dirToP.z * 50
+        );
+
+        p.fireCooldown -= dt;
+        if (p.fireCooldown <= 0 && dist < 1750) {
+          p.fireCooldown = 0.65 + Math.random() * 0.45;
+          p.firingFlash = 0.45;
+          const aim = dirToP.clone();
+          aim.x += (Math.random() - 0.5) * 0.055;
+          aim.y += (Math.random() - 0.5) * 0.055;
+          aim.z += (Math.random() - 0.5) * 0.055;
+          aim.normalize();
+          spawnProjectile(ent.pos, aim, 980, false, 0xff3b3b, 9.5, 6.5, ent.id);
+          sfx.enemyShot();
+        }
+      } else {
+        // Patrol belt
+        p.patrolAngle += 0.055 * dt;
+        const tx = p.homeCenter.x + Math.cos(p.patrolAngle) * p.patrolRadius;
+        const tz = p.homeCenter.z + Math.sin(p.patrolAngle) * p.patrolRadius;
+        const ty = p.homeCenter.y + Math.sin(p.patrolAngle * 2) * 180;
+        const dx = tx - ent.pos.x, dy = ty - ent.pos.y, dz = tz - ent.pos.z;
+        const d = Math.max(1, Math.hypot(dx, dy, dz));
+        const spd = p.arch.speed * 0.65;
+        ent.vel.set((dx / d) * spd, (dy / d) * spd, (dz / d) * spd);
+        ent.pos.addScaled(ent.vel, dt);
+        ent.mesh.lookAt(ent.mesh.position.x + dx, ent.mesh.position.y + dy, ent.mesh.position.z + dz);
+      }
+    }
+
+    // 3. Update Pickups (Ore Fragments & Dropped Canisters) + Cargo Scoop Magnet
+    for (let i = pickups.length - 1; i >= 0; i--) {
+      const ent = pickups[i];
+      const pk = ent._p4Pickup;
+      if (!pk) continue;
+      pk.ttl -= dt;
+      if (pk.ttl <= 0) { removeEntityFromSystem(sys, ent); continue; }
+
+      // Gently damp drift velocity
+      ent.vel.set(ent.vel.x * (1 - 0.35 * dt), ent.vel.y * (1 - 0.35 * dt), ent.vel.z * (1 - 0.35 * dt));
+      ent.pos.addScaled(ent.vel, dt);
+
+      const d = ent.pos.distTo(ship.pos);
+      if (combat.cargoScoop && dock.status !== 'DOCKED') {
+        // Helpful tractor pull inside 120m when moving reasonably slow
+        if (d < 120 && ship.vel.length() < 95) {
+          const pull = 75 * dt / Math.max(1, d);
+          ent.pos.x += (ship.pos.x - ent.pos.x) * pull;
+          ent.pos.y += (ship.pos.y - ent.pos.y) * pull;
+          ent.pos.z += (ship.pos.z - ent.pos.z) * pull;
+        }
+        if (d < 46) {
+          scoopPickup(sys, ent);
+        }
+      }
+    }
+  }
+
+  function stepFXAndProjectiles(dt, sys) {
+    // Update beams
+    for (let i = beams.length - 1; i >= 0; i--) {
+      const b = beams[i];
+      b.ttl -= dt;
+      if (b.ttl <= 0) {
+        fxGroup.remove(b.line); disposeObj(b.line); beams.splice(i, 1); continue;
+      }
+      b.line.material.opacity = clamp(b.ttl / b.maxTtl, 0, 1);
+      const pos = b.line.geometry.attributes.position;
+      pos.setXYZ(0, b.startWorld.x - ship.pos.x, b.startWorld.y - ship.pos.y, b.startWorld.z - ship.pos.z);
+      pos.setXYZ(1, b.endWorld.x - ship.pos.x, b.endWorld.y - ship.pos.y, b.endWorld.z - ship.pos.z);
+      pos.needsUpdate = true;
+    }
+
+    // Update projectiles & check hits
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const pr = projectiles[i];
+      pr.ttl -= dt;
+      pr.pos.addScaled(pr.vel, dt);
+
+      let remove = pr.ttl <= 0;
+      if (!remove) {
+        if (pr.fromPlayer) {
+          for (let j = pirates.length - 1; j >= 0; j--) {
+            const pir = pirates[j];
+            if (pr.pos.distTo(pir.pos) <= pir.radius + 14) {
+              damagePirate(sys, pir, pr.dmgShield, pr.dmgHull);
+              remove = true;
+              break;
+            }
+          }
+        } else {
+          if (pr.pos.distTo(ship.pos) <= 22) {
+            damagePlayer(pr.dmgShield, pr.dmgHull);
+            remove = true;
+          }
+        }
+      }
+
+      if (remove) {
+        fxGroup.remove(pr.mesh); disposeObj(pr.mesh); projectiles.splice(i, 1);
+      } else {
+        pr.mesh.position.set(pr.pos.x - ship.pos.x, pr.pos.y - ship.pos.y, pr.pos.z - ship.pos.z);
+      }
+    }
+
+    // Update explosions
+    for (let i = explosions.length - 1; i >= 0; i--) {
+      const ex = explosions[i];
+      ex.age += dt;
+      if (ex.age >= ex.maxAge) {
+        fxGroup.remove(ex.mesh); disposeObj(ex.mesh); explosions.splice(i, 1); continue;
+      }
+      const p = ex.age / ex.maxAge;
+      ex.mesh.scale.setScalar(1 + p * 6.5);
+      ex.mesh.material.opacity = 1 - p;
+      ex.mesh.position.set(ex.pos.x - ship.pos.x, ex.pos.y - ship.pos.y, ex.pos.z - ship.pos.z);
+    }
+  }
+
+  /* =========================================================================
+     06. HOOK INTO ship.update, ship.toggleFSD & hud.render
+     ========================================================================= */
+  const prevShipUpdate = ship.update.bind(ship);
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    if (combat.rebuyOpen) return;
+
+    if (combat.lastSystemObj !== sys) {
+      initSystemCombatAndMining(sys);
+    }
+
+    // Cargo scoop enforces 50% speed cap like landing gear in normal space
+    const scoopCap = combat.cargoScoop && !ship.supercruise && !ship.landingGear;
+    if (scoopCap) ship.landingGear = true;
+    prevShipUpdate(dt, inp, sys, aud, info, cb);
+    if (scoopCap) ship.landingGear = false;
+
+    if (ship.fsdState === 'WITCHSPACE') {
+      miningBeamLine.visible = false;
+      miningSpark.visible = false;
+      return;
+    }
+
+    stepWeaponsAndMining(dt, sys);
+    stepPiratesAndPickups(dt, sys);
+    stepFXAndProjectiles(dt, sys);
+  };
+
+  // Block FSD engagement when hardpoints or cargo scoop are deployed (authentic Elite rule!)
+  const prevToggleFSD = ship.toggleFSD.bind(ship);
+  ship.toggleFSD = function (forceSC, curSys, jumpSys, aud, info) {
+    if (!ship.supercruise && ship.fsdState === 'IDLE') {
+      if (combat.hardpoints) {
+        info('RETRACT HARDPOINTS [`] TO ENGAGE FSD', 'warn');
+        aud.speak('Retract hardpoints');
+        return;
+      }
+      if (combat.cargoScoop) {
+        info('RETRACT CARGO SCOOP [O] TO ENGAGE FSD', 'warn');
+        aud.speak('Retract cargo scoop');
+        return;
+      }
+    }
+    return prevToggleFSD(forceSC, curSys, jumpSys, aud, info);
+  };
+
+  // Wrap HUD render to draw Fire Group bars, Lead Reticle, Target Shields/Hull, Scoop Alignment & Mining Info
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (s.fsdState === 'WITCHSPACE' || gmap.isOpen || dock.status === 'DOCKED') return;
+
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h, cx = W * 0.5, cy = H * 0.5;
+
+    ctx.save();
+    ctx.translate(-s.gOffset.x * 250, s.gOffset.y * 250);
+
+    // 1. Red canopy damage vignette flash when taking fire
+    if (combat.underAttackTimer > 0) {
+      const a = clamp(combat.underAttackTimer / 1.6, 0, 1) * 0.38;
+      ctx.strokeStyle = `rgba(255, 35, 35, ${a})`;
+      ctx.lineWidth = 14;
+      ctx.strokeRect(7, 7, W - 14, H - 14);
+    }
+
+    // 2. Multicannon Predicted Lead Reticle (when Pirate locked in Fire Group 0)
+    if (combat.hardpoints && combat.fireGroup === 0 && target && target._p4Pirate && !s.supercruise) {
+      const rel = target.pos.sub(s.pos);
+      const dist = rel.length();
+      if (dist < WEAPON_SPEC.mcRange) {
+        const tF = dist / WEAPON_SPEC.mcSpeed;
+        const leadRel = new THREE.Vector3(
+          rel.x + (target.vel.x - s.vel.x * 0.45) * tF,
+          rel.y + (target.vel.y - s.vel.y * 0.45) * tF,
+          rel.z + (target.vel.z - s.vel.z * 0.45) * tF
+        );
+        const vLead = leadRel.project(cam);
+        if (vLead.z <= 1) {
+          const lx = (vLead.x * 0.5 + 0.5) * W, ly = (-vLead.y * 0.5 + 0.5) * H;
+          ctx.strokeStyle = '#ffdd55'; ctx.lineWidth = 1.4;
+          ctx.beginPath(); ctx.arc(lx, ly, 9, 0, Math.PI * 2); ctx.stroke();
+          ctx.fillStyle = '#ffdd55'; ctx.fillRect(lx - 1.5, ly - 1.5, 3, 3);
+        }
+      }
+    }
+
+    // 3. Hardpoint Weapons & Fire Group Side Brackets (Left/Right of Flight Arcs)
+    if (combat.deployProgress > 0.25 && !s.supercruise) {
+      const lx = cx - 220, rx = cx + 220;
+      ctx.font = 'bold 10px Consolas, monospace';
+      if (combat.fireGroup === 0) {
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#ffaa44';
+        ctx.fillText('[SPACE] 1F PULSE LASERS', lx, cy - 38);
+        ctx.fillStyle = s.cap.wep < 18 ? '#ff2e2e' : '#38d9ff';
+        ctx.fillText(`THERMAL // WEP ${Math.round(s.cap.wep)}%`, lx, cy - 24);
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#ffdd55';
+        ctx.fillText('[CTRL] 1G MULTICANNONS', rx, cy - 38);
+        ctx.fillStyle = combat.mcReloadTimer > 0 ? '#ff2e2e' : '#ffaa44';
+        ctx.fillText(
+          combat.mcReloadTimer > 0 ? 'RELOADING...' : `AMMO ${combat.mcClip} / ${combat.mcReserve}`,
+          rx, cy - 24
+        );
+      } else {
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#38d9ff';
+        ctx.fillText('[SPACE] 1D MINING LASER', lx, cy - 38);
+        ctx.fillText('RANGE 650 M // ASTEROIDS', lx, cy - 24);
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = combat.cargoScoop ? '#38ff7a' : '#ffaa44';
+        ctx.fillText(combat.cargoScoop ? 'CARGO SCOOP: OPEN [O]' : 'CARGO SCOOP: CLOSED [O]', rx, cy - 38);
+        const refEntries = Object.entries(cmdr.refinery).map(([k, v]) => `${k.toUpperCase()} ${v}%`).join(' | ');
+        ctx.fillStyle = '#38d9ff';
+        ctx.fillText(refEntries || 'REFINERY: EMPTY', rx, cy - 24);
+      }
+    }
+
+    // 4. Active Asteroid Mining Telemetry (below reticle)
+    if (combat.miningTargetInfo) {
+      const m = combat.miningTargetInfo;
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        `${m.name} // ORE REMAINING: ${m.remaining}% (${m.ores[0].ore.name} / ${m.ores[1].ore.name})`,
+        cx, cy + 88
+      );
+    }
+
+    // 5. Target Pirate Wanted / Shield / Hull Telemetry (above bottom-left target box)
+    if (target && target._p4Pirate) {
+      const p = target._p4Pirate;
+      const bx = cx - 385, by = H - 196;
+      ctx.fillStyle = 'rgba(24, 6, 4, 0.78)';
+      ctx.strokeStyle = '#ff3b3b';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(bx, by, 185, 44);
+      ctx.strokeRect(bx, by, 185, 44);
+
+      ctx.fillStyle = '#ff4444'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(`WANTED // ${fmtCr(p.bounty)}`, bx + 8, by + 13);
+
+      // Shield Bar
+      ctx.fillStyle = 'rgba(56,217,255,0.22)'; ctx.fillRect(bx + 8, by + 19, 169, 6);
+      ctx.fillStyle = '#38d9ff'; ctx.fillRect(bx + 8, by + 19, 169 * (p.shields / p.maxShields), 6);
+
+      // Hull Bar
+      ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(bx + 8, by + 29, 169, 6);
+      ctx.fillStyle = '#ff7100'; ctx.fillRect(bx + 8, by + 29, 169 * (p.hull / p.maxHull), 6);
+    }
+
+    // 6. Cargo Scoop Alignment Box (when Cargo Scoop deployed and targeting a Pickup)
+    if (combat.cargoScoop && !s.supercruise) {
+      const bx = cx - 385, by = H - 270;
+      ctx.fillStyle = 'rgba(8, 18, 26, 0.82)';
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.3;
+      ctx.fillRect(bx, by, 126, 68); ctx.strokeRect(bx, by, 126, 68);
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText('CARGO SCOOP [O]', bx + 8, by + 13);
+
+      const gx = bx + 63, gy = by + 42;
+      ctx.strokeStyle = 'rgba(56,217,255,0.4)';
+      ctx.strokeRect(gx - 26, gy - 16, 52, 32);
+
+      // Show closest or locked pickup
+      const pk = (target && target._p4Pickup) ? target : pickups.reduce((best, cur) =>
+        (!best || cur.pos.distTo(s.pos) < best.pos.distTo(s.pos)) ? cur : best, null);
+      if (pk) {
+        const rel = pk.pos.sub(s.pos);
+        const d = rel.length();
+        const loc = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(s.quat.clone().invert());
+        const px = gx + clamp(loc.x / 60, -1, 1) * 24;
+        const py = gy - clamp(loc.y / 60, -1, 1) * 14;
+        ctx.fillStyle = d < 120 ? '#38ff7a' : '#ffaa44';
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+        ctx.fillStyle = '#38d9ff'; ctx.font = '9px Consolas, monospace'; ctx.textAlign = 'right';
+        ctx.fillText(`${Math.round(d)}M`, bx + 120, by + 13);
+      } else {
+        ctx.fillStyle = 'rgba(56,217,255,0.65)'; ctx.font = '9px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('NO FRAGMENT NEAR', gx, gy + 3);
+      }
+    }
+
+    // 7. Pending Bounty Vouchers badge (top-right below header area)
+    if (cmdr.bounties > 0) {
+      ctx.fillStyle = '#38ff7a';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`BOUNTY CLAIMS: ${fmtCr(cmdr.bounties)} (REDEEM AT STARPORT)`, 22, 108);
+    }
+
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     07. ACTIONS, UI PILLS, REBUY MODAL & STARPORT CONTACTS TAB
+     ========================================================================= */
+  function toggleHardpoints(forceOn = null) {
+    if (ship.supercruise || dock.status === 'DOCKED') {
+      E.pushInfo('HARDPOINTS UNAVAILABLE IN SUPERCRUISE / DOCKED', 'warn');
+      return;
+    }
+    const next = forceOn === null ? !combat.hardpoints : !!forceOn;
+    if (next === combat.hardpoints) return;
+    combat.hardpoints = next;
+    audio.beep(next ? 720 : 480, 0.1, 0.18);
+    audio.speak(next ? 'Hardpoints deployed' : 'Hardpoints retracted');
+    E.pushInfo(next ? 'HARDPOINTS DEPLOYED' : 'HARDPOINTS RETRACTED', next ? 'cyan' : '');
+    updateP4Pills();
+  }
+
+  function cycleFireGroup() {
+    combat.fireGroup = (combat.fireGroup + 1) % 2;
+    combat.mcSpool = 0;
+    audio.beep(combat.fireGroup === 0 ? 820 : 940, 0.06, 0.15);
+    E.pushInfo(
+      combat.fireGroup === 0 ? 'FIRE GROUP 1 // COMBAT (PULSE + MULTICANNONS)' : 'FIRE GROUP 2 // MINING LASER',
+      'cyan'
+    );
+    updateP4Pills();
+  }
+
+  function toggleCargoScoop() {
+    if (ship.supercruise || dock.status === 'DOCKED') {
+      E.pushInfo('CARGO SCOOP UNAVAILABLE IN SUPERCRUISE / DOCKED', 'warn');
+      return;
+    }
+    combat.cargoScoop = !combat.cargoScoop;
+    audio.beep(combat.cargoScoop ? 660 : 440, 0.09, 0.16);
+    audio.speak(combat.cargoScoop ? 'Cargo scoop deployed' : 'Cargo scoop retracted');
+    E.pushInfo(combat.cargoScoop ? 'CARGO SCOOP DEPLOYED (50% SPEED CAP)' : 'CARGO SCOOP RETRACTED', 'cyan');
+    updateP4Pills();
+  }
+
+  function targetNearestHostile() {
+    let best = null, bestD = Infinity;
+    for (const p of pirates) {
+      const d = p.pos.distTo(ship.pos);
+      if (d < bestD) { bestD = d; best = p; }
+    }
+    if (best) {
+      E.setTarget(best);
+      audio.beep(920, 0.07, 0.16);
+      E.pushInfo(`THREAT LOCKED // ${best.name} (${(bestD / 1000).toFixed(1)} KM)`, 'warn');
+    } else {
+      E.pushInfo('NO HOSTILE CONTACTS IN RANGE', '');
+    }
+  }
+
+  // Styles & Rebuy Modal
+  const style = document.createElement('style');
+  style.id = 'p4-style';
+  style.textContent = `
+    #p4-combat-pills {
+      position:fixed;top:148px;left:22px;z-index:18;display:flex;gap:7px;flex-wrap:wrap;
+      font-family:Consolas,'Courier New',monospace;
+    }
+    .p4-pill {
+      background:rgba(24,10,2,0.82);color:#ffaa44;border:1px solid rgba(255,113,0,0.65);
+      padding:4px 9px;font-family:inherit;font-size:10px;letter-spacing:1.2px;cursor:pointer;
+    }
+    .p4-pill:hover { background:rgba(255,113,0,0.32); }
+    .p4-pill.on { border-color:#38d9ff;color:#38d9ff;background:rgba(12,26,38,0.88);box-shadow:0 0 8px rgba(56,217,255,0.45); }
+    #p4-rebuy {
+      position:fixed;inset:0;z-index:50;display:none;align-items:center;justify-content:center;
+      background:radial-gradient(circle, rgba(50,6,6,0.9), rgba(6,2,2,0.97));
+      font-family:Consolas,'Courier New',monospace;color:#ffaa44;
+    }
+    #p4-rebuy.open { display:flex; }
+    .p4-rebuy-card {
+      width:460px;max-width:92vw;border:2px solid #ff3b3b;background:rgba(16,4,4,0.95);
+      padding:24px 28px;box-shadow:0 0 40px rgba(255,40,40,0.35);
+    }
+    .p4-rebuy-card h2 { margin:0 0 10px 0;color:#ff4444;letter-spacing:4px;font-size:22px; }
+  `;
+  document.head.appendChild(style);
+
+  const p4Pills = document.createElement('div');
+  p4Pills.id = 'p4-combat-pills';
+  document.body.appendChild(p4Pills);
+
+  function updateP4Pills() {
+    if (dock.status === 'DOCKED' || gmap.isOpen || ship.supercruise || ship.fsdState !== 'IDLE') {
+      p4Pills.innerHTML = '';
+      return;
+    }
+    p4Pills.innerHTML = `
+      <button class="p4-pill ${combat.hardpoints ? 'on' : ''}" id="p4-p-hp">HARDPOINTS [\`]: ${combat.hardpoints ? 'OUT' : 'IN'}</button>
+      <button class="p4-pill ${combat.fireGroup === 1 ? 'on' : ''}" id="p4-p-fg">GRP [.]: ${combat.fireGroup === 0 ? 'COMBAT' : 'MINING'}</button>
+      <button class="p4-pill ${combat.cargoScoop ? 'on' : ''}" id="p4-p-sc">SCOOP [O]: ${combat.cargoScoop ? 'OPEN' : 'SHUT'}</button>
+      <button class="p4-pill" id="p4-p-th">TARGET PIRATE [/]</button>
+    `;
+    document.getElementById('p4-p-hp').onclick = () => toggleHardpoints();
+    document.getElementById('p4-p-fg').onclick = () => cycleFireGroup();
+    document.getElementById('p4-p-sc').onclick = () => toggleCargoScoop();
+    document.getElementById('p4-p-th').onclick = () => targetNearestHostile();
+  }
+
+  const rebuyModal = document.createElement('div');
+  rebuyModal.id = 'p4-rebuy';
+  rebuyModal.innerHTML = `
+    <div class="p4-rebuy-card">
+      <h2>SHIP DESTROYED</h2>
+      <div style="font-size:12px;opacity:0.85;margin-bottom:14px;">ESCAPE POD RECOVERED BY PILOTS FEDERATION SEARCH & RESCUE.</div>
+      <div id="p4-rebuy-details" style="font-size:12px;line-height:1.7;margin-bottom:18px;"></div>
+      <button class="elite-btn" id="p4-rebuy-btn" style="width:100%;">REBUY SIDEWINDER MK I</button>
+    </div>
+  `;
+  document.body.appendChild(rebuyModal);
+  document.getElementById('p4-rebuy-btn').onclick = respawnAfterRebuy;
+
+  // Inject CONTACTS / BOUNTIES tab directly into Phase 3's Starport Services console
+  const spEl = document.getElementById('p3-starport');
+  const spTabs = spEl?.querySelector('.p3-sp-tabs');
+  const spBody = document.getElementById('p3-sp-body');
+  let contactsBtn = null;
+
+  function renderContactsTab() {
+    if (!spBody) return;
+    const ammoMissing = (WEAPON_SPEC.mcMagSize - combat.mcClip) + (WEAPON_SPEC.mcMaxReserve - combat.mcReserve);
+    const ammoCost = Math.ceil(ammoMissing * 0.5);
+    const refRows = Object.entries(cmdr.refinery)
+      .map(([k, v]) => `<div>${k.toUpperCase()}: <b>${v}%</b> (Next 100% → Cargo Hold)</div>`)
+      .join('') || '<div style="opacity:0.7;">All refinery bins empty.</div>';
+
+    spBody.innerHTML = `
+      <div class="p3-grid-2">
+        <div class="p3-card">
+          <h3>AUTHORITY CONTACT // BOUNTY CLAIMS</h3>
+          <p style="font-size:12px;opacity:0.85;">Redeem combat bounty vouchers issued by System Security.</p>
+          <div style="font-size:18px;color:#38ff7a;font-weight:bold;margin:12px 0;">
+            PENDING VOUCHERS: ${fmtCr(cmdr.bounties)}
+          </div>
+          <button class="p3-sbtn green" id="p4-redeem-btn" ${cmdr.bounties <= 0 ? 'disabled' : ''}>
+            REDEEM ALL BOUNTIES (+${fmtCr(cmdr.bounties)})
+          </button>
+          <div style="margin-top:14px;font-size:11px;opacity:0.85;line-height:1.6;">
+            <div>CONFIRMED PIRATE KILLS: <b>${cmdr.kills}</b></div>
+            <div>CAREER BOUNTIES EARNED: <b>${fmtCr(cmdr.totalBountiesEarned)}</b></div>
+          </div>
+        </div>
+        <div class="p3-card">
+          <h3>MUNITIONS &amp; REFINERY HOPPER</h3>
+          <div style="font-size:12px;margin-bottom:10px;">
+            MULTICANNON AMMO: <b>${combat.mcClip + combat.mcReserve} / ${WEAPON_SPEC.mcMagSize + WEAPON_SPEC.mcMaxReserve}</b>
+          </div>
+          <button class="p3-sbtn cyan" id="p4-restock-btn" ${ammoMissing <= 0 || cmdr.credits < ammoCost ? 'disabled' : ''}>
+            RESTOCK AMMO (${fmtCr(ammoCost)})
+          </button>
+          <h3 style="margin-top:18px;">REFINERY BINS</h3>
+          <div style="font-size:12px;line-height:1.7;">${refRows}</div>
+          <div style="margin-top:10px;font-size:11px;opacity:0.75;">
+            Tip: Sell refined Bauxite, Titanium, Silver &amp; Gold in the <b>COMMODITY MARKET</b> tab!
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('p4-redeem-btn')?.addEventListener('click', () => {
+      if (cmdr.bounties <= 0) return;
+      const amt = cmdr.bounties;
+      cmdr.credits += amt;
+      cmdr.bounties = 0;
+      P3.saveCmdr();
+      document.getElementById('p3-sp-cr').textContent = fmtCr(cmdr.credits);
+      audio.beep(1040, 0.14, 0.22);
+      audio.speak('Bounty vouchers redeemed');
+      E.pushInfo(`BOUNTIES REDEEMED // +${fmtCr(amt)}`, 'cyan');
+      syncContactsLabel();
+      renderContactsTab();
+    });
+
+    document.getElementById('p4-restock-btn')?.addEventListener('click', () => {
+      if (ammoMissing <= 0 || cmdr.credits < ammoCost) return;
+      cmdr.credits -= ammoCost;
+      combat.mcClip = WEAPON_SPEC.mcMagSize;
+      combat.mcReserve = WEAPON_SPEC.mcMaxReserve;
+      combat.mcReloadTimer = 0;
+      P3.saveCmdr();
+      document.getElementById('p3-sp-cr').textContent = fmtCr(cmdr.credits);
+      audio.beep(880, 0.09, 0.18);
+      audio.speak('Munitions restocked');
+      renderContactsTab();
+    });
+  }
+
+  function syncContactsLabel() {
+    if (!contactsBtn) return;
+    contactsBtn.textContent = cmdr.bounties > 0 ? `CONTACTS (${fmtCr(cmdr.bounties)})` : 'CONTACTS / BOUNTIES';
+  }
+
+  if (spTabs) {
+    contactsBtn = document.createElement('button');
+    contactsBtn.className = 'p3-tab';
+    contactsBtn.id = 'p4-tab-contacts';
+    contactsBtn.textContent = 'CONTACTS / BOUNTIES';
+    const gmapTab = document.getElementById('p3-sp-gmap');
+    spTabs.insertBefore(contactsBtn, gmapTab || null);
+
+    contactsBtn.onclick = () => {
+      spTabs.querySelectorAll('.p3-tab').forEach(b => b.classList.remove('active'));
+      contactsBtn.classList.add('active');
+      audio.beep(780, 0.05, 0.14);
+      renderContactsTab();
+    };
+    spTabs.querySelectorAll('.p3-tab[data-tab]').forEach(b => {
+      b.addEventListener('click', () => contactsBtn.classList.remove('active'));
+    });
+
+    // Keep badge updated whenever Starport Services opens
+    new MutationObserver(() => {
+      if (spEl.classList.contains('open')) {
+        contactsBtn.classList.remove('active');
+        syncContactsLabel();
+        if (cmdr.bounties > 0) E.pushInfo(`BOUNTY CLAIMS READY (${fmtCr(cmdr.bounties)}) // OPEN CONTACTS TAB`, 'cyan');
+      }
+      updateP4Pills();
+    }).observe(spEl, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  /* =========================================================================
+     08. KEYBOARD & MOUSE WEAPON INPUTS + PERIODIC SYNC
+     ========================================================================= */
+  function isFlightActive() {
+    const ov = document.getElementById('overlay');
+    return ov && ov.classList.contains('hidden') && !gmap.isOpen && dock.status !== 'DOCKED' && !combat.rebuyOpen;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch) return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+    if (!isFlightActive()) return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      combat.firingPrimary = true;
+      return;
+    }
+    if (e.code === 'ControlLeft' || e.code === 'ControlRight') {
+      e.preventDefault();
+      combat.firingSecondary = true;
+      return;
+    }
+    if (e.repeat) return;
+
+    if (e.code === 'Backquote') {
+      e.preventDefault(); toggleHardpoints();
+    } else if (e.code === 'Period' || e.code === 'Comma') {
+      e.preventDefault(); cycleFireGroup();
+    } else if (e.code === 'KeyO') {
+      e.preventDefault(); toggleCargoScoop();
+    } else if (e.code === 'Slash') {
+      e.preventDefault(); targetNearestHostile();
+    }
+  }, true);
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') combat.firingPrimary = false;
+    if (e.code === 'ControlLeft' || e.code === 'ControlRight') combat.firingSecondary = false;
+  }, true);
+
+  // Optional Left-Click on viewport fires primary weapon when hardpoints are already deployed
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (e.button === 0 && isFlightActive() && combat.hardpoints) {
+      combat.firingPrimary = true;
+    }
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (e.button === 0) combat.firingPrimary = false;
+  });
+  window.addEventListener('blur', () => {
+    combat.firingPrimary = false;
+    combat.firingSecondary = false;
+  });
+
+  // Update bottom hints bar & periodically refresh pills
+  const hintBar = Array.from(document.body.children).find(
+    el => el.tagName === 'DIV' && el.textContent.includes('ARROWS: PITCH/YAW')
+  );
+  if (hintBar) {
+    hintBar.textContent =
+      'SPACE: LASER | CTRL: MULTICANNON | `: HARDPOINTS | .: FIRE GRP | O: SCOOP | /: PIRATE | 8/9: DOCK | B: GALAXY | J: FSD';
+  }
+
+  let pillTick = 0;
+  E.addTickHook((dt) => {
+    pillTick += dt;
+    if (pillTick >= 0.5) {
+      pillTick = 0;
+      updateP4Pills();
+    }
+  });
+
+  // Initialize pirates & mineable asteroids for starting system immediately
+  initSystemCombatAndMining(E.getSystem());
+  updateP4Pills();
+
+  window.ELITE_PHASE4 = {
+    combat, pirates, pickups,
+    toggleHardpoints, cycleFireGroup, toggleCargoScoop, targetNearestHostile
+  };
+
+  E.pushInfo('PHASE 4 ONLINE // [SPACE/CTRL] FIRE • [.] MINING • [/] LOCK PIRATE', 'cyan');
+})();
+</script>
   
 </body>
 </html>
