@@ -13451,6 +13451,402 @@
   E.pushInfo('UI QoL ONLINE // [-] SC ASSIST • [F8] HUD THEME • [F9] KEYS • [F10] CLEAN HUD', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PATCH 6.4 (APPEND-ONLY): SIMPLIFIED KEYBOARD CONTROLS SETTING
+     - Toggleable SIMPLE vs CLASSIC keyboard mode (Key ['], Toolbar, Pause Modal)
+     - A/D & Arrows turn smoothly (2.15x yaw) with gentle Auto-Bank & Auto-Level
+     - Smart W/S throttle with 0% brake detent + Hold [C] Auto-Face Locked Target
+     - Automatic Landing Override (A/D strafe when Landing Gear is deployed)
+     Requires ELITE_PHASE2 (auto-integrates Patch 1.1 & Phases 3-6.3).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE SIMPLE KEYS] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3 = window.ELITE_PHASE3 || null;
+  const P6 = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+
+  const { ship, audio, hud, gmap } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  /* =========================================================================
+     01. PERSISTENT SETTING STATE
+     ========================================================================= */
+  const STORE_KEY = 'elite_core_simple_keys_v1';
+  const saved = localStorage.getItem(STORE_KEY);
+
+  const cfg = {
+    enabled: saved === null ? true : saved === '1', // Defaults ON for immediate relief
+    autoBank: true,
+    yawBoost: 2.15,
+    pitchBoost: 1.15
+  };
+
+  function saveCfg() {
+    try { localStorage.setItem(STORE_KEY, cfg.enabled ? '1' : '0'); } catch (_) {}
+  }
+
+  const held = {
+    w: false, s: false, a: false, d: false,
+    q: false, e: false, r: false, f: false,
+    c: false, alt: false
+  };
+
+  const state = {
+    prevThrottle: 0,
+    brakeDetent: 0,
+    detentLocked: false,
+    alignActive: false,
+    alignLabel: ''
+  };
+
+  function clearHeld() {
+    for (const k in held) held[k] = false;
+    state.alignActive = false;
+  }
+
+  function isDocked() {
+    return P61 ? P61.odock.status === 'DOCKED' : (P3?.dock?.status === 'DOCKED');
+  }
+  function isInBay() {
+    return P61 ? P61.odock.inBay : !!P3?.dock?.inBay;
+  }
+  function isAutoPilot() {
+    return P61 ? P61.odock.autoMode !== 'OFF' : (P3?.dock?.autoMode && P3.dock.autoMode !== 'OFF');
+  }
+  function isFlightActive() {
+    const ov = document.getElementById('overlay');
+    if (ov && !ov.classList.contains('hidden')) return false;
+    if (gmap?.isOpen || P6?.smap?.isOpen || isDocked()) return false;
+    if (document.getElementById('p4-rebuy')?.classList.contains('open')) return false;
+    return true;
+  }
+
+  /* =========================================================================
+     02. SIMPLE CONTROLS PHYSICS & AUTO-ALIGN WRAPPER ON ship.update
+     ========================================================================= */
+  const prevShipUpdate = ship.update.bind(ship);
+  const _fwd = new THREE.Vector3();
+  const _right = new THREE.Vector3();
+  const _up = new THREE.Vector3();
+  const _targetDir = new THREE.Vector3();
+  const _dq = new THREE.Quaternion();
+  const _targetQ = new THREE.Quaternion();
+
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    state.alignActive = false;
+    state.alignLabel = '';
+
+    if (!cfg.enabled || isDocked() || isAutoPilot() || ship.fsdState === 'WITCHSPACE') {
+      state.prevThrottle = ship.throttle;
+      return prevShipUpdate(dt, inp, sys, aud, info, cb);
+    }
+
+    // 1. Smart W/S Throttle: Faster ramp + clean 0% brake stop detent
+    if (state.brakeDetent > 0) state.brakeDetent = Math.max(0, state.brakeDetent - dt);
+
+    if (held.s) {
+      if (state.prevThrottle > 0.005 && ship.throttle <= 0.005 && !ship.supercruise) {
+        ship.throttle = 0;
+        state.brakeDetent = 0.48;
+        state.detentLocked = true;
+      } else if (state.detentLocked) {
+        if (state.brakeDetent > 0) ship.throttle = 0;
+        else state.detentLocked = false;
+      } else {
+        ship.throttle = clamp(ship.throttle - 0.58 * dt, ship.supercruise ? 0 : -1, 1);
+      }
+    } else {
+      state.detentLocked = false;
+      if (held.w) {
+        ship.throttle = clamp(ship.throttle + 0.58 * dt, -1, 1);
+      }
+    }
+
+    // 2. Remap A/D -> Smooth Turning (Yaw) unless Landing Gear is down or Alt is held
+    const landingStrafe = ship.landingGear || held.alt;
+    const adAxis = (held.d ? 1 : 0) - (held.a ? 1 : 0);
+    const qeAxis = (held.e ? 1 : 0) - (held.q ? 1 : 0);
+
+    // Combine Arrow Left/Right (inp.yaw) + A/D turning smoothly
+    const rawYaw = clamp((inp.yaw || 0) + (landingStrafe ? 0 : adAxis), -1, 1);
+    const simpleYaw = rawYaw * cfg.yawBoost;
+    const simplePitch = clamp(inp.pitch || 0, -1, 1) * cfg.pitchBoost;
+    const simpleStrafeX = landingStrafe ? adAxis : 0;
+
+    // 3. Gentle Auto-Bank into turns & smooth Auto-Level upright in open space
+    let simpleRoll = qeAxis;
+    if (cfg.autoBank && Math.abs(qeAxis) < 0.05 && ship.flightAssist && !isInBay()) {
+      _fwd.set(0, 0, -1).applyQuaternion(ship.quat);
+      _right.set(1, 0, 0).applyQuaternion(ship.quat);
+      _up.set(0, 1, 0).applyQuaternion(ship.quat);
+
+      // Pause auto-leveling during steep vertical climbs or upside-down loops
+      if (Math.abs(_fwd.y) < 0.80 && _up.y > 0.25) {
+        const targetRightY = -0.26 * clamp(rawYaw, -1, 1);
+        const bankErr = _right.y - targetRightY;
+        simpleRoll = clamp(bankErr * 1.45, -0.58, 0.58);
+      }
+    }
+
+    const modInp = {
+      pitch: simplePitch,
+      yaw: simpleYaw,
+      roll: simpleRoll,
+      strafeX: simpleStrafeX,
+      strafeY: inp.strafeY || 0
+    };
+
+    // 4. Hold [C] -> Smooth Auto-Align Nose to Locked Target (or Level with Landing Pad in Bay)
+    if (held.c) {
+      const st = sys.station;
+      const clearedPad = P61?.odock?.status === 'CLEARED' ? P61.odock.pad : (P3?.dock?.status === 'CLEARED' ? P3.dock.pad : null);
+
+      if (isInBay() && st && clearedPad) {
+        _targetQ.copy(st.mesh.quaternion).multiply(clearedPad.localQuat).normalize();
+        ship.quat.slerp(_targetQ, 1 - Math.exp(-4.5 * dt));
+        ship.angVel.multiplyScalar(0.5);
+        modInp.pitch = 0; modInp.yaw = 0; modInp.roll = 0;
+        state.alignActive = true;
+        state.alignLabel = `LEVELING TO PAD ${clearedPad.label}`;
+      } else {
+        const tgt = E.getTarget();
+        let hasDir = false;
+        if (tgt) {
+          if (tgt.isStarSystem && tgt.systemData) {
+            _targetDir.copy(ship.jumpDir(sys.data, tgt.systemData));
+            hasDir = true;
+          } else if (tgt.pos) {
+            const rel = tgt.pos.sub(ship.pos);
+            if (rel.length() > 1) {
+              _targetDir.set(rel.x, rel.y, rel.z).normalize();
+              hasDir = true;
+            }
+          }
+        }
+        if (hasDir) {
+          _fwd.set(0, 0, -1).applyQuaternion(ship.quat).normalize();
+          const dot = _fwd.dot(_targetDir);
+          if (dot < -0.999) {
+            _dq.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+          } else {
+            _dq.setFromUnitVectors(_fwd, _targetDir);
+          }
+          _targetQ.copy(_dq).multiply(ship.quat).normalize();
+          ship.quat.slerp(_targetQ, 1 - Math.exp(-3.8 * dt));
+          ship.angVel.multiplyScalar(0.5);
+          modInp.pitch = 0; modInp.yaw = 0;
+          state.alignActive = true;
+          state.alignLabel = `AUTO-ALIGN // ${tgt.name}`;
+        }
+      }
+    }
+
+    prevShipUpdate(dt, modInp, sys, aud, info, cb);
+    state.prevThrottle = ship.throttle;
+  };
+
+  /* =========================================================================
+     03. HUD VISUAL INDICATORS (AUTO-ALIGN & LANDING OVERRIDE BADGES)
+     ========================================================================= */
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (!cfg.enabled || s.fsdState === 'WITCHSPACE' || gmap?.isOpen || P6?.smap?.isOpen || isDocked()) return;
+
+    const ctx = hud.ctx;
+    const cx = hud.w * 0.5, cy = hud.h * 0.5;
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    if (state.alignActive) {
+      ctx.fillStyle = '#38ff7a';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(`◈ ${state.alignLabel}`, cx, cy - 36);
+    } else if (s.landingGear || held.alt) {
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillText('LANDING OVERRIDE: [A/D] SIDE STRAFE • [R/F] UP/DOWN', cx, cy + 168);
+    }
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     04. SETTINGS UI (TOOLBAR BUTTON, LAUNCH/PAUSE SETTING & CONTROLS TABLE)
+     ========================================================================= */
+  const SIMPLE_MODAL_HTML = `
+    <div class="ctrl-row"><span>Turn Left / Right</span><kbd>A / D (or LEFT / RIGHT)</kbd></div>
+    <div class="ctrl-row"><span>Pitch Nose Up / Down</span><kbd>UP / DOWN (or I / K)</kbd></div>
+    <div class="ctrl-row"><span>Speed Up / Brake &amp; Reverse</span><kbd>W / S (0% Stop Detent)</kbd></div>
+    <div class="ctrl-row"><span>Instant Stop / 50% / 75% / Full</span><kbd>X / 5 / 7 / 0</kbd></div>
+    <div class="ctrl-row"><span>Auto-Face Locked Target</span><kbd>HOLD C</kbd></div>
+    <div class="ctrl-row"><span>Up / Down &amp; Side Strafe</span><kbd>R / F &nbsp;(ALT+A/D Strafe)</kbd></div>
+    <div class="ctrl-row"><span>Manual Roll (Auto-Levels)</span><kbd>Q / E</kbd></div>
+    <div class="ctrl-row"><span>Boost / Supercruise Assist</span><kbd>SHIFT / - (MINUS)</kbd></div>
+    <div class="ctrl-row"><span>3D Galaxy Map / 2D Sys Map</span><kbd>B / \\</kbd></div>
+    <div class="ctrl-row"><span>Hyperspace / Supercruise</span><kbd>J (SHIFT+J: SC)</kbd></div>
+    <div class="ctrl-row"><span>Request Dock / Auto-Dock</span><kbd>8 / 9</kbd></div>
+    <div class="ctrl-row"><span>Landing Gear (Enables A/D Strafe)</span><kbd>L</kbd></div>
+    <div class="ctrl-row"><span>Fire Laser / Multicannon</span><kbd>SPACE / CTRL</kbd></div>
+    <div class="ctrl-row"><span>Target Ahead / Pirate / Nav</span><kbd>T / / / 1</kbd></div>
+    <div class="ctrl-row"><span>PIPs (SYS / ENG / WEP / RST)</span><kbd>F1 / F2 / F3 / F4</kbd></div>
+    <div class="ctrl-row"><span>Switch Simple / Classic Keys</span><kbd>' (APOSTROPHE)</kbd></div>
+  `;
+
+  const overlay = document.getElementById('overlay');
+  const modal = overlay?.querySelector('.modal');
+  const modalGrid = overlay?.querySelector('.controls-grid');
+  const classicModalHTML = modalGrid ? modalGrid.innerHTML : '';
+
+  // Inject prominent Control Mode Setting Banner inside Launch / Pause Modal
+  let modalToggleBtn = null;
+  let modalModeDesc = null;
+  if (modal && modalGrid) {
+    const settingBar = document.createElement('div');
+    settingBar.id = 'p64-modal-setting';
+    settingBar.style.cssText = [
+      'display:flex', 'justify-content:space-between', 'align-items:center', 'gap:12px',
+      'padding:9px 14px', 'margin-bottom:14px',
+      'background:rgba(12,28,42,0.82)', 'border:1px solid #38d9ff',
+      'font-size:11px', 'letter-spacing:1px'
+    ].join(';');
+    settingBar.innerHTML = `
+      <div>
+        <div style="color:#38d9ff;font-weight:bold;letter-spacing:1.6px;">FLIGHT CONTROL PRESET</div>
+        <div id="p64-modal-desc" style="opacity:0.86;margin-top:2px;"></div>
+      </div>
+      <button id="p64-modal-btn" style="background:rgba(56,217,255,0.2);color:#fff;border:1px solid #38d9ff;padding:7px 14px;font-family:Consolas,monospace;font-size:11px;letter-spacing:1.5px;cursor:pointer;white-space:nowrap;"></button>
+    `;
+    modal.insertBefore(settingBar, modalGrid);
+    modalToggleBtn = document.getElementById('p64-modal-btn');
+    modalModeDesc = document.getElementById('p64-modal-desc');
+    modalToggleBtn.onclick = () => toggleSimpleMode();
+  }
+
+  // Add Toggle Button to QoL Toolbar (or Top-Left Header if QoL patch isn't present)
+  const hostBar = document.getElementById('qol-toolbar') || document.getElementById('sys-header');
+  const hudToggleBtn = document.createElement('button');
+  hudToggleBtn.id = 'p64-hud-btn';
+  if (!document.getElementById('qol-toolbar')) {
+    hudToggleBtn.style.cssText =
+      'margin-top:6px;margin-left:6px;pointer-events:auto;display:inline-block;background:rgba(56,217,255,0.16);color:#38d9ff;border:1px solid #38d9ff;padding:3px 9px;font-family:Consolas,monospace;font-size:10px;letter-spacing:1.2px;cursor:pointer;';
+  }
+  hudToggleBtn.onclick = () => toggleSimpleMode();
+  hostBar?.appendChild(hudToggleBtn);
+
+  function syncSettingsUI() {
+    hudToggleBtn.textContent = `SIMPLE KEYS [']: ${cfg.enabled ? 'ON' : 'OFF'}`;
+    hudToggleBtn.classList.toggle('qol-on', cfg.enabled);
+
+    if (modalToggleBtn && modalModeDesc) {
+      modalToggleBtn.textContent = cfg.enabled ? 'MODE: SIMPLIFIED (EASY)' : 'MODE: CLASSIC ELITE';
+      modalToggleBtn.style.borderColor = cfg.enabled ? '#38ff7a' : '#ff7100';
+      modalToggleBtn.style.color = cfg.enabled ? '#38ff7a' : '#ffbb55';
+      modalModeDesc.textContent = cfg.enabled
+        ? 'A/D & Arrows turn smoothly with auto-bank, 0% stop detent, and Hold [C] to auto-face target.'
+        : 'Original Elite 6DoF scheme: A/D lateral strafe, slower yaw, manual roll & throttle.';
+    }
+    if (modalGrid) {
+      modalGrid.innerHTML = cfg.enabled ? SIMPLE_MODAL_HTML : classicModalHTML;
+    }
+
+    // Keep bottom hint bar synced with active control mode
+    const hint = document.getElementById('qol-hint-bar') ||
+      Array.from(document.body.children).find(el => el.tagName === 'DIV' && el.textContent.includes('ARROWS'));
+    if (hint) {
+      hint.textContent = cfg.enabled
+        ? "SIMPLE KEYS ['']: W/S SPEED • A/D OR ARROWS TURN • UP/DN PITCH • HOLD C: FACE TARGET • 8/9: DOCK • B: GALAXY • J: JUMP"
+        : "CLASSIC KEYS ['']: ARROWS: PITCH/YAW • Q/E: ROLL • W/S: SPEED • A/D: STRAFE • 8/9: DOCK • B: GALAXY • J: JUMP";
+    }
+  }
+
+  function toggleSimpleMode(force = null) {
+    cfg.enabled = force === null ? !cfg.enabled : !!force;
+    saveCfg();
+    clearHeld();
+    if (cfg.enabled && !ship.flightAssist) ship.flightAssist = true;
+    syncSettingsUI();
+    audio.beep(cfg.enabled ? 900 : 520, 0.07, 0.16);
+    E.pushInfo(
+      cfg.enabled
+        ? "SIMPLIFIED KEYBOARD ON // A/D TURN • AUTO-BANK • HOLD [C] FACE TARGET"
+        : "CLASSIC ELITE KEYBOARD RESTORED",
+      cfg.enabled ? 'cyan' : ''
+    );
+  }
+
+  /* =========================================================================
+     05. KEYBOARD LISTENERS (SAFE WITH PATCH 1.1 SYNTHETIC EVENTS)
+     ========================================================================= */
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch) return; // Ignore Patch 1.1 synthetic stick events
+    if (document.activeElement?.tagName === 'INPUT') return;
+
+    // Hotkey ['] (Apostrophe) toggles Simple vs Classic mode anytime (even in Pause Menu)
+    if (e.code === 'Quote' && !e.repeat) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toggleSimpleMode();
+      return;
+    }
+
+    if (!isFlightActive()) return;
+
+    switch (e.code) {
+      case 'KeyW': held.w = true; break;
+      case 'KeyS': held.s = true; break;
+      case 'KeyA': held.a = true; break;
+      case 'KeyD': held.d = true; break;
+      case 'KeyQ': held.q = true; break;
+      case 'KeyE': held.e = true; break;
+      case 'KeyR': held.r = true; break;
+      case 'KeyF': held.f = true; break;
+      case 'KeyC': held.c = true; break;
+      case 'AltLeft':
+      case 'AltRight': held.alt = true; break;
+    }
+  }, true);
+
+  window.addEventListener('keyup', (e) => {
+    if (e._elitePatch) return;
+    switch (e.code) {
+      case 'KeyW': held.w = false; break;
+      case 'KeyS': held.s = false; state.detentLocked = false; break;
+      case 'KeyA': held.a = false; break;
+      case 'KeyD': held.d = false; break;
+      case 'KeyQ': held.q = false; break;
+      case 'KeyE': held.e = false; break;
+      case 'KeyR': held.r = false; break;
+      case 'KeyF': held.f = false; break;
+      case 'KeyC': held.c = false; break;
+      case 'AltLeft':
+      case 'AltRight': held.alt = false; break;
+    }
+  }, true);
+
+  window.addEventListener('blur', clearHeld);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearHeld(); });
+
+  syncSettingsUI();
+
+  window.ELITE_SIMPLE_KEYS = { cfg, toggleSimpleMode, syncSettingsUI };
+
+  E.pushInfo(
+    cfg.enabled
+      ? "SIMPLE KEYBOARD ACTIVE ['] // A/D TURN • W/S SPEED • HOLD [C] FACE TARGET"
+      : "SIMPLE KEYBOARD AVAILABLE // PRESS ['] TO ENABLE",
+    'cyan'
+  );
+})();
+</script>
   
 </body>
 </html>
