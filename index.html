@@ -10037,6 +10037,2730 @@
   E.pushInfo('PHASE 6 ONLINE // [\\] 2D SYSTEM MAP • [=] SUPERCRUISE ORBIT LINES', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     PATCH 6.1 (APPEND-ONLY): DOCKING FIX, SMOOTH AUTO-DOCK, 10x INTERIOR & UI OVERHAUL
+     Requires ELITE_PHASE2 & ELITE_PHASE3 (integrates PHASE4, PHASE5, PHASE6).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  const P3 = window.ELITE_PHASE3;
+  if (!E || !P3 || typeof THREE === 'undefined') {
+    console.warn('[ELITE DOCKING OVERHAUL] Requires ELITE_PHASE2 and ELITE_PHASE3.');
+    return;
+  }
+
+  const P4 = window.ELITE_PHASE4 || null;
+  const P5 = window.ELITE_PHASE5 || null;
+
+  const { ship, audio, hud, gmap } = E;
+  const { cmdr } = P3;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const fmtCr = (n) => `${Math.round(n).toLocaleString()} CR`;
+
+  /* =========================================================================
+     01. ECONOMY-THEMED PALETTES & PROCEDURAL CANVAS TEXTURES (ZERO EXTERNAL ASSETS)
+     ========================================================================= */
+  const ECON_THEMES = {
+    Agriculture: {
+      wallBase: '#1d2722', panel: '#2a3830', accent: '#38ff7a', accentHex: 0x38ff7a,
+      stripHex: 0xc8ffdd, glowHex: 0x44ee88, ribHex: 0x3c4d44, lightA: 0xd8ffea, lightB: 0xffd699
+    },
+    'High Tech': {
+      wallBase: '#101824', panel: '#182436', accent: '#38d9ff', accentHex: 0x38d9ff,
+      stripHex: 0x7ae8ff, glowHex: 0x38d9ff, ribHex: 0x2a3b52, lightA: 0x8ce8ff, lightB: 0x4da6ff
+    },
+    Industrial: {
+      wallBase: '#1f1b18', panel: '#2d2621', accent: '#ff8822', accentHex: 0xff8822,
+      stripHex: 0xffb355, glowHex: 0xff7711, ribHex: 0x473d36, lightA: 0xffb066, lightB: 0xff7733
+    },
+    Refinery: {
+      wallBase: '#211815', panel: '#30221c', accent: '#ff6611', accentHex: 0xff6611,
+      stripHex: 0xff9944, glowHex: 0xff5500, ribHex: 0x4c372e, lightA: 0xff944d, lightB: 0xff5522
+    },
+    Extraction: {
+      wallBase: '#1c1a17', panel: '#2b2620', accent: '#ffaa33', accentHex: 0xffaa33,
+      stripHex: 0xffcc66, glowHex: 0xff9922, ribHex: 0x463f35, lightA: 0xffcc77, lightB: 0xff8833
+    }
+  };
+
+  function getTheme(economy) {
+    return ECON_THEMES[economy] || ECON_THEMES.Industrial;
+  }
+
+  function makeBayWallTexture(theme) {
+    const c = document.createElement('canvas');
+    c.width = 1024; c.height = 512;
+    const ctx = c.getContext('2d');
+
+    ctx.fillStyle = theme.wallBase;
+    ctx.fillRect(0, 0, 1024, 512);
+
+    // Metallic structural deck panels
+    for (let y = 0; y < 512; y += 64) {
+      for (let x = 0; x < 1024; x += 128) {
+        ctx.fillStyle = ((x / 128 + y / 64) % 2 === 0) ? theme.panel : theme.wallBase;
+        ctx.fillRect(x + 2, y + 2, 124, 60);
+        ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+        ctx.strokeRect(x + 2, y + 2, 124, 60);
+      }
+    }
+
+    // Lit megacity habitat windows across bay tiers
+    for (let row = 0; row < 16; row++) {
+      const wy = row * 32 + 10;
+      for (let col = 0; col < 64; col++) {
+        if ((row * 37 + col * 19) % 5 === 0) continue;
+        const wx = col * 16 + 3;
+        const warm = (row + col) % 3 === 0;
+        ctx.fillStyle = warm ? 'rgba(255, 210, 140, 0.72)' : theme.accent;
+        ctx.globalAlpha = 0.25 + ((row * 13 + col * 7) % 10) * 0.065;
+        ctx.fillRect(wx, wy, 9, 4);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Bright economy light bands running along circumference
+    ctx.fillStyle = theme.accent;
+    ctx.fillRect(0, 124, 1024, 5);
+    ctx.fillRect(0, 254, 1024, 6);
+    ctx.fillRect(0, 384, 1024, 5);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(3, 2);
+    return tex;
+  }
+
+  function makePadDeckTexture(label, theme) {
+    const c = document.createElement('canvas');
+    c.width = 512; c.height = 512;
+    const ctx = c.getContext('2d');
+
+    ctx.fillStyle = '#181e27';
+    ctx.fillRect(0, 0, 512, 512);
+
+    // Hazard yellow/amber border stripes
+    ctx.strokeStyle = '#ff9922';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(14, 14, 484, 484);
+
+    // Diagonal hazard ticks at front & rear
+    ctx.fillStyle = 'rgba(255, 160, 40, 0.55)';
+    for (let x = 28; x < 470; x += 36) {
+      ctx.fillRect(x, 26, 18, 12);
+      ctx.fillRect(x, 474, 18, 12);
+    }
+
+    // Center turntable ring & crosshairs
+    ctx.strokeStyle = theme.accent;
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(256, 256, 145, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 170, 68, 0.55)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(256, 256, 70, 0, Math.PI * 2);
+    ctx.moveTo(90, 256); ctx.lineTo(422, 256);
+    ctx.moveTo(256, 90); ctx.lineTo(256, 422);
+    ctx.stroke();
+
+    // Nose-forward directional arrow pointing toward -Z (top of texture)
+    ctx.fillStyle = '#38d9ff';
+    ctx.beginPath();
+    ctx.moveTo(256, 62); ctx.lineTo(222, 108); ctx.lineTo(290, 108);
+    ctx.closePath(); ctx.fill();
+
+    // Crisp Pad Number stenciled on tarmac
+    ctx.fillStyle = 'rgba(255, 200, 120, 0.85)';
+    ctx.font = 'bold 92px Consolas, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, 256, 385);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function makeHoloSignTexture(line1, line2, borderCol = '#38d9ff', textCol = '#ffffff') {
+    const c = document.createElement('canvas');
+    c.width = 512; c.height = 160;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = 'rgba(6, 14, 24, 0.72)';
+    ctx.fillRect(0, 0, 512, 160);
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(8, 8, 496, 144);
+    ctx.fillStyle = textCol;
+    ctx.font = 'bold 42px Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(line1, 256, 72);
+    ctx.fillStyle = borderCol;
+    ctx.font = 'bold 24px Consolas, monospace';
+    ctx.fillText(line2, 256, 122);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function makeTowerWindowTexture(accentHex) {
+    const c = document.createElement('canvas');
+    c.width = 128; c.height = 256;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#1b222c';
+    ctx.fillRect(0, 0, 128, 256);
+    for (let y = 12; y < 244; y += 16) {
+      for (let x = 10; x < 118; x += 22) {
+        if ((x + y) % 3 === 0) continue;
+        ctx.fillStyle = (y % 32 === 12) ? accentHex : '#ffd79a';
+        ctx.fillRect(x, y, 14, 7);
+      }
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  /* =========================================================================
+     02. 10x CORIOLIS STATION INTERIOR & REAL OPEN-THROAT MAIL-SLOT BUILDER
+     ========================================================================= */
+  const BAY = {
+    RADIUS: 400,
+    Z_REAR: -560,
+    Z_FRONT: 601,
+    SLOT_Z_OUT: 860,
+    SLOT_HALF_W: 102,
+    SLOT_HALF_H: 34,
+    TOUCHDOWN_H: 16,
+    CLEARANCE_DIST: 7500
+  };
+
+  function upgradeCoriolisStation(station, sysData) {
+    if (!station || !station.mesh || station._p61Upgraded) return;
+    const m = station.mesh;
+    const theme = getTheme(sysData?.economy || 'Industrial');
+
+    // 1. Remove Phase 3's bare interior if already attached
+    const oldInt = m.getObjectByName('p3-coriolis-bay');
+    if (oldInt) m.remove(oldInt);
+
+    // 2. Punch a REAL physical mail-slot opening in Phase 2's outer Octahedron hull!
+    //    Also hide Phase 2's solid blocking slotFrame box & opaque slotGlow plane.
+    const toHide = [];
+    m.children.forEach((ch, idx) => {
+      if (idx === 0 && ch.isMesh && ch.geometry?.attributes?.position) {
+        // Remove the 4 front-pole triangles touching (0, 0, 850) so +Z opens cleanly at z=601!
+        const pos = ch.geometry.attributes.position;
+        const kept = [];
+        for (let i = 0; i < pos.count; i += 3) {
+          const z0 = pos.getZ(i), z1 = pos.getZ(i + 1), z2 = pos.getZ(i + 2);
+          if (z0 > 835 || z1 > 835 || z2 > 835) continue;
+          for (let k = 0; k < 3; k++) {
+            kept.push(pos.getX(i + k), pos.getY(i + k), pos.getZ(i + k));
+          }
+        }
+        const newGeo = new THREE.BufferGeometry();
+        newGeo.setAttribute('position', new THREE.Float32BufferAttribute(kept, 3));
+        newGeo.computeVertexNormals();
+        ch.geometry.dispose();
+        ch.geometry = newGeo;
+      } else if (idx === 1 && ch.isLineSegments) {
+        // Hide old wireframe crossing the opening (we rebuild clean edges below)
+        toHide.push(ch);
+      } else if (ch.isMesh && ch.position.z > 650 && ch.position.z < 810 && Math.abs(ch.position.x) < 10) {
+        // Phase 2's solid slotFrame (z=722.5) and opaque slotGlow (z=794.75)
+        toHide.push(ch);
+      }
+    });
+    toHide.forEach(obj => { obj.visible = false; });
+
+    const interior = new THREE.Group();
+    interior.name = 'p61-coriolis-bay-10x';
+
+    // 3. Armored Front Bulkhead Plate at z = 601 with TRUE rectangular 210x72 portal hole!
+    const frontShape = new THREE.Shape();
+    frontShape.moveTo(0, 608);
+    frontShape.lineTo(608, 0);
+    frontShape.lineTo(0, -608);
+    frontShape.lineTo(-608, 0);
+    frontShape.closePath();
+
+    const slotHole = new THREE.Path();
+    slotHole.moveTo(-105, -36);
+    slotHole.lineTo(105, -36);
+    slotHole.lineTo(105, 36);
+    slotHole.lineTo(-105, 36);
+    slotHole.closePath();
+    frontShape.holes.push(slotHole);
+
+    const frontPlate = new THREE.Mesh(
+      new THREE.ShapeGeometry(frontShape),
+      new THREE.MeshStandardMaterial({
+        color: 0x2c333d, roughness: 0.62, metalness: 0.58, side: THREE.DoubleSide
+      })
+    );
+    frontPlate.position.z = BAY.Z_FRONT;
+    interior.add(frontPlate);
+
+    // 4. Open-Throat Armored Mail-Slot Corridor (z = 601..795) + Exterior Toaster Rack (z = 795..865)
+    const collarMat = new THREE.MeshStandardMaterial({ color: 0x232933, roughness: 0.5, metalness: 0.72 });
+    const tunnelLen = 198, tunnelMidZ = 700;
+    // Top, Bottom, Left, Right armored corridor walls (100% hollow center!)
+    const topWall = new THREE.Mesh(new THREE.BoxGeometry(250, 22, tunnelLen), collarMat);
+    topWall.position.set(0, 47, tunnelMidZ);
+    const botWall = new THREE.Mesh(new THREE.BoxGeometry(250, 22, tunnelLen), collarMat);
+    botWall.position.set(0, -47, tunnelMidZ);
+    const leftWall = new THREE.Mesh(new THREE.BoxGeometry(22, 116, tunnelLen), collarMat);
+    leftWall.position.set(-116, 0, tunnelMidZ);
+    const rightWall = new THREE.Mesh(new THREE.BoxGeometry(22, 116, tunnelLen), collarMat);
+    rightWall.position.set(116, 0, tunnelMidZ);
+    interior.add(topWall, botWall, leftWall, rightWall);
+
+    // Exterior "Toaster Rack" docking cage bars (iconic Elite Coriolis detail!)
+    const rackMat = new THREE.MeshStandardMaterial({ color: 0x526072, metalness: 0.75, roughness: 0.35 });
+    for (let i = -3; i <= 3; i++) {
+      const topFin = new THREE.Mesh(new THREE.BoxGeometry(6, 5, 78), rackMat);
+      topFin.position.set(i * 30, 40, 834);
+      const botFin = new THREE.Mesh(new THREE.BoxGeometry(6, 5, 78), rackMat);
+      botFin.position.set(i * 30, -40, 834);
+      interior.add(topFin, botFin);
+    }
+    [-112, 112].forEach(sx => {
+      const sideRail = new THREE.Mesh(new THREE.BoxGeometry(6, 84, 78), rackMat);
+      sideRail.position.set(sx, 0, 834);
+      interior.add(sideRail);
+    });
+
+    // Translucent Shimmering Cyan Atmospheric Containment Field (see straight into lit bay!)
+    const forcefield = new THREE.Mesh(
+      new THREE.PlaneGeometry(208, 70),
+      new THREE.MeshBasicMaterial({
+        color: 0x38d9ff, side: THREE.DoubleSide, transparent: true, opacity: 0.22,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      })
+    );
+    forcefield.position.z = 788;
+    interior.add(forcefield);
+
+    // Glowing Green (Right) & Red (Left) Entrance Guidance Strips running along corridor
+    const greenBar = new THREE.Mesh(new THREE.BoxGeometry(5, 58, 175), new THREE.MeshBasicMaterial({ color: 0x38ff7a }));
+    greenBar.position.set(103, 0, 700);
+    const redBar = new THREE.Mesh(new THREE.BoxGeometry(5, 58, 175), new THREE.MeshBasicMaterial({ color: 0xff2e2e }));
+    redBar.position.set(-103, 0, 700);
+    interior.add(greenBar, redBar);
+
+    // Exterior Holographic Station Welcome Billboard flanking the Mail-Slot!
+    const signTex = makeHoloSignTexture(station.name.slice(0, 18), `${(sysData?.economy || 'STANDARD').toUpperCase()} STARPORT`, theme.accent, '#ffffff');
+    const holoSignMat = new THREE.MeshBasicMaterial({
+      map: signTex, transparent: true, opacity: 0.9, side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    });
+    const extSignTop = new THREE.Mesh(new THREE.PlaneGeometry(260, 80), holoSignMat);
+    extSignTop.position.set(0, 108, 806);
+    interior.add(extSignTop);
+
+    // Interior Exit Sign above mail-slot ("SPEED LIMIT 100 // EXIT")
+    const exitTex = makeHoloSignTexture('MAIL-SLOT EXIT', 'MATCH ROTATION • FLY SAFE', '#38d9ff', '#ffbb55');
+    const exitSign = new THREE.Mesh(
+      new THREE.PlaneGeometry(210, 62),
+      new THREE.MeshBasicMaterial({ map: exitTex, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
+    );
+    exitSign.position.set(0, 88, 594);
+    exitSign.rotation.y = Math.PI;
+    interior.add(exitSign);
+
+    // 5. Main Lit Cylindrical Megacity Docking Cavern (R = 400, Length = 1161)
+    const bayLen = BAY.Z_FRONT - BAY.Z_REAR;
+    const bayMidZ = (BAY.Z_FRONT + BAY.Z_REAR) * 0.5;
+    const wallTex = makeBayWallTexture(theme);
+    const wallGeo = new THREE.CylinderGeometry(BAY.RADIUS, BAY.RADIUS, bayLen, 24, 1, true);
+    wallGeo.rotateX(Math.PI * 0.5);
+    const wallMesh = new THREE.Mesh(
+      wallGeo,
+      new THREE.MeshBasicMaterial({ map: wallTex, side: THREE.BackSide })
+    );
+    wallMesh.position.z = bayMidZ;
+    interior.add(wallMesh);
+
+    // 8 Heavy Structural Archway Ribs spaced along the cylinder for dramatic depth & speed cues
+    const ribGeo = new THREE.TorusGeometry(BAY.RADIUS - 8, 7.5, 6, 24);
+    const ribMat = new THREE.MeshStandardMaterial({ color: theme.ribHex, roughness: 0.55, metalness: 0.65 });
+    const glowRingGeo = new THREE.TorusGeometry(BAY.RADIUS - 15, 2.2, 5, 24);
+    const glowRingMat = new THREE.MeshBasicMaterial({ color: theme.accentHex, transparent: true, opacity: 0.65 });
+    for (let i = 0; i < 8; i++) {
+      const rz = BAY.Z_REAR + 85 + i * 142;
+      const rib = new THREE.Mesh(ribGeo, ribMat);
+      rib.position.z = rz;
+      interior.add(rib);
+      if (i % 2 === 0) {
+        const gr = new THREE.Mesh(glowRingGeo, glowRingMat);
+        gr.position.z = rz;
+        interior.add(gr);
+      }
+    }
+
+    // 8 Longitudinal Neon Skyway Light Strips
+    const stripGeo = new THREE.BoxGeometry(5, 5, bayLen - 70);
+    const stripMat = new THREE.MeshBasicMaterial({ color: theme.stripHex, transparent: true, opacity: 0.72 });
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+      const s = new THREE.Mesh(stripGeo, stripMat);
+      s.position.set(Math.cos(a) * (BAY.RADIUS - 10), Math.sin(a) * (BAY.RADIUS - 10), bayMidZ);
+      interior.add(s);
+    }
+
+    // 6. Lit Habitat Skyscrapers & Air Traffic Control Towers along the bay walls!
+    const towerTex = makeTowerWindowTexture(theme.accent);
+    const towerMat = new THREE.MeshBasicMaterial({ map: towerTex });
+    const towerCapMat = new THREE.MeshBasicMaterial({ color: theme.accentHex });
+    const beaconRedMat = new THREE.MeshBasicMaterial({ color: 0xff2e2e });
+
+    const towerAngles = [Math.PI * 0.25, Math.PI * 0.75, -Math.PI * 0.25, -Math.PI * 0.75];
+    [-340, -60, 220, 430].forEach((tz, ti) => {
+      towerAngles.forEach((ta, ai) => {
+        const h = 48 + ((ti * 17 + ai * 29) % 45);
+        const w = 26 + ((ti + ai) % 2) * 12;
+        const tGroup = new THREE.Group();
+        const ca = Math.cos(ta), sa = Math.sin(ta);
+        tGroup.position.set(ca * (BAY.RADIUS - 4), sa * (BAY.RADIUS - 4), tz);
+        // Point local +Y radially inward toward Z-axis
+        tGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(-ca, -sa, 0));
+
+        const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, 36), towerMat);
+        body.position.y = h * 0.5;
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(w + 4, 4, 40), towerCapMat);
+        cap.position.y = h + 2;
+        const strobe = new THREE.Mesh(new THREE.SphereGeometry(2.5, 6, 6), beaconRedMat);
+        strobe.position.y = h + 10;
+        tGroup.add(body, cap, strobe);
+        interior.add(tGroup);
+      });
+    });
+
+    // 7. Dramatic Rear Bulkhead, Illuminated Central Spire & Rotating Habitat Ring
+    const rearWall = new THREE.Mesh(
+      new THREE.CircleGeometry(BAY.RADIUS + 4, 24),
+      new THREE.MeshBasicMaterial({ color: 0x0e131b })
+    );
+    rearWall.position.z = BAY.Z_REAR;
+    interior.add(rearWall);
+
+    const rearSpire = new THREE.Mesh(
+      new THREE.CylinderGeometry(28, 86, 170, 12),
+      new THREE.MeshStandardMaterial({ color: 0x26303d, metalness: 0.7, roughness: 0.4 })
+    );
+    rearSpire.rotation.x = Math.PI * 0.5;
+    rearSpire.position.z = BAY.Z_REAR + 82;
+    interior.add(rearSpire);
+
+    const coreGlow = new THREE.Mesh(
+      new THREE.OctahedronGeometry(34, 1),
+      new THREE.MeshBasicMaterial({ color: theme.glowHex, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending })
+    );
+    coreGlow.position.z = BAY.Z_REAR + 178;
+    interior.add(coreGlow);
+
+    [95, 165, 255].forEach((rad, i) => {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(rad, rad + 7, 24),
+        new THREE.MeshBasicMaterial({ color: i === 1 ? 0xff9922 : theme.accentHex, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
+      );
+      ring.position.z = BAY.Z_REAR + 10 + i * 4;
+      interior.add(ring);
+    });
+
+    // 8. Interior Station Point Lights (illuminates pads, towers, and your parked cockpit!)
+    const lightFront = new THREE.PointLight(theme.lightA, 2.2, 950, 1.2);
+    lightFront.position.set(0, 0, 320);
+    const lightMid = new THREE.PointLight(theme.lightB, 2.0, 950, 1.2);
+    lightMid.position.set(0, 0, -60);
+    const lightRear = new THREE.PointLight(theme.lightA, 1.8, 900, 1.2);
+    lightRear.position.set(0, 0, -390);
+    interior.add(lightFront, lightMid, lightRear);
+
+    // 9. Four High-Detail Landing Pads (PAD 01 - PAD 04)
+    const padDefs = [
+      { id: 1, label: '01', angle: -Math.PI * 0.5, z:  140 },
+      { id: 2, label: '02', angle:  0,             z: -110 },
+      { id: 3, label: '03', angle:  Math.PI * 0.5, z:  140 },
+      { id: 4, label: '04', angle:  Math.PI,       z: -110 }
+    ];
+
+    const pads = [];
+    padDefs.forEach(pd => {
+      const ca = Math.cos(pd.angle), sa = Math.sin(pd.angle);
+      const localPos = new THREE.Vector3(ca * (BAY.RADIUS - 8), sa * (BAY.RADIUS - 8), pd.z);
+      const localUp = new THREE.Vector3(-ca, -sa, 0).normalize();
+      const localFwd = new THREE.Vector3(0, 0, -1);
+      const localBack = new THREE.Vector3(0, 0, 1);
+      const localRight = new THREE.Vector3().crossVectors(localFwd, localUp).normalize();
+      const localQuat = new THREE.Quaternion().setFromRotationMatrix(
+        new THREE.Matrix4().makeBasis(localRight, localUp, localBack)
+      );
+
+      const pg = new THREE.Group();
+      pg.position.copy(localPos);
+      pg.quaternion.copy(localQuat);
+
+      // Textured landing pad tarmac deck
+      const deckTex = makePadDeckTexture(pd.label, theme);
+      const deck = new THREE.Mesh(
+        new THREE.BoxGeometry(92, 6, 114),
+        new THREE.MeshBasicMaterial({ map: deckTex })
+      );
+      pg.add(deck);
+
+      // Glowing perimeter frame
+      const outlineMat = new THREE.LineBasicMaterial({ color: 0xff8811, transparent: true, opacity: 0.75 });
+      pg.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(96, 8, 118)), outlineMat));
+
+      // Center holographic bullseye
+      const bullMat = new THREE.MeshBasicMaterial({
+        color: 0xffaa33, side: THREE.DoubleSide, transparent: true, opacity: 0.7
+      });
+      const bull = new THREE.Mesh(new THREE.RingGeometry(18, 23, 24), bullMat);
+      bull.rotation.x = -Math.PI * 0.5;
+      bull.position.y = 4;
+      pg.add(bull);
+
+      // Forward blast deflector shield + twin flanking pad floodlight pylons
+      const blast = new THREE.Mesh(
+        new THREE.BoxGeometry(68, 18, 5),
+        new THREE.MeshStandardMaterial({ color: 0x354252, metalness: 0.6, roughness: 0.45 })
+      );
+      blast.position.set(0, 11, -52);
+      blast.rotation.x = 0.35;
+      pg.add(blast);
+
+      const pylonMat = new THREE.MeshStandardMaterial({ color: 0x262e3a, metalness: 0.65, roughness: 0.4 });
+      const lampMat = new THREE.MeshBasicMaterial({ color: theme.stripHex });
+      [[-46, -42], [46, -42], [-46, 42], [46, 42]].forEach(([px, pz]) => {
+        const pyl = new THREE.Mesh(new THREE.BoxGeometry(5, 22, 5), pylonMat);
+        pyl.position.set(px, 11, pz);
+        const lamp = new THREE.Mesh(new THREE.BoxGeometry(6, 4, 6), lampMat);
+        lamp.position.set(px, 23, pz);
+        pg.add(pyl, lamp);
+      });
+
+      // Tall Holographic Floating Pad Number (visible straight through the mail-slot!)
+      const numTex = makeHoloSignTexture(pd.label, 'LANDING PAD', '#ffaa33', '#ffffff');
+      const beaconMat = new THREE.MeshBasicMaterial({
+        map: numTex, transparent: true, opacity: 0.9, side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      });
+      const beacon = new THREE.Mesh(new THREE.PlaneGeometry(66, 28), beaconMat);
+      beacon.position.set(0, 56, -34);
+      pg.add(beacon);
+
+      // Vertical glowing cyan alignment pillars (only visible when this pad is ASSIGNED!)
+      const pillarGroup = new THREE.Group();
+      pillarGroup.visible = false;
+      const pilGeo = new THREE.BoxGeometry(2.6, 82, 2.6);
+      const pilMat = new THREE.MeshBasicMaterial({
+        color: 0x38d9ff, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false
+      });
+      [[-45, -55], [45, -55], [-45, 55], [45, 55]].forEach(([px, pz]) => {
+        const p = new THREE.Mesh(pilGeo, pilMat);
+        p.position.set(px, 42, pz);
+        pillarGroup.add(p);
+      });
+      pg.add(pillarGroup);
+
+      interior.add(pg);
+      pads.push({
+        id: pd.id, label: pd.label,
+        localPos, localUp, localFwd, localRight, localQuat,
+        outlineMat, bullMat, beaconMat, pillarGroup
+      });
+    });
+
+    // 10. Animated Exterior & Interior Holographic Approach Guide Rings (visible when CLEARED)
+    const approachGroup = new THREE.Group();
+    approachGroup.visible = false;
+    const approachRings = [];
+    for (let i = 0; i < 6; i++) {
+      const hoop = new THREE.Mesh(
+        new THREE.RingGeometry(82 + i * 24, 90 + i * 24, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0x38d9ff, transparent: true, opacity: 0.45 - i * 0.055,
+          side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
+        })
+      );
+      hoop.position.z = 880 + i * 195;
+      approachGroup.add(hoop);
+      approachRings.push(hoop);
+    }
+    interior.add(approachGroup);
+
+    m.add(interior);
+
+    // Expose matching structure on station._p3Interior so Phase 3 stays 100% compatible!
+    station._p3Interior = { interior, pads, approachGroup };
+    station._p61Upgraded = { interior, pads, approachGroup, approachRings, coreGlow, forcefield };
+  }
+
+  /* =========================================================================
+     03. ROCK-SOLID DOCKING & MONOTONIC AUTO-DOCK / AUTO-LAUNCH STATE MACHINE
+     ========================================================================= */
+  const odock = {
+    status: P3.dock.status || 'NONE',       // 'NONE' | 'CLEARED' | 'DOCKED' | 'DEPARTING'
+    pad: P3.dock.pad || null,
+    rotCorrection: P3.dock.rotCorrection !== false,
+    inBay: false,
+    autoMode: 'OFF',                        // 'OFF' | 'DOCK' | 'LAUNCH'
+    autoStage: '',
+    autoEscapeAng: 0,
+    padMetrics: null,
+    suppressP3: false,
+    uiMinimized: false,
+    trespassCooldown: 0,
+    gearWarnCooldown: 0,
+    lastStationMesh: null,
+    animTime: 0
+  };
+
+  function getPredictedStationQuat(st, dt) {
+    if (!st.spinRate) return st.mesh.quaternion.clone();
+    const qStep = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), st.spinRate * dt);
+    return st.mesh.quaternion.clone().multiply(qStep).normalize();
+  }
+
+  function worldToStationLocal(st, worldPos, qOverride = null) {
+    const q = qOverride || st.mesh.quaternion;
+    const rel = worldPos.sub(st.pos);
+    return new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(q.clone().invert());
+  }
+
+  function stationLocalToWorld(st, localVec3, qOverride = null) {
+    const q = qOverride || st.mesh.quaternion;
+    const w = localVec3.clone().applyQuaternion(q);
+    return { x: st.pos.x + w.x, y: st.pos.y + w.y, z: st.pos.z + w.z };
+  }
+
+  function syncPadVisuals(st) {
+    if (!st || !st._p61Upgraded) return;
+    const { pads, approachGroup } = st._p61Upgraded;
+    approachGroup.visible = (odock.status === 'CLEARED');
+    pads.forEach(p => {
+      const mine = odock.pad && p.id === odock.pad.id;
+      p.pillarGroup.visible = mine && (odock.status === 'CLEARED');
+      p.outlineMat.color.setHex(mine ? 0x38d9ff : 0xff8811);
+      p.outlineMat.opacity = mine ? 0.98 : 0.45;
+      p.bullMat.color.setHex(mine ? 0x38d9ff : 0xffaa33);
+      p.bullMat.opacity = mine ? 0.92 : 0.35;
+      p.beaconMat.opacity = mine ? 1.0 : 0.35;
+    });
+  }
+
+  function initAutoPilot(mode) {
+    const st = E.getSystem().station;
+    if (!st || !st._p61Upgraded) return;
+    odock.autoMode = mode;
+    ship.flightAssist = true;
+    ship.angVel.set(0, 0, 0);
+
+    if (mode === 'DOCK') {
+      if (!odock.pad) odock.pad = st._p61Upgraded.pads[0];
+      const sLoc = worldToStationLocal(st, ship.pos);
+      const rXY = Math.hypot(sLoc.x, sLoc.y);
+      odock.autoEscapeAng = Math.atan2(sLoc.y, sLoc.x || 1);
+
+      if (odock.inBay || (sLoc.z < BAY.Z_FRONT + 40 && rXY < BAY.RADIUS + 20)) {
+        odock.autoStage = 'APPROACH_PAD';
+      } else if (sLoc.z >= 1020) {
+        odock.autoStage = 'ALIGN_SLOT';
+      } else if (rXY >= 1340) {
+        odock.autoStage = 'ROUND_FRONT';
+      } else {
+        odock.autoStage = 'CLEAR_HULL';
+      }
+    } else if (mode === 'LAUNCH') {
+      odock.autoStage = 'LAUNCH_ASCEND';
+    } else {
+      odock.autoStage = '';
+    }
+    syncDockBarUI(true);
+  }
+
+  // Intercept Phase 3's live `P3.dock` properties cleanly so [8], [9], and [;] ALWAYS drive our fixed engine!
+  Object.defineProperties(P3.dock, {
+    status: {
+      configurable: true,
+      get() { return odock.suppressP3 ? 'NONE' : odock.status; },
+      set(v) {
+        odock.status = v;
+        const st = E.getSystem().station;
+        if (v === 'CLEARED' && st) {
+          upgradeCoriolisStation(st, E.getSystem().data);
+          odock.pad = st._p61Upgraded.pads[0];
+          odock.autoMode = 'OFF';
+        } else if (v === 'NONE') {
+          odock.pad = null;
+          odock.autoMode = 'OFF';
+        }
+        syncPadVisuals(st);
+        syncDockBarUI(true);
+      }
+    },
+    autoMode: {
+      configurable: true,
+      get() { return odock.suppressP3 ? 'OFF' : odock.autoMode; },
+      set(v) {
+        if (v === 'DOCK' || v === 'LAUNCH') initAutoPilot(v);
+        else { odock.autoMode = 'OFF'; odock.autoStage = ''; syncDockBarUI(true); }
+      }
+    },
+    inBay: {
+      configurable: true,
+      get() { return odock.suppressP3 ? false : odock.inBay; },
+      set(v) { if (!odock.suppressP3) odock.inBay = !!v; }
+    },
+    pad: {
+      configurable: true,
+      get() { return odock.pad; },
+      set(v) {
+        const st = E.getSystem().station;
+        if (v && st?._p61Upgraded) {
+          odock.pad = st._p61Upgraded.pads.find(p => p.id === v.id) || st._p61Upgraded.pads[0];
+        } else {
+          odock.pad = v;
+        }
+      }
+    },
+    rotCorrection: {
+      configurable: true,
+      get() { return odock.rotCorrection; },
+      set(v) { odock.rotCorrection = !!v; }
+    }
+  });
+
+  function lookQuat(lookDir, upRef) {
+    const fwd = lookDir.clone();
+    if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+    fwd.normalize();
+    const back = fwd.clone().negate();
+    let right = new THREE.Vector3().crossVectors(fwd, upRef);
+    if (right.lengthSq() < 1e-4) right.set(1, 0, 0);
+    right.normalize();
+    const up = new THREE.Vector3().crossVectors(back, right).normalize();
+    return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, back));
+  }
+
+  function stepSmoothAutoPilot(dt, st) {
+    const nextQ = getPredictedStationQuat(st, dt);
+    const sLoc = worldToStationLocal(st, ship.pos);
+    const p = odock.pad || st._p61Upgraded.pads[0];
+
+    const glideTo = (targetLocal, targetLocalQ, maxSpd, minSpd, arriveDist, rotRate = 3.8) => {
+      const diff = targetLocal.clone().sub(sLoc);
+      const dist = diff.length();
+      const spd = clamp(dist * 1.45, minSpd, maxSpd);
+      const dir = dist > 0.001 ? diff.clone().divideScalar(dist) : new THREE.Vector3();
+      const nextLoc = dist <= spd * dt ? targetLocal.clone() : sLoc.clone().addScaledVector(dir, spd * dt);
+      const wPos = stationLocalToWorld(st, nextLoc, nextQ);
+      ship.pos.set(wPos.x, wPos.y, wPos.z);
+
+      const wVel = dir.multiplyScalar(spd).applyQuaternion(nextQ);
+      ship.vel.set(wVel.x, wVel.y, wVel.z);
+
+      const desiredWorldQ = nextQ.clone().multiply(targetLocalQ).normalize();
+      ship.quat.slerp(desiredWorldQ, 1 - Math.exp(-rotRate * dt));
+      ship.angVel.set(0, 0, 0);
+      return dist <= arriveDist;
+    };
+
+    if (odock.autoMode === 'DOCK') {
+      const ca = Math.cos(odock.autoEscapeAng), sa = Math.sin(odock.autoEscapeAng);
+
+      if (odock.autoStage === 'CLEAR_HULL') {
+        const wp = new THREE.Vector3(ca * 1440, sa * 1440, clamp(sLoc.z, -200, 900));
+        const q = lookQuat(wp.clone().sub(sLoc), p.localUp);
+        glideTo(wp, q, 210, 45, 50, 3.0);
+        if (Math.hypot(sLoc.x, sLoc.y) >= 1340) odock.autoStage = 'ROUND_FRONT';
+      } else if (odock.autoStage === 'ROUND_FRONT') {
+        const wp = new THREE.Vector3(ca * 1440, sa * 1440, 1440);
+        const q = lookQuat(wp.clone().sub(sLoc), p.localUp);
+        glideTo(wp, q, 220, 50, 60, 3.0);
+        if (sLoc.z >= 1320) odock.autoStage = 'ALIGN_SLOT';
+      } else if (odock.autoStage === 'ALIGN_SLOT') {
+        const wp = new THREE.Vector3(0, 0, 1340);
+        const slotQ = lookQuat(new THREE.Vector3(0, 0, -1), p.localUp);
+        const moveQ = sLoc.distanceTo(wp) > 220 ? lookQuat(wp.clone().sub(sLoc), p.localUp) : slotQ;
+        const reached = glideTo(wp, moveQ, 185, 32, 42, 3.6);
+        const worldFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat);
+        const slotInWorld = new THREE.Vector3(0, 0, -1).applyQuaternion(nextQ);
+        if (reached && worldFwd.dot(slotInWorld) > 0.92) {
+          odock.autoStage = 'TRANSIT_SLOT';
+        }
+      } else if (odock.autoStage === 'TRANSIT_SLOT') {
+        const wp = new THREE.Vector3(0, 0, 220);
+        const slotQ = lookQuat(new THREE.Vector3(0, 0, -1), p.localUp);
+        if (sLoc.z < 560 && !ship.landingGear) {
+          ship.landingGear = true;
+          audio.speak('Landing gear deployed');
+          E.pushInfo('AUTO-DOCK // LANDING GEAR DEPLOYED', 'cyan');
+        }
+        if (glideTo(wp, slotQ, 108, 30, 34, 4.5)) {
+          odock.autoStage = 'APPROACH_PAD';
+        }
+      } else if (odock.autoStage === 'APPROACH_PAD') {
+        if (!ship.landingGear) ship.landingGear = true;
+        const hoverPt = p.localPos.clone().addScaledVector(p.localUp, 92);
+        if (glideTo(hoverPt, p.localQuat, 78, 18, 14, 4.2)) {
+          odock.autoStage = 'FINAL_DESCENT';
+        }
+      } else if (odock.autoStage === 'FINAL_DESCENT') {
+        const touchPt = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+        if (glideTo(touchPt, p.localQuat, 32, 10, 4.0, 5.5)) {
+          completeTouchdownOverhaul(st);
+        }
+      }
+    } else if (odock.autoMode === 'LAUNCH') {
+      const upRef = p.localUp;
+      if (odock.autoStage === 'LAUNCH_ASCEND') {
+        if (ship.landingGear) {
+          ship.landingGear = false;
+          audio.speak('Landing gear retracted');
+        }
+        const wp = new THREE.Vector3(0, 0, 260);
+        const outQ = lookQuat(new THREE.Vector3(0, 0, 1), upRef);
+        if (glideTo(wp, outQ, 68, 20, 26, 4.2)) {
+          odock.autoStage = 'LAUNCH_EXIT';
+        }
+      } else if (odock.autoStage === 'LAUNCH_EXIT') {
+        const wp = new THREE.Vector3(0, 0, 1340);
+        const outQ = lookQuat(new THREE.Vector3(0, 0, 1), upRef);
+        if (glideTo(wp, outQ, 125, 36, 58, 4.8)) {
+          odock.autoMode = 'OFF';
+          odock.autoStage = '';
+          odock.status = 'NONE';
+          odock.inBay = false;
+          ship.throttle = 0.35;
+          audio.beep(780, 0.12, 0.2);
+          audio.speak('Departure complete. Fly safe, Commander');
+          E.pushInfo('DEPARTURE COMPLETE // MANUAL CONTROL RESTORED', 'cyan');
+          syncDockBarUI(true);
+        }
+      }
+    }
+
+    const locAfter = worldToStationLocal(st, ship.pos, nextQ);
+    odock.inBay = locAfter.z > BAY.Z_REAR && locAfter.z < BAY.Z_FRONT + 90 && Math.hypot(locAfter.x, locAfter.y) < BAY.RADIUS + 20;
+  }
+
+  function completeTouchdownOverhaul(st) {
+    odock.status = 'DOCKED';
+    odock.autoMode = 'OFF';
+    odock.autoStage = '';
+    odock.inBay = true;
+    odock.uiMinimized = false;
+    odock.padMetrics = null;
+
+    ship.vel.set(0, 0, 0);
+    ship.angVel.set(0, 0, 0);
+    ship.throttle = 0;
+    ship.landingGear = true;
+    ship.silentRunning = false;
+    if (P4?.combat) {
+      P4.combat.hardpoints = false;
+      P4.combat.cargoScoop = false;
+      P4.combat.firingPrimary = false;
+      P4.combat.firingSecondary = false;
+    }
+
+    const p = odock.pad || st._p61Upgraded.pads[0];
+    const dockLoc = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+    const wPos = stationLocalToWorld(st, dockLoc);
+    ship.pos.set(wPos.x, wPos.y, wPos.z);
+    ship.quat.copy(st.mesh.quaternion).multiply(p.localQuat).normalize();
+
+    syncPadVisuals(st);
+    audio.beep(660, 0.12, 0.24);
+    setTimeout(() => audio.beep(880, 0.18, 0.24), 120);
+    audio.speak(`Docking successful. Welcome to ${st.name}`);
+    E.pushInfo(`DOCKED AT ${st.name} // PAD ${p.label}`, 'cyan');
+
+    openStarportOverhaul();
+    syncDockBarUI(true);
+  }
+
+  function undockAndLaunchOverhaul() {
+    const sys = E.getSystem();
+    const st = sys.station;
+    closeStarportOverhaul();
+    if (!st || !odock.pad) { odock.status = 'NONE'; syncDockBarUI(true); return; }
+
+    odock.status = 'DEPARTING';
+    odock.inBay = true;
+    odock.autoMode = 'OFF';
+    odock.uiMinimized = false;
+
+    const p = odock.pad;
+    const liftLoc = p.localPos.clone().addScaledVector(p.localUp, 44);
+    const wPos = stationLocalToWorld(st, liftLoc);
+    ship.pos.set(wPos.x, wPos.y, wPos.z);
+
+    // Orient ship straight toward the glowing cyan exit mail-slot (+Z)
+    const outQ = lookQuat(new THREE.Vector3(0, 0, 1), p.localUp);
+    ship.quat.copy(st.mesh.quaternion).multiply(outQ).normalize();
+    ship.vel.set(0, 0, 0);
+    ship.angVel.set(0, 0, 0);
+    ship.throttle = 0;
+
+    syncPadVisuals(st);
+    audio.beep(520, 0.14, 0.22);
+    audio.speak('Ship released. Proceed to exit or press 9 for auto launch');
+    E.pushInfo('SHIP RELEASED // FLY OUT MAIL-SLOT OR PRESS [9] AUTO-LAUNCH', 'cyan');
+    syncDockBarUI(true);
+  }
+
+  P3.undockAndLaunch = undockAndLaunchOverhaul;
+
+  /* =========================================================================
+     04. WRAP ship.update FOR PERFECT BAY PHYSICS, MAGNETIC TOUCHDOWN & ANIMATION
+     ========================================================================= */
+  const prevShipUpdate = ship.update.bind(ship);
+
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    const st = sys.station;
+    odock.animTime += dt;
+
+    // Upgrade any newly spawned Coriolis starport immediately
+    if (st && st.mesh !== odock.lastStationMesh) {
+      upgradeCoriolisStation(st, sys.data);
+      odock.lastStationMesh = st.mesh;
+      odock.status = 'NONE';
+      odock.pad = null;
+      odock.inBay = false;
+      odock.autoMode = 'OFF';
+      odock.padMetrics = null;
+      syncDockBarUI(true);
+    }
+
+    // Animate station interior core & pulsing exterior approach rings
+    if (st?._p61Upgraded) {
+      const u = st._p61Upgraded;
+      u.coreGlow.rotation.z += 0.9 * dt;
+      u.coreGlow.rotation.x += 0.45 * dt;
+      u.forcefield.material.opacity = 0.18 + Math.sin(odock.animTime * 4.2) * 0.05;
+      if (u.approachGroup.visible) {
+        u.approachRings.forEach((rg, i) => {
+          const wave = Math.sin(odock.animTime * 3.5 + i * 0.85) * 0.5 + 0.5;
+          rg.material.opacity = 0.16 + wave * 0.34;
+        });
+      }
+    }
+
+    // 1. DOCKED: Pixel-locked to rotating landing pad using predicted station quaternion
+    if (odock.status === 'DOCKED' && st && odock.pad) {
+      const nextQ = getPredictedStationQuat(st, dt);
+      const p = odock.pad;
+      const dockLoc = p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H);
+      const wPos = stationLocalToWorld(st, dockLoc, nextQ);
+      ship.pos.set(wPos.x, wPos.y, wPos.z);
+      ship.quat.copy(nextQ).multiply(p.localQuat).normalize();
+      ship.vel.set(0, 0, 0);
+      ship.angVel.set(0, 0, 0);
+      ship.throttle = 0;
+      ship.heat = lerp(ship.heat, 28, 1 - Math.exp(-1.8 * dt));
+      ship.shields = Math.min(100, ship.shields + 15 * dt);
+      ship.shieldsOnline = true;
+      ship.cap.sys = 100; ship.cap.eng = 100; ship.cap.wep = 100;
+      aud.update(0, 0, false, false, 0, false);
+      return;
+    }
+
+    // 2. SMOOTH AUTO-DOCK / AUTO-LAUNCH
+    if (odock.autoMode !== 'OFF' && st && !ship.supercruise) {
+      stepSmoothAutoPilot(dt, st);
+      aud.update(0.28, 0.22, false, false, 0, false);
+      return;
+    }
+
+    // 3. MANUAL FLIGHT (Bypass Phase 2 solid sphere & Phase 3 old bay physics cleanly)
+    const openStation = st && !ship.supercruise && ship.fsdState === 'IDLE' &&
+      (odock.status === 'CLEARED' || odock.status === 'DEPARTING' || odock.inBay);
+
+    if (openStation) st.type = 'STATION_OPEN';
+    odock.suppressP3 = true;
+    prevShipUpdate(dt, inp, sys, aud, info, cb);
+    odock.suppressP3 = false;
+    if (openStation) st.type = 'STATION';
+
+    // 4. HOLLOW CORIOLIS BAY COLLISIONS, ROTATIONAL CORRECTION & GENEROUS TOUCHDOWN
+    odock.padMetrics = null;
+    if (odock.trespassCooldown > 0) odock.trespassCooldown -= dt;
+    if (odock.gearWarnCooldown > 0) odock.gearWarnCooldown -= dt;
+
+    if (!st || ship.supercruise || ship.fsdState !== 'IDLE') {
+      odock.inBay = false;
+      return;
+    }
+
+    const distSt = ship.pos.distTo(st.pos);
+    if (distSt > 1150) {
+      if (odock.status === 'DEPARTING' && distSt > 1350) {
+        odock.status = 'NONE';
+        odock.pad = null;
+        E.pushInfo('DEPARTED STATION AIRSPACE // FLY SAFE', '');
+        syncDockBarUI(true);
+      }
+      odock.inBay = false;
+      return;
+    }
+
+    const sLoc = worldToStationLocal(st, ship.pos);
+    const rXY = Math.hypot(sLoc.x, sLoc.y);
+    const inCorridor = sLoc.z >= BAY.Z_FRONT - 20 && sLoc.z <= BAY.SLOT_Z_OUT &&
+      Math.abs(sLoc.x) < BAY.SLOT_HALF_W + 25 && Math.abs(sLoc.y) < BAY.SLOT_HALF_H + 22;
+    const inChamber = sLoc.z >= BAY.Z_REAR - 20 && sLoc.z <= BAY.Z_FRONT + 20 && rXY < BAY.RADIUS + 25;
+
+    const wasInBay = odock.inBay;
+    odock.inBay = inChamber || (inCorridor && sLoc.z < 790);
+
+    if (odock.inBay && !wasInBay) {
+      if (odock.status === 'CLEARED' && odock.pad) {
+        E.pushInfo(`ROTATIONAL CORRECTION ENGAGED // PROCEED TO PAD ${odock.pad.label}`, 'cyan');
+        audio.beep(820, 0.08, 0.16);
+      } else if (odock.status === 'NONE' && odock.trespassCooldown <= 0) {
+        odock.trespassCooldown = 4.5;
+        E.pushInfo('TRESPASS WARNING // PRESS [8] TO REQUEST DOCKING', 'warn');
+        audio.speak('Trespass warning. Request docking clearance');
+      }
+    }
+
+    // Exact Rotational Correction matching Coriolis Z-spin
+    if (odock.inBay && odock.rotCorrection && ship.flightAssist && st.spinRate) {
+      const worldAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(st.mesh.quaternion).normalize();
+      const qRot = new THREE.Quaternion().setFromAxisAngle(worldAxis, st.spinRate * dt);
+      const rel = ship.pos.sub(st.pos);
+      const rRel = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(qRot);
+      ship.pos.set(st.pos.x + rRel.x, st.pos.y + rRel.y, st.pos.z + rRel.z);
+      const rVel = new THREE.Vector3(ship.vel.x, ship.vel.y, ship.vel.z).applyQuaternion(qRot);
+      ship.vel.set(rVel.x, rVel.y, rVel.z);
+      ship.quat.premultiply(qRot).normalize();
+    }
+
+    // Clean Hollow-Bay Boundary Collisions
+    if (openStation) {
+      const loc = worldToStationLocal(st, ship.pos);
+      const rNow = Math.hypot(loc.x, loc.y);
+      const invQ = st.mesh.quaternion.clone().invert();
+      const vLoc = new THREE.Vector3(ship.vel.x, ship.vel.y, ship.vel.z).applyQuaternion(invQ);
+      let hit = false;
+
+      if (loc.z <= BAY.Z_FRONT && loc.z >= BAY.Z_REAR - 30 && rNow < BAY.RADIUS + 35) {
+        const maxR = BAY.RADIUS - 16;
+        if (rNow > maxR) {
+          const sc = maxR / rNow;
+          loc.x *= sc; loc.y *= sc;
+          const nx = loc.x / maxR, ny = loc.y / maxR;
+          const outV = vLoc.x * nx + vLoc.y * ny;
+          if (outV > 0) { vLoc.x -= nx * outV * 1.15; vLoc.y -= ny * outV * 1.15; }
+          hit = true;
+        }
+        if (loc.z < BAY.Z_REAR + 22) {
+          loc.z = BAY.Z_REAR + 22;
+          if (vLoc.z < 0) vLoc.z *= -0.25;
+          hit = true;
+        }
+        const alignedSlot = Math.abs(loc.x) < BAY.SLOT_HALF_W && Math.abs(loc.y) < BAY.SLOT_HALF_H;
+        if (loc.z > BAY.Z_FRONT - 14 && !alignedSlot) {
+          loc.z = BAY.Z_FRONT - 14;
+          if (vLoc.z > 0) vLoc.z *= -0.25;
+          hit = true;
+        }
+      } else if (loc.z > BAY.Z_FRONT && loc.z < BAY.SLOT_Z_OUT && Math.abs(loc.x) < BAY.SLOT_HALF_W + 25 && Math.abs(loc.y) < BAY.SLOT_HALF_H + 22) {
+        if (Math.abs(loc.x) > BAY.SLOT_HALF_W - 6) {
+          loc.x = Math.sign(loc.x) * (BAY.SLOT_HALF_W - 6);
+          vLoc.x *= -0.25; hit = true;
+        }
+        if (Math.abs(loc.y) > BAY.SLOT_HALF_H - 5) {
+          loc.y = Math.sign(loc.y) * (BAY.SLOT_HALF_H - 5);
+          vLoc.y *= -0.25; hit = true;
+        }
+      } else if (distSt < st.radius + 14) {
+        const d = Math.max(1, distSt);
+        const nx = (ship.pos.x - st.pos.x) / d, ny = (ship.pos.y - st.pos.y) / d, nz = (ship.pos.z - st.pos.z) / d;
+        ship.pos.set(st.pos.x + nx * (st.radius + 15), st.pos.y + ny * (st.radius + 15), st.pos.z + nz * (st.radius + 15));
+        ship.vel.set(nx * 18, ny * 18, nz * 18);
+        audio.beep(180, 0.14, 0.2);
+      }
+
+      if (hit) {
+        const wPos = stationLocalToWorld(st, loc);
+        ship.pos.set(wPos.x, wPos.y, wPos.z);
+        const wVel = vLoc.applyQuaternion(st.mesh.quaternion);
+        ship.vel.set(wVel.x, wVel.y, wVel.z);
+      }
+    }
+
+    // Manual Pad Alignment & Forgiving Magnetic Touchdown Assist
+    if (odock.status === 'CLEARED' && odock.pad && odock.inBay) {
+      const p = odock.pad;
+      const loc = worldToStationLocal(st, ship.pos);
+      const delta = loc.clone().sub(p.localPos);
+      const dx = delta.dot(p.localRight);
+      const dy = delta.dot(p.localUp);
+      const dz = delta.dot(p.localFwd);
+
+      const invQ = st.mesh.quaternion.clone().invert();
+      const sFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(ship.quat).applyQuaternion(invQ);
+      const sUp = new THREE.Vector3(0, 1, 0).applyQuaternion(ship.quat).applyQuaternion(invQ);
+      const fwdDot = sFwd.dot(p.localFwd);
+      const upDot = sUp.dot(p.localUp);
+      const spd = ship.vel.length();
+
+      const centered = Math.abs(dx) < 44 && Math.abs(dz) < 50;
+      const aligned = fwdDot > 0.65 && upDot > 0.65;
+      const gearOk = ship.landingGear;
+      const speedOk = spd < 62;
+
+      odock.padMetrics = { dx, dy, dz, fwdDot, upDot, speed: spd, centered, aligned, gearOk, speedOk };
+
+      // Helpful magnetic lock-on cushion when low & slow over the pad with gear down
+      if (centered && aligned && gearOk && spd < 38 && dy < 55 && dy > BAY.TOUCHDOWN_H) {
+        const pullPos = loc.clone().lerp(p.localPos.clone().addScaledVector(p.localUp, BAY.TOUCHDOWN_H), 1.8 * dt);
+        const wPos = stationLocalToWorld(st, pullPos);
+        ship.pos.set(wPos.x, wPos.y, wPos.z);
+      }
+
+      if (centered && aligned && !gearOk && dy < 45 && odock.gearWarnCooldown <= 0) {
+        odock.gearWarnCooldown = 3.5;
+        audio.speak('Deploy landing gear');
+        E.pushInfo('DEPLOY LANDING GEAR [L] TO TOUCH DOWN', 'warn');
+      }
+
+      if (centered && aligned && gearOk && speedOk && dy <= BAY.TOUCHDOWN_H + 18 && dy >= -10) {
+        completeTouchdownOverhaul(st);
+      }
+    }
+  };
+
+  /* =========================================================================
+     05. UPGRADED HOLOGRAPHIC PAD ALIGNMENT DISPLAY & AUTO-DOCK BANNER
+     ========================================================================= */
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (s.fsdState === 'WITCHSPACE' || gmap.isOpen) return;
+
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h, cx = W * 0.5;
+
+    // 1. Clean Auto-Dock / Auto-Launch Banner
+    if (odock.autoMode !== 'OFF') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 18, 28, 0.86)';
+      ctx.strokeStyle = '#38d9ff';
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(cx - 195, 52, 390, 38);
+      ctx.strokeRect(cx - 195, 52, 390, 38);
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        `${odock.autoMode === 'DOCK' ? 'STANDARD DOCKING COMPUTER' : 'AUTO-LAUNCH'} // ${odock.autoStage.replace('_', ' ')}`,
+        cx, 69
+      );
+      ctx.fillStyle = 'rgba(255, 190, 100, 0.9)';
+      ctx.font = '10px Consolas, monospace';
+      ctx.fillText('PRESS [9] TO RESUME MANUAL CONTROL', cx, 83);
+      ctx.restore();
+    }
+
+    // 2. Upgraded Holographic Pad Alignment Display (Replaces Center Radar inside Bay)
+    if (odock.status === 'CLEARED' && odock.inBay && odock.padMetrics) {
+      const m = odock.padMetrics;
+      const rx = cx, ry = H - 122;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 10, 16, 0.95)';
+      ctx.beginPath(); ctx.ellipse(rx, ry, 148, 68, 0, 0, Math.PI * 2); ctx.fill();
+
+      const okCol = (m.centered && m.aligned && m.gearOk) ? '#38ff7a' : '#38d9ff';
+      ctx.strokeStyle = okCol; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(rx, ry, 140, 60, 0, 0, Math.PI * 2); ctx.stroke();
+
+      // Pad Alignment Grid & Bullseye
+      ctx.strokeStyle = 'rgba(56, 217, 255, 0.35)'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rx - 115, ry); ctx.lineTo(rx + 115, ry);
+      ctx.moveTo(rx, ry - 48); ctx.lineTo(rx, ry + 48);
+      ctx.stroke();
+
+      ctx.strokeStyle = m.centered ? '#38ff7a' : '#ffaa44';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.ellipse(rx, ry, 34, 18, 0, 0, Math.PI * 2); ctx.stroke();
+
+      // Ship XY projection + Altitude drop stalk
+      const px = rx + clamp(m.dx / 120, -1, 1) * 105;
+      const py = ry - clamp(m.dz / 120, -1, 1) * 44;
+      const altPx = clamp((m.dy - BAY.TOUCHDOWN_H) / 140, 0, 1) * 44;
+
+      ctx.strokeStyle = okCol; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - altPx); ctx.stroke();
+
+      const sy = py - altPx;
+      ctx.fillStyle = okCol;
+      ctx.beginPath();
+      ctx.moveTo(px, sy - 9); ctx.lineTo(px - 9, sy + 7); ctx.lineTo(px + 9, sy + 7);
+      ctx.closePath(); ctx.fill();
+
+      ctx.fillStyle = '#38d9ff';
+      ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`PAD ${odock.pad.label} // ALT ${Math.max(0, Math.round(m.dy - BAY.TOUCHDOWN_H))} M // SPD ${Math.round(m.speed)} M/S`, rx, ry - 70);
+
+      let cue = 'DESCEND GENTLY TO TOUCHDOWN [F]';
+      let cueCol = '#38ff7a';
+      if (!m.gearOk) { cue = 'DEPLOY LANDING GEAR [L]'; cueCol = '#ff3b3b'; }
+      else if (m.fwdDot < 0.25) { cue = 'FACE REAR BLAST DEFLECTOR (TURN 180°)'; cueCol = '#ff3b3b'; }
+      else if (!m.aligned) { cue = 'LEVEL SHIP WITH PAD [Q / E / ARROWS]'; cueCol = '#ffaa44'; }
+      else if (Math.abs(m.dx) >= 44) { cue = m.dx > 0 ? 'STRAFE LEFT [A]' : 'STRAFE RIGHT [D]'; cueCol = '#ffaa44'; }
+      else if (Math.abs(m.dz) >= 50) { cue = m.dz > 0 ? 'REVERSE SLIGHTLY [S]' : 'MOVE FORWARD [W]'; cueCol = '#ffaa44'; }
+      else if (!m.speedOk) { cue = 'REDUCE SPEED [X]'; cueCol = '#ff3b3b'; }
+
+      ctx.fillStyle = cueCol;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(cue, rx, ry + 72);
+      ctx.restore();
+    }
+  };
+
+  /* =========================================================================
+     06. SLEEK ELITE STARPORT SERVICES UI OVERHAUL & FLICKER-FREE DOCK BAR
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'p61-style';
+  style.textContent = `
+    /* Retire Phase 3's flickering pill bar cleanly and fix top-left HUD spacing */
+    #p3-dock-pills { display: none !important; }
+    #p4-combat-pills { top: 158px !important; left: 22px !important; }
+
+    #p61-dock-bar {
+      position: fixed; top: 120px; left: 22px; z-index: 22;
+      display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+      font-family: Consolas, 'Courier New', monospace;
+    }
+    .p61-btn {
+      background: rgba(8, 22, 34, 0.88); color: #38d9ff;
+      border: 1px solid #38d9ff; padding: 5px 12px;
+      font-family: inherit; font-size: 11px; letter-spacing: 1.3px;
+      cursor: pointer; text-shadow: 0 0 8px rgba(56,217,255,0.65);
+      box-shadow: 0 0 12px rgba(0,0,0,0.65);
+      transition: background 0.14s, box-shadow 0.14s;
+    }
+    .p61-btn:hover { background: rgba(56, 217, 255, 0.30); box-shadow: 0 0 14px rgba(56,217,255,0.55); }
+    .p61-btn.amber { color: #ffbb55; border-color: #ff7100; background: rgba(28, 12, 2, 0.88); text-shadow: 0 0 6px #ff7100; }
+    .p61-btn.amber:hover { background: rgba(255, 113, 0, 0.32); }
+    .p61-btn.green { color: #38ff7a; border-color: #38ff7a; background: rgba(10, 32, 18, 0.90); font-weight: bold; }
+    .p61-btn.green:hover { background: rgba(56, 255, 122, 0.30); }
+
+    /* Floating reopen pill when docked with UI minimized to admire the 3D bay */
+    #p61-min-bar {
+      position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%);
+      z-index: 35; display: none; gap: 10px; padding: 10px 16px;
+      background: rgba(7, 11, 18, 0.86); border: 1px solid #ff7100;
+      backdrop-filter: blur(6px); box-shadow: 0 0 26px rgba(255, 113, 0, 0.28);
+      font-family: Consolas, monospace;
+    }
+    #p61-min-bar.show { display: flex; }
+
+    /* 10x Upgraded Translucent Holographic Elite Starport Services Console */
+    #p3-starport {
+      inset: 26px 34px !important;
+      z-index: 36 !important;
+      padding: 0 !important;
+      border: 1px solid rgba(255, 128, 20, 0.85) !important;
+      background:
+        repeating-linear-gradient(0deg, rgba(255,140,40,0.025) 0px, rgba(255,140,40,0.025) 1px, transparent 1px, transparent 4px),
+        linear-gradient(155deg, rgba(10, 14, 22, 0.84) 0%, rgba(16, 9, 4, 0.88) 55%, rgba(6, 9, 14, 0.90) 100%) !important;
+      backdrop-filter: blur(8px) !important;
+      box-shadow: 0 0 50px rgba(0, 0, 0, 0.85), inset 0 0 36px rgba(255, 113, 0, 0.12) !important;
+      overflow: hidden !important;
+    }
+    #p3-starport .p3-sp-head {
+      padding: 16px 24px 12px 24px !important;
+      margin-bottom: 0 !important;
+      background: linear-gradient(90deg, rgba(255, 113, 0, 0.18) 0%, rgba(56, 217, 255, 0.06) 65%, rgba(0,0,0,0.2) 100%) !important;
+      border-bottom: 1px solid rgba(255, 130, 30, 0.65) !important;
+    }
+    #p3-starport .p3-sp-head h1 {
+      font-size: 22px !important; letter-spacing: 5px !important;
+      color: #ffd08a !important; text-shadow: 0 0 16px rgba(255, 113, 0, 0.8) !important;
+    }
+    #p3-starport .p3-sp-head .sub {
+      color: #5ee3ff !important; font-size: 11px !important; letter-spacing: 1.8px !important;
+    }
+    #p3-starport .p3-sp-wallet strong {
+      color: #38ff7a !important; text-shadow: 0 0 10px rgba(56, 255, 122, 0.45) !important;
+    }
+
+    /* Quick 1-Click Maintenance Strip right inside Starport Services */
+    #p61-sp-quickbar {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 8px 24px; background: rgba(4, 8, 14, 0.72);
+      border-bottom: 1px solid rgba(255, 113, 0, 0.30);
+      font-size: 11px;
+    }
+    #p61-sp-quickbar .q-label { color: rgba(255, 185, 110, 0.8); letter-spacing: 1.4px; margin-right: 4px; }
+
+    #p3-starport .p3-sp-tabs {
+      padding: 10px 24px !important;
+      margin-bottom: 0 !important;
+      background: rgba(8, 12, 18, 0.72) !important;
+      border-bottom: 1px solid rgba(255, 113, 0, 0.38) !important;
+      gap: 7px !important;
+    }
+    #p3-starport .p3-tab {
+      background: rgba(255, 113, 0, 0.08) !important;
+      border: 1px solid rgba(255, 113, 0, 0.42) !important;
+      padding: 8px 14px !important; font-size: 11px !important;
+      letter-spacing: 1.8px !important; color: #ffba6b !important;
+      transition: all 0.14s ease !important;
+    }
+    #p3-starport .p3-tab:hover {
+      background: rgba(255, 113, 0, 0.24) !important; color: #fff !important;
+    }
+    #p3-starport .p3-tab.active {
+      background: linear-gradient(180deg, rgba(255, 130, 20, 0.42), rgba(255, 113, 0, 0.22)) !important;
+      border-color: #ffd08a !important; color: #fff !important;
+      box-shadow: 0 0 14px rgba(255, 113, 0, 0.42), inset 0 -2px 0 #38d9ff !important;
+    }
+    #p3-starport .p3-tab.launch {
+      border-color: #38ff7a !important; color: #38ff7a !important;
+      background: rgba(56, 255, 122, 0.14) !important;
+    }
+    #p3-starport .p3-tab.launch:hover {
+      background: rgba(56, 255, 122, 0.34) !important; color: #fff !important;
+    }
+    #p3-starport .p3-tab.gmap {
+      border-color: rgba(56, 217, 255, 0.65) !important; color: #5ee3ff !important;
+      background: rgba(56, 217, 255, 0.10) !important;
+    }
+
+    #p3-starport #p3-sp-body {
+      border: none !important;
+      background: rgba(6, 9, 15, 0.45) !important;
+      padding: 18px 24px !important;
+    }
+    #p3-starport .p3-card, #p3-starport .p5-ship-card, #p3-starport .p3-msn-row, #p3-starport .p5-fleet-row {
+      background: rgba(12, 16, 24, 0.78) !important;
+      border: 1px solid rgba(255, 130, 30, 0.36) !important;
+      box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.4) !important;
+    }
+    #p3-starport .p3-table th {
+      background: rgba(255, 113, 0, 0.12) !important;
+      border-bottom: 1px solid rgba(255, 130, 30, 0.7) !important;
+      padding: 9px 10px !important;
+    }
+    #p3-starport .p3-table td { padding: 8px 10px !important; }
+    #p3-starport .p3-sbtn {
+      padding: 5px 10px !important; letter-spacing: 0.8px !important;
+      transition: background 0.12s !important;
+    }
+  `;
+  document.head.appendChild(style);
+
+  // Flicker-free Docking Action Bar (replaces Phase 3's rebuilding innerHTML)
+  const dockBar = document.createElement('div');
+  dockBar.id = 'p61-dock-bar';
+  document.body.appendChild(dockBar);
+
+  // Floating bar when Docked + Starport Services minimized to view the 10x 3D bay
+  const minBar = document.createElement('div');
+  minBar.id = 'p61-min-bar';
+  minBar.innerHTML = `
+    <button class="p61-btn amber" id="p61-reopen-sp">◈ OPEN STARPORT SERVICES [ENTER]</button>
+    <button class="p61-btn green" id="p61-min-launch">▲ LAUNCH SHIP</button>
+  `;
+  document.body.appendChild(minBar);
+
+  const spEl = document.getElementById('p3-starport');
+  const spTabs = spEl?.querySelector('.p3-sp-tabs');
+  const spLaunchBtn = document.getElementById('p3-sp-launch');
+
+  // Rewire Launch button cleanly to our fixed launch handler
+  if (spLaunchBtn) spLaunchBtn.onclick = undockAndLaunchOverhaul;
+  document.getElementById('p61-reopen-sp').onclick = openStarportOverhaul;
+  document.getElementById('p61-min-launch').onclick = undockAndLaunchOverhaul;
+
+  // Inject Quick Maintenance Strip & "VIEW BAY" button inside Starport Services
+  const quickBar = document.createElement('div');
+  quickBar.id = 'p61-sp-quickbar';
+  if (spEl && spTabs) {
+    spEl.insertBefore(quickBar, spTabs);
+
+    const viewBayBtn = document.createElement('button');
+    viewBayBtn.className = 'p3-tab gmap';
+    viewBayBtn.id = 'p61-view-bay-btn';
+    viewBayBtn.textContent = '◉ VIEW BAY';
+    viewBayBtn.onclick = minimizeStarportOverhaul;
+    spTabs.insertBefore(viewBayBtn, spLaunchBtn || null);
+  }
+
+  function refreshQuickBar() {
+    if (!quickBar || !spEl?.classList.contains('open')) return;
+    const spec = P5 ? P5.getActiveSpec() : { name: 'SIDEWINDER MK I', fuelCap: 2.0, hullMult: 1.0 };
+    const missFuel = Math.max(0, spec.fuelCap - ship.fuel);
+    const fuelCost = Math.ceil(missFuel * 55);
+    const missHull = Math.max(0, 100 - ship.hull);
+    const hullCost = Math.ceil(missHull * 18 * (spec.hullMult || 1));
+
+    let ammoMiss = 0, ammoCost = 0;
+    if (P4?.combat) {
+      ammoMiss = (90 - P4.combat.mcClip) + (2100 - P4.combat.mcReserve);
+      ammoCost = Math.ceil(ammoMiss * 0.5);
+    }
+
+    quickBar.innerHTML = `
+      <span class="q-label">PAD ${odock.pad ? odock.pad.label : '01'} QUICK SERVICE:</span>
+      <button class="p3-sbtn cyan" id="p61-q-fuel" ${fuelCost === 0 || cmdr.credits < fuelCost ? 'disabled' : ''}>
+        REFUEL (${fuelCost === 0 ? 'FULL' : fmtCr(fuelCost)})
+      </button>
+      <button class="p3-sbtn cyan" id="p61-q-hull" ${hullCost === 0 || cmdr.credits < hullCost ? 'disabled' : ''}>
+        REPAIR (${hullCost === 0 ? '100%' : fmtCr(hullCost)})
+      </button>
+      ${P4 ? `<button class="p3-sbtn cyan" id="p61-q-ammo" ${ammoMiss <= 0 || cmdr.credits < ammoCost ? 'disabled' : ''}>RESTOCK AMMO (${ammoMiss <= 0 ? 'FULL' : fmtCr(ammoCost)})</button>` : ''}
+      ${cmdr.bounties > 0 ? `<button class="p3-sbtn green" id="p61-q-bounty">CLAIM BOUNTIES (+${fmtCr(cmdr.bounties)})</button>` : ''}
+      <span style="margin-left:auto;color:#5ee3ff;opacity:0.85;">ROTATION LOCKED • SHIP SECURED</span>
+    `;
+
+    document.getElementById('p61-q-fuel')?.addEventListener('click', () => {
+      if (fuelCost <= 0 || cmdr.credits < fuelCost) return;
+      cmdr.credits -= fuelCost; ship.fuel = spec.fuelCap; P3.saveCmdr();
+      audio.beep(920, 0.1, 0.2); audio.speak('Fuel tank filled');
+      refreshQuickBar(); spTabs?.querySelector('.p3-tab.active')?.click();
+    });
+    document.getElementById('p61-q-hull')?.addEventListener('click', () => {
+      if (hullCost <= 0 || cmdr.credits < hullCost) return;
+      cmdr.credits -= hullCost; ship.hull = 100; P3.saveCmdr();
+      audio.beep(920, 0.1, 0.2); audio.speak('Ship repaired');
+      refreshQuickBar(); spTabs?.querySelector('.p3-tab.active')?.click();
+    });
+    document.getElementById('p61-q-ammo')?.addEventListener('click', () => {
+      if (!P4?.combat || ammoMiss <= 0 || cmdr.credits < ammoCost) return;
+      cmdr.credits -= ammoCost; P4.combat.mcClip = 90; P4.combat.mcReserve = 2100; P4.combat.mcReloadTimer = 0;
+      P3.saveCmdr(); audio.beep(880, 0.1, 0.18); audio.speak('Munitions restocked');
+      refreshQuickBar();
+    });
+    document.getElementById('p61-q-bounty')?.addEventListener('click', () => {
+      if (cmdr.bounties <= 0) return;
+      const amt = cmdr.bounties; cmdr.credits += amt; cmdr.bounties = 0; P3.saveCmdr();
+      audio.beep(1040, 0.14, 0.22); audio.speak('Bounty vouchers redeemed');
+      E.pushInfo(`BOUNTIES REDEEMED // +${fmtCr(amt)}`, 'cyan');
+      refreshQuickBar(); spTabs?.querySelector('.p3-tab.active')?.click();
+    });
+  }
+
+  function openStarportOverhaul() {
+    if (!spEl) return;
+    if (document.pointerLockElement && document.exitPointerLock) {
+      try { document.exitPointerLock(); } catch (_) {}
+    }
+    odock.uiMinimized = false;
+    minBar.classList.remove('show');
+    spEl.classList.add('open');
+
+    // Trigger Services tab cleanly (honors Phase 5 enhanced services if installed)
+    const srvBtn = spTabs?.querySelector('[data-tab="services"]');
+    if (srvBtn) srvBtn.click();
+    else P3.openStarportServices();
+    refreshQuickBar();
+  }
+
+  function minimizeStarportOverhaul() {
+    if (!spEl) return;
+    spEl.classList.remove('open');
+    odock.uiMinimized = true;
+    if (odock.status === 'DOCKED') minBar.classList.add('show');
+    audio.beep(560, 0.06, 0.14);
+  }
+
+  function closeStarportOverhaul() {
+    if (!spEl) return;
+    spEl.classList.remove('open');
+    minBar.classList.remove('show');
+    odock.uiMinimized = false;
+  }
+
+  P3.openStarportServices = openStarportOverhaul;
+
+  let lastDockBarKey = '';
+  function syncDockBarUI(force = false) {
+    const sys = E.getSystem();
+    const st = sys?.station;
+    const hidden = !st || odock.status === 'DOCKED' || ship.supercruise || ship.fsdState !== 'IDLE' || gmap.isOpen;
+
+    if (hidden) {
+      if (lastDockBarKey !== 'HIDDEN' || force) {
+        dockBar.innerHTML = '';
+        lastDockBarKey = 'HIDDEN';
+      }
+      return;
+    }
+
+    const d = ship.pos.distTo(st.pos);
+    const inRange = d <= BAY.CLEARANCE_DIST;
+    const stateKey = `${odock.status}|${odock.autoMode}|${odock.inBay}|${inRange}|${odock.pad?.label || ''}`;
+    if (stateKey === lastDockBarKey && !force) return;
+    lastDockBarKey = stateKey;
+
+    dockBar.innerHTML = '';
+    const addBtn = (text, cls, onClick) => {
+      const b = document.createElement('button');
+      b.className = `p61-btn ${cls}`;
+      b.textContent = text;
+      b.onclick = onClick;
+      dockBar.appendChild(b);
+    };
+
+    if (odock.status === 'NONE' && inRange) {
+      addBtn(`◈ REQUEST DOCKING [8] (${(d / 1000).toFixed(1)} KM)`, '', () => {
+        P3.requestOrCancelDocking();
+        syncDockBarUI(true);
+      });
+    } else if (odock.status === 'CLEARED') {
+      addBtn(`PAD ${odock.pad?.label || '01'} CLEARED [8: CANCEL]`, 'amber', () => {
+        P3.requestOrCancelDocking();
+        syncDockBarUI(true);
+      });
+      addBtn(
+        odock.autoMode === 'DOCK' ? '■ CANCEL AUTO-DOCK [9]' : '▶ AUTO-DOCK [9]',
+        odock.autoMode === 'DOCK' ? 'amber' : 'green',
+        () => {
+          P3.toggleAutoDock();
+          syncDockBarUI(true);
+        }
+      );
+    } else if (odock.status === 'DEPARTING' && odock.inBay) {
+      addBtn(
+        odock.autoMode === 'LAUNCH' ? '■ CANCEL AUTO-LAUNCH [9]' : '▲ AUTO-LAUNCH [9]',
+        odock.autoMode === 'LAUNCH' ? 'amber' : 'green',
+        () => {
+          P3.toggleAutoDock();
+          syncDockBarUI(true);
+        }
+      );
+    }
+  }
+
+  /* =========================================================================
+     07. KEYBOARD SHORTCUTS WHILE DOCKED & INITIAL STATION ORIENTATION FIX
+     ========================================================================= */
+  window.addEventListener('keydown', (e) => {
+    if (e._elitePatch || document.activeElement?.tagName === 'INPUT') return;
+    if (odock.status !== 'DOCKED' || gmap.isOpen) return;
+
+    if (e.code === 'Enter' && odock.uiMinimized) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      openStarportOverhaul();
+    } else if (e.code === 'Escape' && spEl?.classList.contains('open')) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      minimizeStarportOverhaul();
+    }
+  }, true);
+
+  // Periodic lightweight check for entering/leaving 7.5 km docking zone & quickbar refresh
+  let uiTick = 0;
+  E.addTickHook((dt) => {
+    uiTick += dt;
+    if (uiTick >= 0.4) {
+      uiTick = 0;
+      syncDockBarUI(false);
+      if (odock.status === 'DOCKED' && spEl?.classList.contains('open')) refreshQuickBar();
+    }
+  });
+
+  // Immediately upgrade the starting station AND face its mail-slot right toward the player on fresh spawn!
+  const initSys = E.getSystem();
+  if (initSys?.station) {
+    upgradeCoriolisStation(initSys.station, initSys.data);
+    odock.lastStationMesh = initSys.station.mesh;
+    // Fix Phase 2's backward spawn orientation so Trevithick Dock's mail-slot faces straight at you!
+    const relStart = ship.pos.sub(initSys.station.pos);
+    if (relStart.x > 1500 && odock.status === 'NONE') {
+      initSys.station.mesh.rotation.set(0.08, Math.PI * 0.5, 0);
+    }
+    syncPadVisuals(initSys.station);
+  }
+  syncDockBarUI(true);
+
+  window.ELITE_DOCKING_OVERHAUL = {
+    odock, upgradeCoriolisStation, openStarportOverhaul, minimizeStarportOverhaul, undockAndLaunchOverhaul
+  };
+
+  E.pushInfo('DOCKING OVERHAUL ONLINE // MAIL-SLOT AHEAD — PRESS [8] THEN [9] OR FLY IN', 'cyan');
+})();
+</script>
+  <!-- =========================================================================
+     PATCH 6.2 (APPEND-ONLY): VISUAL OVERHAUL — CORIOLIS HULLS, PROCEDURAL
+     PLANETS + ATMOSPHERE SHADERS, STAR CORONA SHADERS & MILKY WAY BACKDROP
+     Requires ELITE_PHASE2 (integrates PHASE3-6 & ELITE_DOCKING_OVERHAUL).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE VISUAL OVERHAUL] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const { scene, camera, renderer, ship, audio } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const CONST_LS = 299792458;
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Fast tileable 2D value noise for procedural planet & hull CanvasTextures
+  function makeNoise2D(seedStr) {
+    const rng = createPRNG(seedStr);
+    const perm = new Uint8Array(512);
+    for (let i = 0; i < 256; i++) perm[i] = i;
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+    }
+    for (let i = 0; i < 256; i++) perm[i + 256] = perm[i];
+    const vals = new Float32Array(256);
+    for (let i = 0; i < 256; i++) vals[i] = rng();
+
+    const fade = (t) => t * t * (3 - 2 * t);
+    const lerp = (a, b, t) => a + (b - a) * t;
+
+    function n2(x, y, periodX = 256) {
+      const xi = Math.floor(x), yi = Math.floor(y);
+      const xf = fade(x - xi), yf = fade(y - yi);
+      const x0 = ((xi % periodX) + periodX) % periodX & 255;
+      const x1 = (((xi + 1) % periodX) + periodX) % periodX & 255;
+      const y0 = yi & 255, y1 = (yi + 1) & 255;
+      const a = vals[perm[perm[x0] + y0]];
+      const b = vals[perm[perm[x1] + y0]];
+      const c = vals[perm[perm[x0] + y1]];
+      const d = vals[perm[perm[x1] + y1]];
+      return lerp(lerp(a, b, xf), lerp(c, d, xf), yf);
+    }
+
+    return function fbm(x, y, octaves = 4, periodX = 256) {
+      let sum = 0, amp = 0.5, freq = 1, norm = 0;
+      for (let i = 0; i < octaves; i++) {
+        sum += n2(x * freq, y * freq, periodX * freq) * amp;
+        norm += amp; amp *= 0.5; freq *= 2;
+      }
+      return sum / norm;
+    };
+  }
+
+  /* =========================================================================
+     01. SHARED PROCEDURAL TEXTURES (MILKY WAY, FLARE, CORIOLIS HULL, ASTEROID)
+     ========================================================================= */
+  function makeMilkyWayTexture() {
+    const c = document.createElement('canvas');
+    c.width = 1024; c.height = 512;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#020306';
+    ctx.fillRect(0, 0, 1024, 512);
+
+    const fbm = makeNoise2D('ELITE-MILKY-WAY-BAND');
+    const img = ctx.getImageData(0, 0, 1024, 512);
+    const d = img.data;
+
+    for (let y = 0; y < 512; y++) {
+      const v = y / 512;
+      // Galactic plane centered near equator with gentle warp
+      const lat = (v - 0.5) * 2.0;
+      for (let x = 0; x < 1024; x++) {
+        const u = x / 1024;
+        const bulge = Math.exp(-Math.pow((u - 0.52) * 3.6, 2));
+        const bandWidth = 0.14 + bulge * 0.14;
+        const band = Math.exp(-(lat * lat) / (bandWidth * bandWidth));
+        if (band < 0.015) continue;
+
+        const n1 = fbm(u * 10, v * 5, 4, 10);
+        const rift = fbm(u * 18 + 3.1, v * 9 + 1.7, 4, 18);
+        const darkLane = 1.0 - Math.exp(-Math.pow(lat / 0.055, 2)) * clamp((rift - 0.32) * 1.9, 0, 0.85);
+        const cloud = band * (0.35 + n1 * 0.95) * darkLane;
+
+        // Warm Elite amber-gold core + cool blue outer nebula wisps
+        const r = clamp((38 + bulge * 72 + n1 * 34) * cloud, 0, 130);
+        const g = clamp((24 + bulge * 44 + n1 * 24) * cloud, 0, 95);
+        const b = clamp((22 + (1 - bulge) * 36 + n1 * 28) * cloud, 0, 88);
+
+        const idx = (y * 1024 + x) * 4;
+        d[idx]     = Math.min(255, d[idx] + r);
+        d[idx + 1] = Math.min(255, d[idx + 1] + g);
+        d[idx + 2] = Math.min(255, d[idx + 2] + b);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    // Subtle distant star clusters embedded in galactic dust
+    const rng = createPRNG('MW-CLUSTERS');
+    for (let i = 0; i < 420; i++) {
+      const x = rng() * 1024;
+      const y = 256 + (rng() + rng() - 1) * 95;
+      const rad = 0.6 + rng() * 1.3;
+      ctx.fillStyle = rng() > 0.3 ? 'rgba(255,220,175,0.45)' : 'rgba(170,210,255,0.45)';
+      ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
+    }
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    return tex;
+  }
+
+  function makeStarFlareTexture() {
+    const c = document.createElement('canvas');
+    c.width = 256; c.height = 256;
+    const ctx = c.getContext('2d');
+    const g = ctx.createRadialGradient(128, 128, 2, 128, 128, 126);
+    g.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    g.addColorStop(0.16, 'rgba(255,245,225,0.75)');
+    g.addColorStop(0.42, 'rgba(255,220,180,0.22)');
+    g.addColorStop(1.0, 'rgba(0,0,0,0.0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Subtle Elite anamorphic horizontal lens flare streak
+    const lg = ctx.createLinearGradient(0, 128, 256, 128);
+    lg.addColorStop(0, 'rgba(255,255,255,0)');
+    lg.addColorStop(0.35, 'rgba(255,245,230,0.16)');
+    lg.addColorStop(0.5, 'rgba(255,255,255,0.65)');
+    lg.addColorStop(0.65, 'rgba(255,245,230,0.16)');
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = lg;
+    ctx.fillRect(0, 124, 256, 8);
+    return new THREE.CanvasTexture(c);
+  }
+
+  function makeCoriolisHullTextures() {
+    const S = 512;
+    const diffC = document.createElement('canvas'); diffC.width = S; diffC.height = S;
+    const bumpC = document.createElement('canvas'); bumpC.width = S; bumpC.height = S;
+    const emisC = document.createElement('canvas'); emisC.width = S; emisC.height = S;
+    const dCtx = diffC.getContext('2d');
+    const bCtx = bumpC.getContext('2d');
+    const eCtx = emisC.getContext('2d');
+
+    dCtx.fillStyle = '#333a44'; dCtx.fillRect(0, 0, S, S);
+    bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, S, S);
+    eCtx.fillStyle = '#000000'; eCtx.fillRect(0, 0, S, S);
+
+    const rng = createPRNG('CORIOLIS-EXT-HULL');
+    // Interlocking armored hull plates + deep panel grooves
+    for (let y = 0; y < S; y += 32) {
+      for (let x = 0; x < S; x += 64) {
+        const w = rng() > 0.45 ? 64 : 32;
+        const shade = Math.floor(42 + rng() * 34);
+        dCtx.fillStyle = `rgb(${shade}, ${shade + 6}, ${shade + 14})`;
+        dCtx.fillRect(x + 2, y + 2, w - 4, 28);
+
+        const bVal = Math.floor(110 + rng() * 65);
+        bCtx.fillStyle = `rgb(${bVal},${bVal},${bVal})`;
+        bCtx.fillRect(x + 2, y + 2, w - 4, 28);
+        bCtx.strokeStyle = '#202020'; bCtx.lineWidth = 2;
+        bCtx.strokeRect(x + 1, y + 1, w - 2, 30);
+
+        // Micro-greeble mechanical vents & dark armored hatches
+        if (rng() > 0.65) {
+          dCtx.fillStyle = '#1f252d';
+          dCtx.fillRect(x + 8, y + 7, w - 16, 14);
+          bCtx.fillStyle = '#353535';
+          bCtx.fillRect(x + 8, y + 7, w - 16, 14);
+        }
+
+        // Lit exterior observation windows & amber trim slits
+        if (rng() > 0.62) {
+          const isWarm = rng() > 0.25;
+          eCtx.fillStyle = isWarm ? '#ffd28a' : '#4be0ff';
+          const count = 2 + Math.floor(rng() * 4);
+          for (let k = 0; k < count; k++) {
+            const wx = x + 6 + k * 9;
+            if (wx + 5 < x + w - 4) eCtx.fillRect(wx, y + 12, 5, 3);
+          }
+        }
+      }
+    }
+
+    // Major structural seam girders across the plating
+    dCtx.strokeStyle = '#1d2229'; dCtx.lineWidth = 4;
+    dCtx.strokeRect(2, 2, S - 4, S - 4);
+    dCtx.beginPath();
+    dCtx.moveTo(0, S / 2); dCtx.lineTo(S, S / 2);
+    dCtx.moveTo(S / 2, 0); dCtx.lineTo(S / 2, S);
+    dCtx.stroke();
+
+    // Subtle amber hazard striping on key seams
+    eCtx.fillStyle = 'rgba(255, 130, 30, 0.55)';
+    eCtx.fillRect(0, S / 2 - 1, S, 2);
+
+    const wrap = (c) => {
+      const t = new THREE.CanvasTexture(c);
+      t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.RepeatWrapping;
+      return t;
+    };
+    return { map: wrap(diffC), bumpMap: wrap(bumpC), emissiveMap: wrap(emisC) };
+  }
+
+  function makeAsteroidTextures() {
+    const S = 256;
+    const c = document.createElement('canvas'); c.width = S; c.height = S;
+    const ctx = c.getContext('2d');
+    const fbm = makeNoise2D('ASTEROID-ROCK-V2');
+    const img = ctx.createImageData(S, S);
+    const d = img.data;
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const n = fbm((x / S) * 10, (y / S) * 10, 4, 10);
+        const v = Math.floor(68 + n * 82);
+        const idx = (y * S + x) * 4;
+        d[idx] = v + 10; d[idx + 1] = v + 2; d[idx + 2] = v - 6; d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+    return tex;
+  }
+
+  const SHARED = {
+    milkyWayTex: makeMilkyWayTexture(),
+    flareTex: makeStarFlareTexture(),
+    hullTex: makeCoriolisHullTextures(),
+    astTex: makeAsteroidTextures()
+  };
+
+  // Add Milky Way Backdrop Sphere behind Phase 2's 240,000-radius skybox
+  const milkyWayMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(255000, 32, 20),
+    new THREE.MeshBasicMaterial({
+      map: SHARED.milkyWayTex,
+      side: THREE.BackSide,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0.92
+    })
+  );
+  milkyWayMesh.rotation.set(0.55, 0.25, -0.35);
+  milkyWayMesh.frustumCulled = false;
+  scene.add(milkyWayMesh);
+
+  /* =========================================================================
+     02. GLSL STAR SURFACE & VOLUMETRIC CORONA SHADERS (LOG-DEPTH SAFE)
+     ========================================================================= */
+  const GLSL_NOISE_3D = `
+    float hash31(vec3 p) {
+      p = fract(p * vec3(443.897, 441.423, 437.195));
+      p += dot(p, p.yzx + 19.19);
+      return fract((p.x + p.y) * p.z);
+    }
+    float noise3(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      float n000 = hash31(i + vec3(0,0,0));
+      float n100 = hash31(i + vec3(1,0,0));
+      float n010 = hash31(i + vec3(0,1,0));
+      float n110 = hash31(i + vec3(1,1,0));
+      float n001 = hash31(i + vec3(0,0,1));
+      float n101 = hash31(i + vec3(1,0,1));
+      float n011 = hash31(i + vec3(0,1,1));
+      float n111 = hash31(i + vec3(1,1,1));
+      float nx00 = mix(n000, n100, f.x);
+      float nx10 = mix(n010, n110, f.x);
+      float nx01 = mix(n001, n101, f.x);
+      float nx11 = mix(n011, n111, f.x);
+      return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+    }
+    float fbm3(vec3 p) {
+      float s = 0.0; float a = 0.5;
+      for (int i = 0; i < 4; i++) {
+        s += noise3(p) * a;
+        p = p * 2.07 + vec3(13.1, 7.7, 5.3);
+        a *= 0.5;
+      }
+      return s;
+    }
+  `;
+
+  function createStarSurfaceMaterial(baseHex) {
+    const base = new THREE.Color(baseHex);
+    const core = base.clone().lerp(new THREE.Color(0xffffff), 0.72);
+    const dark = base.clone().multiplyScalar(0.32);
+
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColCore: { value: core },
+        uColMid:  { value: base },
+        uColDark: { value: dark }
+      },
+      vertexShader: `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        varying vec3 vDir;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vDir = normalize(position);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPosition.xyz);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
+        }
+      `,
+      fragmentShader: `
+        #include <common>
+        #include <logdepthbuf_pars_fragment>
+        uniform float uTime;
+        uniform vec3 uColCore;
+        uniform vec3 uColMid;
+        uniform vec3 uColDark;
+        varying vec3 vDir;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        ${GLSL_NOISE_3D}
+        void main() {
+          vec3 p = vDir * 5.2;
+          float t = uTime * 0.14;
+          float n1 = fbm3(p + vec3(t, -t * 0.7, t * 0.5));
+          float n2 = fbm3(p * 2.1 + vec3(-t * 1.1, t * 0.8, n1 * 1.6));
+          float gran = clamp(n1 * 0.55 + n2 * 0.65, 0.0, 1.0);
+
+          // Convective cells + sunspot pores + incandescent plasma ridges
+          float spots = smoothstep(0.24, 0.42, gran);
+          float flare = smoothstep(0.62, 0.88, gran);
+          vec3 col = mix(uColDark, uColMid, spots);
+          col = mix(col, uColCore, flare);
+
+          // Chromospheric limb glow
+          float ndotv = clamp(dot(normalize(vNormalView), normalize(vViewDir)), 0.0, 1.0);
+          float limb = pow(1.0 - ndotv, 2.4);
+          col = mix(col, uColCore * 1.15, limb * 0.65);
+
+          gl_FragColor = vec4(col, 1.0);
+          #include <logdepthbuf_fragment>
+        }
+      `
+    });
+  }
+
+  function createStarCoronaMaterial(baseHex) {
+    const col = new THREE.Color(baseHex);
+    const hot = col.clone().lerp(new THREE.Color(0xffffff), 0.45);
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColor: { value: col },
+        uHot: { value: hot }
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.BackSide,
+      vertexShader: `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        varying vec3 vDir;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vDir = normalize(position);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPosition.xyz);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
+        }
+      `,
+      fragmentShader: `
+        #include <common>
+        #include <logdepthbuf_pars_fragment>
+        uniform float uTime;
+        uniform vec3 uColor;
+        uniform vec3 uHot;
+        varying vec3 vDir;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        ${GLSL_NOISE_3D}
+        void main() {
+          float rim = clamp(dot(-normalize(vNormalView), normalize(vViewDir)), 0.0, 1.0);
+          float wisp = fbm3(vDir * 6.5 + vec3(uTime * 0.22, -uTime * 0.19, uTime * 0.14));
+          float streamer = 0.62 + wisp * 0.78;
+          float intensity = pow(rim, 3.1) * streamer * 1.45;
+          vec3 col = mix(uColor, uHot, clamp(rim * 1.2, 0.0, 1.0));
+          gl_FragColor = vec4(col * intensity, clamp(intensity, 0.0, 0.92));
+          #include <logdepthbuf_fragment>
+        }
+      `
+    });
+  }
+
+  function upgradePrimaryStar(sys, trackMat, trackTex) {
+    const star = sys.primaryStar;
+    if (!star || !star.mesh) return;
+    const r = sys.starSpec.radius;
+    const hex = sys.starSpec.color;
+
+    // Clear old flat icosahedron meshes
+    while (star.mesh.children.length) {
+      const c = star.mesh.children[0];
+      star.mesh.remove(c);
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) c.material.dispose();
+    }
+
+    const surfMat = createStarSurfaceMaterial(hex);
+    const surfMesh = new THREE.Mesh(new THREE.SphereGeometry(r, 48, 32), surfMat);
+
+    const corMat = createStarCoronaMaterial(hex);
+    const corMesh = new THREE.Mesh(new THREE.SphereGeometry(r * 1.46, 48, 32), corMat);
+
+    const flareMat = new THREE.SpriteMaterial({
+      map: SHARED.flareTex,
+      color: hex,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const flare = new THREE.Sprite(flareMat);
+    flare.scale.set(r * 5.2, r * 5.2, 1);
+
+    star.mesh.add(surfMesh, corMesh, flare);
+    trackMat(surfMat);
+    trackMat(corMat);
+  }
+
+  /* =========================================================================
+     03. PROCEDURAL TEXTURED PLANETS, CLOUDS, RINGS & ATMOSPHERE GLOW SHADERS
+     ========================================================================= */
+  function createAtmoMaterials(atmoHex, intensity = 1.0) {
+    const col = new THREE.Color(atmoHex);
+    const sunset = new THREE.Color(0xff7733);
+
+    const innerMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uStarDirView: { value: new THREE.Vector3(0, 0, 1) },
+        uColor: { value: col },
+        uSunset: { value: sunset },
+        uIntensity: { value: intensity }
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.FrontSide,
+      vertexShader: `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPosition.xyz);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
+        }
+      `,
+      fragmentShader: `
+        #include <common>
+        #include <logdepthbuf_pars_fragment>
+        uniform vec3 uStarDirView;
+        uniform vec3 uColor;
+        uniform vec3 uSunset;
+        uniform float uIntensity;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vec3 N = normalize(vNormalView);
+          vec3 V = normalize(vViewDir);
+          vec3 L = normalize(uStarDirView);
+          float ndotv = clamp(dot(N, V), 0.0, 1.0);
+          float ndotl = dot(N, L);
+          float fresnel = pow(1.0 - ndotv, 2.9);
+          float daySide = smoothstep(-0.28, 0.42, ndotl);
+          float terminator = exp(-pow((ndotl + 0.04) * 4.5, 2.0));
+          vec3 c = mix(uColor, uSunset, terminator * 0.45);
+          float alpha = fresnel * daySide * uIntensity * 0.92;
+          gl_FragColor = vec4(c * alpha, alpha);
+          #include <logdepthbuf_fragment>
+        }
+      `
+    });
+
+    const outerMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uStarDirView: { value: new THREE.Vector3(0, 0, 1) },
+        uColor: { value: col },
+        uIntensity: { value: intensity }
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.BackSide,
+      vertexShader: `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPosition.xyz);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
+        }
+      `,
+      fragmentShader: `
+        #include <common>
+        #include <logdepthbuf_pars_fragment>
+        uniform vec3 uStarDirView;
+        uniform vec3 uColor;
+        uniform float uIntensity;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vec3 N = normalize(vNormalView);
+          vec3 V = normalize(vViewDir);
+          vec3 L = normalize(uStarDirView);
+          float rim = clamp(dot(-N, V), 0.0, 1.0);
+          float daySide = smoothstep(-0.35, 0.50, dot(N, L));
+          float halo = pow(rim, 4.1) * daySide * uIntensity * 1.25;
+          gl_FragColor = vec4(uColor * halo, clamp(halo, 0.0, 0.85));
+          #include <logdepthbuf_fragment>
+        }
+      `
+    });
+
+    return { innerMat, outerMat };
+  }
+
+  function buildPlanetTextures(kind, baseHex, seedStr) {
+    const W = 512, H = 256;
+    const diffC = document.createElement('canvas'); diffC.width = W; diffC.height = H;
+    const bumpC = document.createElement('canvas'); bumpC.width = W; bumpC.height = H;
+    const dCtx = diffC.getContext('2d');
+    const bCtx = bumpC.getContext('2d');
+    const dImg = dCtx.createImageData(W, H);
+    const bImg = bCtx.createImageData(W, H);
+    const dd = dImg.data, bd = bImg.data;
+
+    const base = new THREE.Color(baseHex);
+    const br = base.r * 255, bg = base.g * 255, bb = base.b * 255;
+    const fbm = makeNoise2D(`PLN-${seedStr}`);
+    const rng = createPRNG(`CRAT-${seedStr}`);
+
+    // Pre-generate deterministic storm oval or craters
+    const stormU = 0.25 + rng() * 0.5, stormV = 0.34 + rng() * 0.32;
+    const craters = [];
+    if (kind === 'ROCKY' || kind === 'ICY') {
+      for (let i = 0; i < 24; i++) {
+        craters.push({ u: rng(), v: 0.14 + rng() * 0.72, r: 0.014 + rng() * 0.038 });
+      }
+    }
+
+    for (let y = 0; y < H; y++) {
+      const v = y / H;
+      const polar = Math.abs(v - 0.5) * 2.0; // 0 at equator, 1 at poles
+      for (let x = 0; x < W; x++) {
+        const u = x / W;
+        const idx = (y * W + x) * 4;
+        let r = br, g = bg, b = bb, hVal = 128;
+
+        if (kind === 'GAS') {
+          const warp = fbm(u * 6, v * 6, 3, 6) * 0.08;
+          const bands = Math.sin((v + warp) * Math.PI * 11.5) * 0.5 + 0.5;
+          const fine = fbm(u * 14, (v + warp) * 18, 4, 14);
+          const mixB = clamp(bands * 0.65 + fine * 0.35, 0, 1);
+
+          r = br * (0.55 + mixB * 0.65) + fine * 28;
+          g = bg * (0.52 + mixB * 0.62) + (1 - mixB) * 24;
+          b = bb * (0.58 + mixB * 0.55) + bands * 22;
+
+          // Great atmospheric anticyclone storm oval
+          const du = (u - stormU) * 1.4, dv = (v - stormV) * 2.8;
+          const sd = Math.hypot(du, dv);
+          if (sd < 0.09) {
+            const st = 1 - sd / 0.09;
+            r = Math.min(255, r + st * 70);
+            g = Math.min(255, g + st * 28);
+            b = Math.max(0, b - st * 15);
+          }
+          hVal = Math.floor(110 + fine * 45);
+        } else if (kind === 'TERRESTRIAL') {
+          const elev = fbm(u * 7, v * 3.5, 5, 7);
+          const detail = fbm(u * 18, v * 9, 3, 18);
+          if (polar > 0.83 - detail * 0.09) {
+            // Polar ice caps
+            r = 225; g = 236; b = 246; hVal = 155;
+          } else if (elev < 0.50) {
+            // Deep-to-shallow sapphire oceans
+            const depth = clamp(elev / 0.50, 0, 1);
+            r = 16 + depth * 28;
+            g = 46 + depth * 72;
+            b = 108 + depth * 78;
+            hVal = 96;
+          } else {
+            // Continents: coastal green -> arid ochre -> mountain stone
+            const land = clamp((elev - 0.50) / 0.50, 0, 1);
+            if (land < 0.35) {
+              r = 44 + detail * 42; g = 104 + detail * 46; b = 46 + detail * 20;
+            } else if (land < 0.72) {
+              r = 132 + detail * 44; g = 116 + detail * 34; b = 72 + detail * 24;
+            } else {
+              r = 165 + land * 65; g = 165 + land * 65; b = 172 + land * 65;
+            }
+            hVal = Math.floor(128 + land * 120);
+          }
+        } else if (kind === 'ICY') {
+          const n = fbm(u * 8, v * 4, 4, 8);
+          const crack = Math.abs(fbm(u * 16, v * 8, 3, 16) - 0.5);
+          const ridge = clamp(1 - crack * 9, 0, 1);
+          r = 165 + n * 65 - ridge * 45;
+          g = 192 + n * 52 - ridge * 28;
+          b = 220 + n * 35;
+          hVal = Math.floor(120 + n * 75 - ridge * 55);
+        } else {
+          // ROCKY / HIGH METAL CONTENT WORLD
+          const n = fbm(u * 8, v * 4, 5, 8);
+          const ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
+          r = br * (0.48 + n * 0.82) + ridge * 24;
+          g = bg * (0.46 + n * 0.78) + ridge * 18;
+          b = bb * (0.44 + n * 0.74) + ridge * 14;
+          hVal = Math.floor(95 + n * 125 + ridge * 30);
+        }
+
+        // Stamp impact craters on rocky/icy worlds
+        if (craters.length) {
+          for (let ci = 0; ci < craters.length; ci++) {
+            const cr = craters[ci];
+            let du = Math.abs(u - cr.u);
+            if (du > 0.5) du = 1 - du;
+            const dC = Math.hypot(du * 2.0, v - cr.v);
+            if (dC < cr.r) {
+              const t = dC / cr.r;
+              if (t < 0.78) { r *= 0.78; g *= 0.78; b *= 0.78; hVal = Math.max(20, hVal - 45); }
+              else { r = Math.min(255, r * 1.16); g = Math.min(255, g * 1.16); b = Math.min(255, b * 1.16); hVal = Math.min(255, hVal + 42); }
+            }
+          }
+        }
+
+        dd[idx]     = clamp(r, 0, 255);
+        dd[idx + 1] = clamp(g, 0, 255);
+        dd[idx + 2] = clamp(b, 0, 255);
+        dd[idx + 3] = 255;
+        bd[idx] = bd[idx + 1] = bd[idx + 2] = clamp(hVal, 0, 255);
+        bd[idx + 3] = 255;
+      }
+    }
+    dCtx.putImageData(dImg, 0, 0);
+    bCtx.putImageData(bImg, 0, 0);
+
+    const map = new THREE.CanvasTexture(diffC);
+    const bumpMap = new THREE.CanvasTexture(bumpC);
+    map.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    return { map, bumpMap };
+  }
+
+  function buildCloudTexture(seedStr) {
+    const W = 256, H = 128;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    const img = ctx.createImageData(W, H);
+    const d = img.data;
+    const fbm = makeNoise2D(`CLD-${seedStr}`);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const n = fbm((x / W) * 8, (y / H) * 4, 4, 8);
+        const a = clamp((n - 0.44) * 3.1, 0, 1);
+        const idx = (y * W + x) * 4;
+        d[idx] = 248; d[idx + 1] = 250; d[idx + 2] = 255;
+        d[idx + 3] = Math.floor(a * 215);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    return tex;
+  }
+
+  function buildRingTexture(seedStr) {
+    const c = document.createElement('canvas'); c.width = 256; c.height = 16;
+    const ctx = c.getContext('2d');
+    const rng = createPRNG(`RING-${seedStr}`);
+    for (let x = 0; x < 256; x++) {
+      const t = x / 255;
+      // Soft inner/outer edge + Cassini-style ring gaps
+      const edge = Math.sin(t * Math.PI);
+      const gap1 = (t > 0.46 && t < 0.53) ? 0.08 : 1.0;
+      const gap2 = (t > 0.77 && t < 0.80) ? 0.14 : 1.0;
+      const band = 0.55 + Math.sin(t * 48) * 0.25 + rng() * 0.2;
+      const alpha = clamp(edge * gap1 * gap2 * band * 0.82, 0, 0.88);
+      const r = Math.floor(196 + Math.sin(t * 22) * 30);
+      const g = Math.floor(172 + Math.cos(t * 17) * 28);
+      const b = Math.floor(138 + Math.sin(t * 31) * 26);
+      ctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+      ctx.fillRect(x, 0, 1, 16);
+    }
+    return new THREE.CanvasTexture(c);
+  }
+
+  function applyRadialRingUVs(ringGeo, innerR, outerR) {
+    const pos = ringGeo.attributes.position;
+    const uv = ringGeo.attributes.uv;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i);
+      const r = Math.hypot(x, y);
+      const u = clamp((r - innerR) / (outerR - innerR), 0, 1);
+      uv.setXY(i, u, 0.5);
+    }
+    uv.needsUpdate = true;
+  }
+
+  function upgradePlanets(sys, trackTex, trackAtmo, trackCloud) {
+    sys.entities.forEach((p) => {
+      if (p.type !== 'PLANET' || !p.mesh || !p.mesh.children.length) return;
+
+      const oldSphere = p.mesh.children[0];
+      const oldRing = p.mesh.children.length > 1 ? p.mesh.children[1] : null;
+      const origHex = oldSphere?.material?.color ? oldSphere.material.color.getHex() : 0x7b8c9e;
+      const r = p.radius;
+      const distLs = p.pos.length() / CONST_LS;
+      const seedStr = `${sys.name}-${p.name}`;
+
+      // Classify world type deterministically
+      const rng = createPRNG(`TYPE-${seedStr}`);
+      let kind = 'ROCKY', atmoHex = 0xff9955, atmoInt = 0.55, hasClouds = false;
+      if (r > 1.35e7) {
+        kind = 'GAS';
+        atmoHex = new THREE.Color(origHex).lerp(new THREE.Color(0x99ccff), 0.35).getHex();
+        atmoInt = 0.85;
+      } else if (distLs >= 250 && distLs <= 620 && (origHex === 0x457ea8 || rng() > 0.52)) {
+        kind = 'TERRESTRIAL';
+        atmoHex = 0x4cb8ff;
+        atmoInt = 1.05;
+        hasClouds = true;
+      } else if (distLs > 780 && rng() > 0.4) {
+        kind = 'ICY';
+        atmoHex = 0x8cd6ff;
+        atmoInt = 0.65;
+      } else {
+        kind = 'ROCKY';
+        atmoHex = new THREE.Color(origHex).lerp(new THREE.Color(0xffaa66), 0.4).getHex();
+        atmoInt = distLs < 320 ? 0.55 : 0.35;
+      }
+
+      const { map, bumpMap } = buildPlanetTextures(kind, origHex, seedStr);
+      trackTex(map); trackTex(bumpMap);
+
+      // Wrap surface + clouds + atmosphere inside children[0] Group so p.mesh.children.length
+      // stays EXACTLY 1 (unringed) or 2 (ringed) for Phase 6 System Map compatibility!
+      const bodyGroup = new THREE.Group();
+      bodyGroup.name = 'p62-planet-body';
+
+      // Invisible 0-vertex color tag so Phase 6's colorHexFromMesh reads the true planet hue
+      const dominantHex = kind === 'TERRESTRIAL' ? 0x3a82c4 : (kind === 'ICY' ? 0xaad4f0 : origHex);
+      const colorTag = new THREE.Mesh(
+        new THREE.BufferGeometry(),
+        new THREE.MeshBasicMaterial({ color: dominantHex })
+      );
+      colorTag.visible = false;
+      bodyGroup.add(colorTag);
+
+      const surfMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(r, 48, 32),
+        new THREE.MeshStandardMaterial({
+          map,
+          bumpMap,
+          bumpScale: r * (kind === 'GAS' ? 0.002 : 0.015),
+          roughness: kind === 'TERRESTRIAL' ? 0.68 : (kind === 'GAS' ? 0.85 : 0.92),
+          metalness: kind === 'TERRESTRIAL' ? 0.08 : 0.04
+        })
+      );
+      bodyGroup.add(surfMesh);
+
+      if (hasClouds) {
+        const cldTex = buildCloudTexture(seedStr);
+        trackTex(cldTex);
+        const cloudMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(r * 1.013, 36, 24),
+          new THREE.MeshStandardMaterial({
+            map: cldTex, transparent: true, opacity: 0.78, roughness: 0.95, depthWrite: false
+          })
+        );
+        bodyGroup.add(cloudMesh);
+        trackCloud(cloudMesh);
+      }
+
+      // Two-Shell Rayleigh Atmosphere Glow (Inner FrontSide + Outer BackSide)
+      const { innerMat, outerMat } = createAtmoMaterials(atmoHex, atmoInt);
+      const atmoInner = new THREE.Mesh(new THREE.SphereGeometry(r * 1.028, 36, 24), innerMat);
+      const atmoOuter = new THREE.Mesh(new THREE.SphereGeometry(r * 1.115, 36, 24), outerMat);
+      bodyGroup.add(atmoInner, atmoOuter);
+      trackAtmo({ planet: p, innerMat, outerMat, meshes: [atmoInner, atmoOuter] });
+
+      // Swap old icosahedron with upgraded bodyGroup at index 0
+      p.mesh.remove(oldSphere);
+      if (oldSphere.geometry) oldSphere.geometry.dispose();
+      if (oldSphere.material) oldSphere.material.dispose();
+      p.mesh.children.unshift(bodyGroup);
+      bodyGroup.parent = p.mesh;
+
+      // Upgrade Planetary Rings if present
+      if (oldRing) {
+        const ringTex = buildRingTexture(seedStr);
+        trackTex(ringTex);
+        const newRingGeo = new THREE.RingGeometry(r * 1.38, r * 2.42, 96);
+        applyRadialRingUVs(newRingGeo, r * 1.38, r * 2.42);
+        oldRing.geometry.dispose();
+        oldRing.geometry = newRingGeo;
+        oldRing.material.dispose();
+        oldRing.material = new THREE.MeshBasicMaterial({
+          map: ringTex,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.92,
+          depthWrite: false
+        });
+      }
+    });
+  }
+
+  /* =========================================================================
+     04. EXTERIOR CORIOLIS HULL PLATING, TRUSSES, ANTENNAS & STROBES
+     ========================================================================= */
+  function addBoxProjectedUVs(geo, tileScale = 440) {
+    const pos = geo.attributes.position;
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    const norm = geo.attributes.normal;
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const nx = Math.abs(norm.getX(i)), ny = Math.abs(norm.getY(i)), nz = Math.abs(norm.getZ(i));
+      let u, v;
+      if (nx >= ny && nx >= nz) { u = z / tileScale; v = y / tileScale; }
+      else if (ny >= nx && ny >= nz) { u = x / tileScale; v = z / tileScale; }
+      else { u = x / tileScale; v = y / tileScale; }
+      uvs[i * 2] = u; uvs[i * 2 + 1] = v;
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+
+  function upgradeCoriolisExterior(sys, trackStrobe) {
+    const st = sys.station;
+    if (!st || !st.mesh || st._p62ExtUpgraded) return;
+    // Wait until Patch 6.1 has punched the mail-slot if Patch 6.1 is active
+    if (window.ELITE_DOCKING_OVERHAUL && !st._p61Upgraded) return;
+
+    const m = st.mesh;
+    const hull = m.children[0];
+    if (hull && hull.isMesh && hull.geometry) {
+      addBoxProjectedUVs(hull.geometry, 390);
+      if (hull.material) hull.material.dispose();
+      hull.material = new THREE.MeshStandardMaterial({
+        map: SHARED.hullTex.map,
+        bumpMap: SHARED.hullTex.bumpMap,
+        bumpScale: 16,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: SHARED.hullTex.emissiveMap,
+        emissiveIntensity: 0.78,
+        roughness: 0.56,
+        metalness: 0.62
+      });
+    }
+
+    const ext = new THREE.Group();
+    ext.name = 'p62-coriolis-ext';
+
+    // 1. Clean Structural Seam Ribs along the punched Coriolis hull (never blocks mail-slot!)
+    if (hull && hull.geometry) {
+      const ribs = new THREE.LineSegments(
+        new THREE.EdgesGeometry(hull.geometry, 18),
+        new THREE.LineBasicMaterial({ color: 0x8ea4be, transparent: true, opacity: 0.42 })
+      );
+      ext.add(ribs);
+    }
+
+    const armorMat = new THREE.MeshStandardMaterial({ color: 0x262d37, roughness: 0.52, metalness: 0.72 });
+    const trimMat  = new THREE.MeshStandardMaterial({ color: 0x4f5c6e, roughness: 0.42, metalness: 0.78 });
+    const radMat   = new THREE.MeshStandardMaterial({ color: 0x1e2836, emissive: 0xff6611, emissiveIntensity: 0.32, roughness: 0.45 });
+    const amberGlow = new THREE.MeshBasicMaterial({ color: 0xff9922 });
+    const cyanGlow  = new THREE.MeshBasicMaterial({ color: 0x38d9ff });
+
+    // 2. Equatorial Structural Armor Collar & Glowing Observation Band (z = 0 plane)
+    const eqRing = new THREE.Mesh(new THREE.TorusGeometry(852, 16, 6, 8), armorMat);
+    eqRing.rotation.z = Math.PI / 8;
+    ext.add(eqRing);
+
+    const eqGlow = new THREE.Mesh(new THREE.TorusGeometry(862, 3.5, 5, 8), amberGlow);
+    eqGlow.rotation.z = Math.PI / 8;
+    ext.add(eqGlow);
+
+    // 3. Four Equatorial Sensor Towers, Comms Masts & Heat Radiator Vanes
+    for (let i = 0; i < 4; i++) {
+      const ang = (i / 4) * Math.PI * 2;
+      const g = new THREE.Group();
+      g.rotation.z = ang;
+
+      // Armored sponson housing
+      const base = new THREE.Mesh(new THREE.BoxGeometry(110, 82, 190), armorMat);
+      base.position.set(810, 0, 0);
+      g.add(base);
+
+      // Comms mast + glowing tip
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(4, 9, 130, 6), trimMat);
+      mast.rotation.z = -Math.PI * 0.5;
+      mast.position.set(920, 0, 0);
+      const tip = new THREE.Mesh(new THREE.SphereGeometry(7, 8, 8), cyanGlow);
+      tip.position.set(986, 0, 0);
+      g.add(mast, tip);
+
+      // Flanking glowing heat-sink radiator fins
+      [-72, 72].forEach(zOff => {
+        const fin = new THREE.Mesh(new THREE.BoxGeometry(125, 8, 38), radMat);
+        fin.position.set(850, 0, zOff);
+        g.add(fin);
+      });
+      ext.add(g);
+    }
+
+    // 4. Rear Fusion Reactor Cowling & Exhaust Fins (z = -840)
+    const rearCap = new THREE.Mesh(new THREE.CylinderGeometry(160, 240, 80, 8), armorMat);
+    rearCap.rotation.x = Math.PI * 0.5;
+    rearCap.position.z = -820;
+    const rearGlow = new THREE.Mesh(
+      new THREE.RingGeometry(60, 128, 16),
+      new THREE.MeshBasicMaterial({ color: 0xff4422, side: THREE.DoubleSide, transparent: true, opacity: 0.72 })
+    );
+    rearGlow.position.z = -864;
+    ext.add(rearCap, rearGlow);
+
+    // 5. Exterior Front-Face Armor Collar Framing the Mail-Slot Portal (strictly outside |x|>130 / |y|>70)
+    const faceCollarTop = new THREE.Mesh(new THREE.BoxGeometry(340, 24, 24), trimMat);
+    faceCollarTop.position.set(0, 74, 616);
+    const faceCollarBot = new THREE.Mesh(new THREE.BoxGeometry(340, 24, 24), trimMat);
+    faceCollarBot.position.set(0, -74, 616);
+    ext.add(faceCollarTop, faceCollarBot);
+
+    // 6. Animated High-Visibility Front White & Rear Red Corner Strobes (classic Elite orientation cues!)
+    const strobeGeo = new THREE.SphereGeometry(18, 8, 8);
+    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+    corners.forEach(([cx, cy], idx) => {
+      const fMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95 });
+      const fMesh = new THREE.Mesh(strobeGeo, fMat);
+      fMesh.position.set(cx * 395, cy * 395, 618);
+      ext.add(fMesh);
+      trackStrobe({ mat: fMat, phase: idx * 0.45, isFront: true });
+
+      const rMat = new THREE.MeshBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.95 });
+      const rMesh = new THREE.Mesh(strobeGeo, rMat);
+      rMesh.position.set(cx * 395, cy * 395, -618);
+      ext.add(rMesh);
+      trackStrobe({ mat: rMat, phase: idx * 0.45 + 1.5, isFront: false });
+    });
+
+    // 7. Subtle Exterior Dock-Face Floodlight illuminating Toaster Rack & Front Facade
+    const extLight = new THREE.PointLight(0x88d8ff, 1.4, 780, 1.4);
+    extLight.position.set(0, 115, 865);
+    ext.add(extLight);
+
+    m.add(ext);
+    st._p62ExtUpgraded = ext;
+  }
+
+  /* =========================================================================
+     05. UPGRADE MINEABLE ASTEROIDS (ROCKY BUMP TEXTURE + MINERAL GLINT)
+     ========================================================================= */
+  function upgradeAsteroids(sys) {
+    const stdRock = new THREE.MeshStandardMaterial({
+      map: SHARED.astTex, bumpMap: SHARED.astTex, bumpScale: 6,
+      color: 0x9b8f82, roughness: 0.92, metalness: 0.12, flatShading: true
+    });
+    const richRock = new THREE.MeshStandardMaterial({
+      map: SHARED.astTex, bumpMap: SHARED.astTex, bumpScale: 7,
+      color: 0xc2b08e, roughness: 0.68, metalness: 0.48, flatShading: true
+    });
+    sys.entities.forEach(e => {
+      if (e.type !== 'ASTEROID' || !e.mesh || e._p62RockDone) return;
+      const topOre = e._p4Mining?.ores?.[0]?.ore?.id;
+      const isPrecious = topOre === 'gold' || topOre === 'silver';
+      if (e.mesh.material) e.mesh.material.dispose();
+      e.mesh.material = isPrecious ? richRock : stdRock;
+      e._p62RockDone = true;
+    });
+  }
+
+  /* =========================================================================
+     06. SYSTEM VISUAL MANAGER, PER-FRAME SHADER SYNC & QUALITY TOGGLE [F7]
+     ========================================================================= */
+  const vState = {
+    ultra: true,
+    lastSys: null,
+    sysTextures: [],
+    starMats: [],
+    atmos: [],
+    clouds: [],
+    strobes: [],
+    time: 0,
+    lastFrame: performance.now()
+  };
+
+  function clearSystemVisualTracking() {
+    vState.sysTextures.forEach(t => { try { t.dispose(); } catch (_) {} });
+    vState.sysTextures.length = 0;
+    vState.starMats.length = 0;
+    vState.atmos.length = 0;
+    vState.clouds.length = 0;
+    vState.strobes.length = 0;
+  }
+
+  function upgradeCurrentSystem(sys) {
+    if (!sys) return;
+    clearSystemVisualTracking();
+    vState.lastSys = sys;
+
+    upgradePrimaryStar(sys, m => vState.starMats.push(m), t => vState.sysTextures.push(t));
+    upgradePlanets(
+      sys,
+      t => vState.sysTextures.push(t),
+      a => vState.atmos.push(a),
+      c => vState.clouds.push(c)
+    );
+    upgradeCoriolisExterior(sys, s => vState.strobes.push(s));
+    upgradeAsteroids(sys);
+    applyQualityVisibility();
+  }
+
+  function applyQualityVisibility() {
+    const on = vState.ultra;
+    milkyWayMesh.visible = on && ship.fsdState !== 'WITCHSPACE';
+    vState.atmos.forEach(a => a.meshes.forEach(m => { m.visible = on; }));
+    vState.clouds.forEach(c => { c.visible = on; });
+    const st = E.getSystem()?.station;
+    if (st?._p62ExtUpgraded) st._p62ExtUpgraded.visible = on;
+  }
+
+  const _tmpDir = new THREE.Vector3();
+
+  function updateVisualsBeforeRender() {
+    const now = performance.now();
+    const dt = Math.min((now - vState.lastFrame) / 1000, 0.05);
+    vState.lastFrame = now;
+    vState.time += dt;
+
+    const sys = E.getSystem();
+    if (sys !== vState.lastSys) {
+      upgradeCurrentSystem(sys);
+    } else if (sys?.station && !sys.station._p62ExtUpgraded) {
+      // Catch station upgrade right after Patch 6.1 punches the mail-slot
+      upgradeCoriolisExterior(sys, s => vState.strobes.push(s));
+      applyQualityVisibility();
+    }
+
+    // Hide Milky Way backdrop cleanly during Hyperspace Witchspace
+    milkyWayMesh.visible = vState.ultra && ship.fsdState !== 'WITCHSPACE';
+    if (ship.fsdState === 'WITCHSPACE') return;
+
+    // 1. Animate Star Plasma & Volumetric Corona Shaders
+    for (let i = 0; i < vState.starMats.length; i++) {
+      vState.starMats[i].uniforms.uTime.value = vState.time;
+    }
+
+    // 2. Sync Sunlit Planet Atmosphere Glow Direction in Camera View Space
+    if (vState.ultra && vState.atmos.length) {
+      camera.updateMatrixWorld();
+      const viewMat = camera.matrixWorldInverse;
+      for (let i = 0; i < vState.atmos.length; i++) {
+        const a = vState.atmos[i];
+        // Direction from planet -> star at (0,0,0)
+        _tmpDir.set(-a.planet.pos.x, -a.planet.pos.y, -a.planet.pos.z).normalize();
+        _tmpDir.transformDirection(viewMat);
+        a.innerMat.uniforms.uStarDirView.value.copy(_tmpDir);
+        a.outerMat.uniforms.uStarDirView.value.copy(_tmpDir);
+      }
+    }
+
+    // 3. Gently drift planet cloud decks
+    if (vState.ultra) {
+      for (let i = 0; i < vState.clouds.length; i++) {
+        vState.clouds[i].rotation.y += 0.008 * dt;
+      }
+    }
+
+    // 4. Blink Coriolis Exterior Navigation Strobes
+    for (let i = 0; i < vState.strobes.length; i++) {
+      const s = vState.strobes[i];
+      const pulse = Math.pow(Math.sin(vState.time * 3.4 + s.phase) * 0.5 + 0.5, 4.0);
+      s.mat.opacity = 0.22 + pulse * 0.78;
+    }
+  }
+
+  // Wrap renderer.render for zero-lag synchronization with Floating Origin camera
+  const prevRender = renderer.render.bind(renderer);
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera) updateVisualsBeforeRender();
+    return prevRender(s, c);
+  };
+
+  /* =========================================================================
+     07. HUD TOGGLE BUTTON & F7 KEYBIND
+     ========================================================================= */
+  const sysHeader = document.getElementById('sys-header');
+  const fxBtn = document.createElement('button');
+  fxBtn.id = 'p62-fx-btn';
+  fxBtn.style.cssText =
+    'margin-top:6px;margin-left:6px;pointer-events:auto;display:inline-block;background:rgba(56,217,255,0.14);color:#38d9ff;border:1px solid #38d9ff;padding:3px 9px;font-family:Consolas,monospace;font-size:10px;letter-spacing:1.3px;cursor:pointer;text-shadow:0 0 6px #38d9ff;';
+  fxBtn.textContent = 'FX [F7]: ULTRA';
+  sysHeader?.appendChild(fxBtn);
+
+  function toggleVisuals() {
+    vState.ultra = !vState.ultra;
+    fxBtn.textContent = `FX [F7]: ${vState.ultra ? 'ULTRA' : 'SIMPLE'}`;
+    fxBtn.style.color = vState.ultra ? '#38d9ff' : '#ffaa44';
+    fxBtn.style.borderColor = vState.ultra ? '#38d9ff' : '#ff7100';
+    applyQualityVisibility();
+    audio.beep(vState.ultra ? 860 : 520, 0.06, 0.14);
+    E.pushInfo(`VISUAL SHADERS // ${vState.ultra ? 'ULTRA' : 'SIMPLE'}`, vState.ultra ? 'cyan' : '');
+  }
+
+  fxBtn.onclick = toggleVisuals;
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'F7' && !e.repeat) {
+      e.preventDefault();
+      toggleVisuals();
+    }
+  }, true);
+
+  // Immediately upgrade the starting system
+  upgradeCurrentSystem(E.getSystem());
+
+  window.ELITE_VISUAL_OVERHAUL = {
+    vState, toggleVisuals, upgradeCurrentSystem
+  };
+
+  E.pushInfo('VISUAL OVERHAUL ONLINE // CORIOLIS ARMOR, PLANET ATMOSPHERES & STAR SHADERS', 'cyan');
+})();
+</script>
   
 </body>
 </html>
