@@ -28338,6 +28338,2347 @@ window.ELITE_COCKPIT_V3 = { buildEnhancedLowPolyCanopy, WIRE, dockClock };
 E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE RADAR ONLINE', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     HOTFIX 15.2 (APPEND-ONLY): MASTER SINGLE-PASS HUD REPLACEMENT
+     - Eliminates ALL double-drawn HUD elements (replaces stacked hud.render
+       wrappers with 1 clean pass)
+     - Fixes top-left #sys-header colliding with [1] EXTERNAL - [4] INTERNAL
+     - Permanently hides legacy bottom flight hint strips (unless enabled)
+     - Fixes right-edge laptop clipping (0.68/h) & Supercruise Approach overlap
+     - Preserves every feature from Phases 2–15.1 (Weapons, Tracked/Untracked
+       reticles, Seeker Lock, SC Assist, Pad/Terrain Alignment, SRV Scanner)
+     Paste directly before </body> (as the very last script in your file).
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE HUD FIX 15.2] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P4  = window.ELITE_PHASE4 || null;
+  const P5  = window.ELITE_PHASE5 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const P10 = window.ELITE_PATCH_10 || null;
+  const QOL = window.ELITE_UI_QOL || null;
+  const SK  = window.ELITE_SIMPLE_KEYS || null;
+  const UI  = window.ELITE_TRUE_UI || null;
+  const PL  = window.ELITE_PLANETARY || null;
+  const V3  = window.ELITE_COCKPIT_V3 || null;
+  const SET = window.ELITE_SETTINGS || null;
+
+  const { ship, hud, gmap } = E;
+  const CONST = { C: 299792458, LS: 299792458, LOCAL_RADIUS: 50000, HORIZON_LOG_STEP: 20000 };
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp  = (a, b, t) => a + (b - a) * t;
+  const isDocked = () => (P61 ? P61.odock.status === 'DOCKED' : P3?.dock?.status === 'DOCKED');
+
+  function fmtDist(m) {
+    if (m < 1000) return `${Math.round(m)}m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(2)}km`;
+    if (m < 0.1 * CONST.LS) return `${(m / 1e6).toFixed(2)}Mm`;
+    return `${(m / CONST.LS).toFixed(1)}Ls`;
+  }
+  function fmtSpd(mps, sc) {
+    if (!sc) return `${Math.round(mps)}`;
+    if (mps < 1e5) return `${(mps / 1e3).toFixed(0)}k`;
+    if (mps < 0.1 * CONST.C) return `${(mps / 1e6).toFixed(1)}M`;
+    return `${(mps / CONST.C).toFixed(2)}c`;
+  }
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+
+  /* =========================================================================
+     1. FIX TOP-LEFT HEADER COLLISION & LEGACY BOTTOM HINT STRIPS
+     ========================================================================= */
+  // Tag every fixed bottom flight hint bar so CSS controls it cleanly
+  Array.from(document.body.children).forEach(el => {
+    if (el.tagName !== 'DIV' || el.id === 'p15-comms-box') return;
+    const txt = el.textContent || '';
+    const isLegacyHint =
+      el.id === 'qol-hint-bar' ||
+      (el.style?.position === 'fixed' && el.style?.bottom === '8px') ||
+      (el.style?.position === 'fixed' && (txt.includes('SPACE/CTRL: WEAPONS') || txt.includes('ARROWS: PITCH') || txt.includes('SIMPLE KEYS')));
+    if (isLegacyHint) el.classList.add('hf152-bottom-hint');
+  });
+
+  const fixCss = document.createElement('style');
+  fixCss.id = 'hf152-style';
+  fixCss.textContent = `
+    /* Keep bottom hint bars off unless explicitly toggled ON in Settings [F9] / [H] */
+    body:not(.p14-show-hints) .hf152-bottom-hint,
+    body:not(.p14-show-hints) #qol-hint-bar { display: none !important; }
+
+    /* Prevent #sys-header from EVER colliding with top-center [1] EXTERNAL bar */
+    #sys-header {
+      max-width: min(360px, calc(50vw - 210px)) !important;
+      overflow: hidden !important;
+    }
+    #sys-header .title, #sys-header .sub {
+      white-space: nowrap !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+    }
+    /* Keep top-center [1-4] bar crisp and centered */
+    #edui-dock-strip { z-index: 27 !important; }
+  `;
+  document.head.appendChild(fixCss);
+
+  // Track Phase 11 Security Scan state cleanly for HUD bar
+  const scanMirror = { active: false, prog: 0 };
+  const prevPush = E.pushInfo.bind(E);
+  E.pushInfo = function (msg, cls = '') {
+    if (typeof msg === 'string') {
+      if (msg.includes('SECURITY SCAN DETECTED')) { scanMirror.active = true; scanMirror.prog = 0; }
+      else if (msg.includes('SECURITY SCAN EVADED') || msg.includes('SECURITY SCAN BROKEN') || msg.includes('FINE ISSUED')) {
+        scanMirror.active = false; scanMirror.prog = 0;
+      }
+    }
+    return prevPush(msg, cls);
+  };
+
+  let holdingAlignC = false;
+  window.addEventListener('keydown', e => { if (e.code === 'KeyC') holdingAlignC = true; }, true);
+  window.addEventListener('keyup',   e => { if (e.code === 'KeyC') holdingAlignC = false; }, true);
+  window.addEventListener('blur',    () => { holdingAlignC = false; });
+
+  /* =========================================================================
+     2. FALLBACK WIREFRAME MODELS (REUSES V3 MODELS IF PRESENT)
+     ========================================================================= */
+  const WIRE = V3?.WIRE || (() => {
+    const ring = (r, s, pl = 'xz', o = 0) => {
+      const v = [], e = [];
+      for (let i = 0; i < s; i++) {
+        const a = (i / s) * Math.PI * 2, c = Math.cos(a) * r, sn = Math.sin(a) * r;
+        v.push(pl === 'xz' ? [c, o, sn] : (pl === 'xy' ? [c, sn, o] : [o, c, sn]));
+        e.push([i, (i + 1) % s]);
+      }
+      return { v, e };
+    };
+    const m = (...ps) => {
+      const v = [], e = [];
+      ps.forEach(p => { const o = v.length; p.v.forEach(x => v.push(x)); p.e.forEach(([a, b]) => e.push([a + o, b + o])); });
+      return { v, e };
+    };
+    const w = { v: [[0,0,-1],[-.95,-.05,.72],[.95,-.05,.72],[0,.32,.15],[-.42,.12,.84],[.42,.12,.84],[-.45,-.16,.82],[.45,-.16,.82]], e: [[0,1],[0,2],[0,3],[1,4],[2,5],[4,5],[3,4],[3,5],[0,6],[0,7],[1,6],[2,7],[6,7],[4,6],[5,7]] };
+    const pl = m(ring(.75,14,'xz',0), ring(.75,14,'xy',0), ring(.75,14,'yz',0));
+    const cor = { v: [[0,.95,0],[0,-.95,0],[.95,0,0],[-.95,0,0],[0,0,.95],[0,0,-.95],[-.34,-.14,.98],[.34,-.14,.98],[.34,.14,.98],[-.34,.14,.98]], e: [[0,2],[0,3],[0,4],[0,5],[1,2],[1,3],[1,4],[1,5],[2,4],[4,3],[3,5],[5,2],[6,7],[7,8],[8,9],[9,6]] };
+    return { sidewinder: w, eagle: w, viper3: w, cobra3: w, python: w, hauler: w, type6: w, aspx: w, srv: w, coriolis: cor, ocellus: pl, orbis: m(ring(.92,16,'xy',0), cor), outpost: cor, planet: pl, ringPlanet: m(pl, ring(1.18,18,'xz',0)) };
+  })();
+
+  const _tv = new THREE.Vector3();
+  const _rq = new THREE.Quaternion();
+  const _oq = new THREE.Quaternion();
+
+  function drawWire(ctx, model, cx, cy, scale, quat, color, lw = 1.15) {
+    const pts = model.v.map(([x, y, z]) => {
+      _tv.set(x, y, z).applyQuaternion(quat);
+      const p = 3.8 / (3.8 - _tv.z * 0.42);
+      return [cx + _tv.x * scale * p, cy - _tv.y * scale * p];
+    });
+    ctx.save();
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    for (let i = 0; i < model.e.length; i++) {
+      const [a, b] = model.e[i];
+      ctx.moveTo(pts[a][0], pts[a][1]);
+      ctx.lineTo(pts[b][0], pts[b][1]);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* =========================================================================
+     3. MASTER SINGLE-PASS HUD RENDERER (REPLACES ALL 12 STACKED WRAPPERS!)
+     ========================================================================= */
+  let holoTime = 0, lastFrame = performance.now();
+
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h, cx = W * 0.5, cy = H * 0.5;
+    ctx.clearRect(0, 0, W, H);
+
+    // Hide cleanly when inside maps, starport services, or planetary services
+    if (gmap?.isOpen || P6?.smap?.isOpen || isDocked() || PL?.surf?.servicesOpen) return;
+
+    const now = performance.now();
+    const dt = Math.min((now - lastFrame) / 1000, 0.05);
+    lastFrame = now;
+    holoTime += dt;
+
+    // 1. WITCHSPACE CONDUIT LABEL
+    if (s.fsdState === 'WITCHSPACE') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(56,217,255,0.85)';
+      ctx.font = 'bold 13px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`HYPERSPACE CONDUIT // ${s.jumpDest?.name || ''}`, cx, H - 56);
+      ctx.restore();
+      return;
+    }
+
+    // 2. PLANETARY GLIDE TRANSITION OVERLAY
+    if (PL?.surf?.gliding) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 16, 28, 0.86)';
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 2;
+      ctx.fillRect(cx - 210, cy - 50, 420, 64); ctx.strokeRect(cx - 210, cy - 50, 420, 64);
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 14px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`PLANETARY GLIDE // ${PL.surf.body?.name || ''}`, cx, cy - 22);
+      ctx.fillStyle = '#ffbb55'; ctx.font = '11px Consolas, monospace';
+      ctx.fillText(`ALTITUDE DROPPING: ${Math.round(PL.surf.glideTimer * 1800 + 600)} M`, cx, cy);
+      ctx.restore();
+      return;
+    }
+
+    const onSurface = !!PL?.surf?.active;
+    const inSRV = !!PL?.surf?.inSRV;
+    const dockObj = P61 ? P61.odock : P3?.dock;
+    const scAuto = P10?.scAuto || null;
+    // Safe responsive scale that guarantees zero left/right edge clipping on 1280px–1920px screens
+    const uiScale = clamp(W / 1340, 0.56, 1.08);
+
+    // 3. CANOPY RED DAMAGE VIGNETTE
+    if (P4?.combat?.underAttackTimer > 0) {
+      const a = clamp(P4.combat.underAttackTimer / 1.6, 0, 1) * 0.36;
+      ctx.save(); ctx.strokeStyle = `rgba(255, 35, 35, ${a})`; ctx.lineWidth = 14;
+      ctx.strokeRect(7, 7, W - 14, H - 14); ctx.restore();
+    }
+
+    // 4. TOP-CENTER STATUS BANNERS (ONE CLEAN STACKED SLOT — NEVER COLLIDE!)
+    ctx.save();
+    let bannerTxt = '', bannerCol = '#38d9ff';
+    if (dockObj?.autoMode && dockObj.autoMode !== 'OFF') {
+      bannerTxt = `${dockObj.autoMode === 'DOCK' ? 'AUTO-DOCK' : 'AUTO-LAUNCH'} // ${(dockObj.autoStage || '').replace('_', ' ')}  [9: CANCEL]`;
+    } else if (scAuto?.enabled && scAuto.stage !== 'IDLE') {
+      const etaTxt = scAuto.etaSec < 3600 ? `${Math.floor(scAuto.etaSec / 60)}:${String(Math.floor(scAuto.etaSec % 60)).padStart(2, '0')}` : '>1 HR';
+      if (scAuto.stage === 'NO_TARGET') bannerTxt = 'SC ASSIST // LOCK A LOCAL TARGET IN [1]';
+      else if (scAuto.stage === 'ARMED') bannerTxt = `SC ASSIST ARMED // ENGAGE SUPERCRUISE → ${scAuto.targetName}`;
+      else if (scAuto.stage === 'ALIGNING') bannerTxt = `SC ASSIST // ALIGNING TO ${scAuto.targetName}`;
+      else if (scAuto.stage === 'CRUISING') bannerTxt = `SC ASSIST // CRUISING ${fmtDist(scAuto.distM)} • ETA ${etaTxt}`;
+      else if (scAuto.stage === 'FINAL') { bannerCol = '#38ff7a'; bannerTxt = `SC ASSIST // FINAL APPROACH ${fmtDist(scAuto.distM)} • AUTO-DROP ARMED`; }
+    } else if (onSurface && PL?.surf) {
+      const sf = PL.surf;
+      const alt = inSRV ? 0 : Math.max(0, Math.round(sf.shipPos.y - sf.terrain.heightAt(sf.shipPos.x, sf.shipPos.z)));
+      if (sf.autoMode !== 'OFF') { bannerCol = '#38ff7a'; bannerTxt = `PLANETARY AUTO-${sf.autoMode} // ${sf.autoStage.replace('_', ' ')} [9: CANCEL]`; }
+      else if (inSRV) bannerTxt = `SRV BUGGY // ${sf.body.name} (${sf.profile.gravityG}G) • ${Math.round(Math.abs(sf.srvSpeed))} M/S • JETS ${Math.round(sf.srvJetFuel)}%`;
+      else bannerTxt = `${sf.body.name} (${sf.profile.gravityG}G) • ALT ${alt} M • ${sf.landed ? 'LANDED' : 'ORBIT AT 1450 M'}`;
+    } else if (s.supercruise && P6?.orbitState) {
+      ctx.fillStyle = P6.orbitState.enabled ? 'rgba(56,217,255,0.75)' : 'rgba(255,113,0,0.4)';
+      ctx.font = '10px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`ORBIT LINES: ${P6.orbitState.enabled ? 'ON' : 'OFF'} [=]`, cx, 46);
+    }
+
+    if (bannerTxt) {
+      ctx.fillStyle = 'rgba(6, 16, 26, 0.84)'; ctx.strokeStyle = bannerCol; ctx.lineWidth = 1.4;
+      ctx.fillRect(cx - 220, 44, 440, 28); ctx.strokeRect(cx - 220, 44, 440, 28);
+      ctx.fillStyle = bannerCol; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(bannerTxt, cx, 62);
+    }
+
+    // Security Scan Alert Bar
+    if (scanMirror.active) {
+      const cold = s.silentRunning || s.heat <= 22;
+      scanMirror.prog = clamp(scanMirror.prog + (cold ? -dt * 1.4 : dt / 5.2), 0, 1);
+      ctx.fillStyle = 'rgba(28, 6, 6, 0.86)'; ctx.strokeStyle = cold ? '#38d9ff' : '#ff3b3b'; ctx.lineWidth = 1.6;
+      ctx.fillRect(cx - 185, cy - 130, 370, 46); ctx.strokeRect(cx - 185, cy - 130, 370, 46);
+      ctx.fillStyle = cold ? '#38d9ff' : '#ff4444'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(cold ? 'EVADING SECURITY SCAN — STAY COLD' : 'SECURITY SCAN // [V] SILENT RUN OR [PgUp] HEAT SINK!', cx, cy - 112);
+      ctx.fillStyle = 'rgba(255,60,60,0.22)'; ctx.fillRect(cx - 165, cy - 100, 330, 8);
+      ctx.fillStyle = cold ? '#38d9ff' : '#ff3b3b'; ctx.fillRect(cx - 165, cy - 100, 330 * scanMirror.prog, 8);
+    }
+    ctx.restore();
+
+    // 5. OPEN WINDSHIELD ELEMENTS (G-Force Sway Applied)
+    ctx.save();
+    ctx.translate(-s.gOffset.x * 230, s.gOffset.y * 230);
+
+    // 5a. 3D World Target Bracket
+    if (!onSurface && target && !target.isStarSystem && target.pos) {
+      const rx = target.pos.x - s.pos.x, ry = target.pos.y - s.pos.y, rz = target.pos.z - s.pos.z;
+      const d = Math.hypot(rx, ry, rz);
+      const p = new THREE.Vector3(rx, ry, rz);
+      if (d > CONST.LOCAL_RADIUS) p.multiplyScalar((CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP) / d);
+      const v = p.project(cam);
+      if (v.z <= 1) {
+        const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H, sz = 20;
+        if (sx > -40 && sx < W + 40 && sy > -40 && sy < H + 40) {
+          ctx.strokeStyle = target._p4Pirate ? '#ff3b3b' : '#ff942e'; ctx.lineWidth = 1.5; ctx.beginPath();
+          ctx.moveTo(sx - sz, sy - sz + 7); ctx.lineTo(sx - sz, sy - sz); ctx.lineTo(sx - sz + 7, sy - sz);
+          ctx.moveTo(sx + sz - 7, sy - sz); ctx.lineTo(sx + sz, sy - sz); ctx.lineTo(sx + sz, sy - sz + 7);
+          ctx.moveTo(sx - sz, sy + sz - 7); ctx.lineTo(sx - sz, sy + sz); ctx.lineTo(sx - sz + 7, sy + sz);
+          ctx.moveTo(sx + sz - 7, sy + sz); ctx.lineTo(sx + sz, sy + sz); ctx.lineTo(sx + sz, sy + sz - 7);
+          ctx.stroke();
+          ctx.fillStyle = target._p4Pirate ? '#ff6666' : '#ffaa44';
+          ctx.font = '10.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(target.name, sx, sy - sz - 7);
+          ctx.fillText(fmtDist(d), sx, sy + sz + 14);
+        }
+      }
+    }
+
+    // 5b. Parked Ship 3D Marker when driving SRV
+    if (inSRV && PL?.surf) {
+      const sf = PL.surf;
+      const rel = new THREE.Vector3(sf.shipPos.x - sf.srvPos.x, sf.shipPos.y - (sf.srvPos.y + 1.45), sf.shipPos.z - sf.srvPos.z);
+      const sd = rel.length();
+      const sv = rel.clone().project(cam);
+      if (sv.z <= 1) {
+        const sx = (sv.x * 0.5 + 0.5) * W, sy = (-sv.y * 0.5 + 0.5) * H;
+        ctx.strokeStyle = '#38ff7a'; ctx.lineWidth = 1.5; ctx.strokeRect(sx - 14, sy - 14, 28, 28);
+        ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`YOUR SHIP (${Math.round(sd)}m)`, sx, sy - 19);
+        if (sd <= 38) ctx.fillText('[8] BOARD SHIP', sx, sy + 26);
+      }
+    }
+
+    // 5c. Locked Hyperspace Star Reticle
+    if (!onSurface && jumpSys && jumpSys.id !== sys.data.id) {
+      const dir = s.jumpDir(sys.data, jumpSys);
+      const v = dir.clone().multiplyScalar(200000).project(cam);
+      if (v.z <= 1) {
+        const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+        if (sx > -50 && sx < W + 50 && sy > -50 && sy < H + 50) {
+          ctx.save(); ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+          ctx.beginPath(); ctx.arc(sx, sy, 22, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(`◈ ${jumpSys.name}`, sx, sy - 27);
+          ctx.fillText(`${distLy(sys.data, jumpSys).toFixed(2)} LY`, sx, sy + 35);
+          ctx.restore();
+        }
+      }
+    }
+
+    // 5d. Off-Screen Target Directional Chevron
+    const chevTgt = !onSurface ? (target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, name: jumpSys.name, systemData: jumpSys } : null)) : null;
+    if (chevTgt) {
+      let wDir = null, dLbl = '';
+      if (chevTgt.isStarSystem) {
+        wDir = s.jumpDir(sys.data, chevTgt.systemData);
+        dLbl = `${distLy(sys.data, chevTgt.systemData).toFixed(1)} LY`;
+      } else if (chevTgt.pos) {
+        const rx = chevTgt.pos.x - s.pos.x, ry = chevTgt.pos.y - s.pos.y, rz = chevTgt.pos.z - s.pos.z;
+        const d = Math.max(1e-5, Math.hypot(rx, ry, rz));
+        wDir = new THREE.Vector3(rx / d, ry / d, rz / d);
+        dLbl = fmtDist(d);
+      }
+      if (wDir) {
+        const lDir = wDir.clone().applyQuaternion(s.quat.clone().invert());
+        if (-lDir.z < 0.90) {
+          const ang = Math.atan2(-lDir.y, lDir.x), rR = Math.min(188, H * 0.28);
+          const ax = cx + Math.cos(ang) * rR, ay = cy + Math.sin(ang) * rR;
+          const col = chevTgt._p4Pirate ? '#ff3b3b' : (chevTgt.isStarSystem ? '#38d9ff' : '#ffaa44');
+          ctx.save(); ctx.translate(ax, ay); ctx.rotate(ang);
+          ctx.fillStyle = col; ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-7, -7); ctx.lineTo(-3, 0); ctx.lineTo(-7, 7); ctx.closePath();
+          if (-lDir.z >= 0) ctx.fill(); else ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = col; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(dLbl, ax, ay + (-lDir.y > 0 ? 18 : -11));
+        }
+      }
+    }
+
+    // 5e. Clean Center Dot, Virtual Mouse Stick, FSD & Scoop Bars, Auto-Align Badge
+    ctx.fillStyle = inSRV ? '#38ff7a' : 'rgba(255, 175, 70, 0.92)';
+    ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+    if (!inSRV) {
+      const mx = (stick?.x || 0) * 52, my = (stick?.y || 0) * 52;
+      if (Math.hypot(mx, my) > 3) {
+        ctx.strokeStyle = 'rgba(255, 170, 68, 0.85)'; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + mx, cy + my); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx + mx, cy + my, 2.8, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    if (SK?.cfg?.enabled && !onSurface) {
+      if (holdingAlignC && target) {
+        ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`◈ AUTO-ALIGN // ${target.name}`, cx, cy - 34);
+      } else if (s.landingGear) {
+        ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('LANDING OVERRIDE: [A/D] SIDE STRAFE • [R/F] UP/DOWN', cx, cy + 125);
+      }
+    }
+    if (s.fsdState === 'CHARGING_SC' || s.fsdState === 'CHARGING_JUMP' || s.fsdState === 'ALIGN_WAIT') {
+      ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 105, cy + 52, 210, 8);
+      ctx.fillStyle = '#38d9ff'; ctx.fillRect(cx - 104, cy + 53, 208 * s.fsdCharge, 6);
+    }
+    if (s.scooping) {
+      const maxF = P5 ? P5.getActiveSpec().fuelCap : 2.0;
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`FUEL SCOOPING  ${(s.scoopRate * 1000).toFixed(0)} KG/S`, cx, cy - 66);
+      ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 100, cy - 58, 200, 9);
+      ctx.fillRect(cx - 99, cy - 57, 198 * clamp(s.fuel / maxF, 0, 1), 7);
+    }
+
+    // 5f. Deployed Weapons Reticles, Seeker Lock Diamond & Side Weapon Labels
+    if (!onSurface && !s.supercruise && P4?.combat && P4.combat.deployProgress > 0.35) {
+      const cbt = P4.combat;
+      const cfgs = P10?.getWeaponConfigs ? P10.getWeaponConfigs() : null;
+      const wpn = P10?.wpn || null;
+
+      if (cfgs && (!cfgs.primary.tracked || !cfgs.secondary.tracked)) {
+        ctx.strokeStyle = 'rgba(255, 215, 90, 0.72)'; ctx.lineWidth = 1.4; ctx.beginPath();
+        ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 5, cy); ctx.moveTo(cx + 5, cy); ctx.lineTo(cx + 12, cy);
+        ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy - 5); ctx.moveTo(cx, cy + 5); ctx.lineTo(cx, cy + 12);
+        ctx.stroke();
+      }
+      if (wpn?.priAimScreen) {
+        const p = wpn.priAimScreen;
+        ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 11, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#38d9ff'; ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+      }
+      if (wpn?.secAimScreen) {
+        const p = wpn.secAimScreen;
+        ctx.strokeStyle = '#38ff7a'; ctx.lineWidth = 1.5; ctx.beginPath();
+        ctx.moveTo(p.x, p.y - 10); ctx.lineTo(p.x + 10, p.y); ctx.lineTo(p.x, p.y + 10); ctx.lineTo(p.x - 10, p.y);
+        ctx.closePath(); ctx.stroke();
+      }
+      if (cfgs?.secondary?.isMissile && cfgs.secondary.tracked && wpn?.seekerLock > 0.02 && target?._p4Pirate) {
+        const rel = target.pos.sub(s.pos);
+        const v = new THREE.Vector3(rel.x, rel.y, rel.z).project(cam);
+        if (v.z <= 1) {
+          const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+          const lk = wpn.seekerLock >= 1, rad = lerp(42, 24, wpn.seekerLock);
+          ctx.strokeStyle = lk ? '#ff3b3b' : '#38d9ff'; ctx.lineWidth = lk ? 2.2 : 1.5;
+          ctx.beginPath(); ctx.moveTo(sx, sy - rad); ctx.lineTo(sx + rad, sy); ctx.lineTo(sx, sy + rad); ctx.lineTo(sx - rad, sy); ctx.closePath(); ctx.stroke();
+          ctx.fillStyle = lk ? '#ff3b3b' : '#38d9ff'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(lk ? '◈ SEEKER LOCKED [CTRL]' : `LOCKING ${Math.round(wpn.seekerLock * 100)}%`, sx, sy - rad - 6);
+        }
+      }
+
+      // Clean non-overlapping left/right weapon status tags
+      const wxOff = Math.min(220, W * 0.20);
+      ctx.font = 'bold 10px Consolas, monospace';
+      if (cbt.fireGroup === 0) {
+        ctx.textAlign = 'right'; ctx.fillStyle = '#ffaa44';
+        ctx.fillText(`[SPACE] ${cfgs ? cfgs.primary.name : '1F PULSE LASERS'}`, cx - wxOff, cy - 22);
+        ctx.fillStyle = cfgs?.primary?.tracked ? '#38d9ff' : '#ffdd55';
+        ctx.fillText(`${cfgs ? (cfgs.primary.tracked ? 'TRACKED' : 'FIXED +30%') : 'GIMBAL'} • WEP ${Math.round(s.cap.wep)}%`, cx - wxOff, cy - 9);
+
+        ctx.textAlign = 'left'; ctx.fillStyle = '#ffdd55';
+        ctx.fillText(`[CTRL] ${cfgs ? cfgs.secondary.name : '1G MULTICANNONS'}`, cx + wxOff, cy - 22);
+        ctx.fillStyle = cbt.mcReloadTimer > 0 ? '#ff2e2e' : (cfgs?.secondary?.tracked ? '#38ff7a' : '#ffaa44');
+        ctx.fillText(cbt.mcReloadTimer > 0 ? 'RELOADING...' : `${cfgs ? cfgs.secondary.mode : 'GIMBAL'} • ${cbt.mcClip}/${cbt.mcReserve}`, cx + wxOff, cy - 9);
+      } else {
+        ctx.textAlign = 'right'; ctx.fillStyle = '#38d9ff';
+        ctx.fillText('[SPACE] 1D MINING LASER (650M)', cx - wxOff, cy - 16);
+        ctx.textAlign = 'left'; ctx.fillStyle = cbt.cargoScoop ? '#38ff7a' : '#ffaa44';
+        ctx.fillText(cbt.cargoScoop ? 'CARGO SCOOP: OPEN [O]' : 'CARGO SCOOP: CLOSED [O]', cx + wxOff, cy - 16);
+      }
+      if (cbt.miningTargetInfo) {
+        const m = cbt.miningTargetInfo;
+        ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`${m.name} // ORE: ${m.remaining}% (${m.ores[0].ore.name} / ${m.ores[1].ore.name})`, cx, cy + 84);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. DIEGETIC BOTTOM DASHBOARD CONSOLE (SINGLE PASS — ZERO OVERLAP!)
+    // -----------------------------------------------------------------------
+    const baseY = H - 96 * uiScale;
+    ctx.save();
+    ctx.translate(cx, baseY);
+    ctx.scale(uiScale, uiScale);
+
+    const radX = 148, radY = 54;
+
+    // 6a. SUPERCRUISE APPROACH MINI-PANEL (tucked cleanly ABOVE left panel — never overlaps!)
+    if (!onSurface && s.supercruise && target && !target.isStarSystem && target.pos) {
+      const dist = s.pos.distTo(target.pos);
+      const spd = Math.max(1, s.vel.length());
+      const eta = dist / spd;
+      const safeD = dist < 1e6, safeS = spd < 1e6, canDrop = safeD && safeS;
+
+      const ax = -542, ay = -132;
+      ctx.fillStyle = 'rgba(8, 12, 18, 0.80)';
+      ctx.strokeStyle = canDrop ? '#38ff7a' : 'rgba(56, 217, 255, 0.58)';
+      ctx.lineWidth = 1.3;
+      ctx.fillRect(ax, ay, 216, 76); ctx.strokeRect(ax, ay, 216, 76);
+      ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillStyle = canDrop ? '#38ff7a' : '#38d9ff';
+      ctx.fillText(canDrop ? 'SAFE DISENGAGE [SHIFT+J]' : 'SUPERCRUISE APPROACH', ax + 8, ay + 14);
+
+      const dLog = clamp((Math.log10(Math.max(1e5, dist)) - 5) / 6.5, 0, 1);
+      ctx.fillStyle = 'rgba(255,170,68,0.85)'; ctx.font = '9.5px Consolas, monospace';
+      ctx.fillText(`DIST  ${fmtDist(dist)}`, ax + 8, ay + 28);
+      ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(ax + 8, ay + 32, 200, 5);
+      ctx.fillStyle = 'rgba(56,217,255,0.45)'; ctx.fillRect(ax + 8, ay + 32, 30, 5);
+      ctx.fillStyle = safeD ? '#38ff7a' : '#ffaa44'; ctx.fillRect(ax + 8 + dLog * 196, ay + 30, 4, 9);
+
+      const sLog = clamp((Math.log10(Math.max(3e4, spd)) - 4.47) / 5.7, 0, 1);
+      ctx.fillStyle = 'rgba(255,170,68,0.85)';
+      ctx.fillText(`SPEED ${fmtSpd(spd, true)}`, ax + 8, ay + 50);
+      ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(ax + 8, ay + 54, 200, 5);
+      ctx.fillStyle = 'rgba(56,217,255,0.45)'; ctx.fillRect(ax + 8, ay + 54, 48, 5);
+      ctx.fillStyle = safeS ? '#38ff7a' : '#ffaa44'; ctx.fillRect(ax + 8 + sLog * 196, ay + 52, 4, 9);
+
+      const etaTxt = eta < 3600 ? `${Math.floor(eta / 60)}:${String(Math.floor(eta % 60)).padStart(2, '0')}` : '>1 HR';
+      ctx.fillStyle = (eta < 5.5 && dist > 1.2e6) ? '#ff3b3b' : ((eta >= 5.5 && eta <= 8.5) ? '#38d9ff' : '#ffaa44');
+      ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'right';
+      ctx.fillText(`ETA ${etaTxt}`, ax + 208, ay + 71);
+    }
+
+    // 6b. CARGO SCOOP ALIGNMENT MINI-BOX (tucked cleanly ABOVE left panel when open in normal space!)
+    if (!onSurface && !s.supercruise && P4?.combat?.cargoScoop) {
+      const bx = -542, by = -124;
+      ctx.fillStyle = 'rgba(8, 18, 26, 0.84)'; ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.3;
+      ctx.fillRect(bx, by, 146, 68); ctx.strokeRect(bx, by, 146, 68);
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText('CARGO SCOOP [O]', bx + 7, by + 13);
+      const gx = bx + 73, gy = by + 42;
+      ctx.strokeStyle = 'rgba(56,217,255,0.4)'; ctx.strokeRect(gx - 26, gy - 16, 52, 32);
+      const pk = (target?._p4Pickup) ? target : (P4.pickups || []).reduce((b, c) => (!b || c.pos.distTo(s.pos) < b.pos.distTo(s.pos)) ? c : b, null);
+      if (pk) {
+        const rel = pk.pos.sub(s.pos), d = rel.length();
+        const loc = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(s.quat.clone().invert());
+        ctx.fillStyle = d < 120 ? '#38ff7a' : '#ffaa44';
+        ctx.fillRect(gx + clamp(loc.x / 60, -1, 1) * 24 - 3, gy - clamp(loc.y / 60, -1, 1) * 14 - 3, 6, 6);
+        ctx.fillStyle = '#38d9ff'; ctx.textAlign = 'right'; ctx.fillText(`${Math.round(d)}m`, bx + 139, by + 13);
+      }
+    }
+
+    // 6c. BLUE DOCKING BANNER OR SRV WAVE SCANNER ABOVE RADAR
+    if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.pad) {
+      const rem = V3?.dockClock?.remaining ?? 600;
+      const mm = Math.floor(rem / 60), ss = String(Math.floor(rem % 60)).padStart(2, '0');
+      ctx.fillStyle = 'rgba(20, 68, 132, 0.58)'; ctx.fillRect(-124, -108, 248, 30);
+      ctx.strokeStyle = '#5ac0ff'; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(-124, -108); ctx.lineTo(124, -108); ctx.moveTo(-124, -78); ctx.lineTo(124, -78); ctx.stroke();
+      ctx.fillStyle = '#dff4ff'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText('PROCEED TO LANDING PAD', 0, -94);
+      ctx.fillStyle = '#8ce0ff'; ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(`${dockObj.pad.label} - ${mm}:${ss}`, 0, -82);
+    } else if (inSRV && PL?.surf) {
+      const sf = PL.surf, ww = 256, wh = 26, wy = -104;
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.88)'; ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.3;
+      ctx.fillRect(-ww / 2, wy, ww, wh); ctx.strokeRect(-ww / 2, wy, ww, wh);
+      const fwdX = -Math.sin(sf.srvYaw), fwdZ = -Math.cos(sf.srvYaw);
+      const rgtX = Math.cos(sf.srvYaw),  rgtZ = -Math.sin(sf.srvYaw);
+      for (const p of sf.pois) {
+        if (p.done) continue;
+        const dx = p.x - sf.srvPos.x, dz = p.z - sf.srvPos.z, d = Math.hypot(dx, dz);
+        if (d > 1100) continue;
+        const fDot = (dx * fwdX + dz * fwdZ) / Math.max(1, d);
+        if (fDot < 0.15) continue;
+        const rDot = (dx * rgtX + dz * rgtZ) / Math.max(1, d);
+        const bh = clamp(1 - d / 1100, 0.15, 1) * (wh - 6);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(clamp(rDot, -1, 1) * (ww * 0.45) - 3, wy + wh - 3 - bh, 6, bh);
+      }
+      ctx.fillStyle = '#5ee3ff'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText('SRV WAVE SCANNER', 0, wy - 4);
+    }
+
+    // 6d. CENTER 3D ELLIPTICAL RADAR / PAD ALIGNMENT / TERRAIN FLATNESS
+    const padM  = P61?.odock?.padMetrics || null;
+    const landM = PL?.surf?.landingMetrics || null;
+
+    if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.inBay && padM) {
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.90)';
+      ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      const okCol = (padM.centered && padM.aligned && padM.gearOk) ? '#38ff7a' : '#38d9ff';
+      ctx.strokeStyle = okCol; ctx.lineWidth = 2.0;
+      ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(56,217,255,0.35)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-116, 0); ctx.lineTo(116, 0); ctx.moveTo(0, -44); ctx.lineTo(0, 44); ctx.stroke();
+      ctx.strokeStyle = padM.centered ? '#38ff7a' : '#ffaa44'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.ellipse(0, 0, 34, 17, 0, 0, Math.PI * 2); ctx.stroke();
+      const px = clamp(padM.dx / 120, -1, 1) * 108, py = -clamp(padM.dz / 120, -1, 1) * 42;
+      const altPx = clamp((padM.dy - 16) / 140, 0, 1) * 40;
+      ctx.strokeStyle = okCol; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - altPx); ctx.stroke();
+      ctx.fillStyle = okCol;
+      ctx.beginPath(); ctx.moveTo(px, py - altPx - 8); ctx.lineTo(px - 8, py - altPx + 6); ctx.lineTo(px + 8, py - altPx + 6); ctx.closePath(); ctx.fill();
+
+      let cue = 'DESCEND [F] TO TOUCHDOWN', cCol = '#38ff7a';
+      if (!padM.gearOk) { cue = 'DEPLOY LANDING GEAR [L]'; cCol = '#ff3b3b'; }
+      else if (padM.fwdDot < 0.25) { cue = 'TURN 180° TO FACE BLAST SHIELD'; cCol = '#ff3b3b'; }
+      else if (!padM.aligned) { cue = 'LEVEL SHIP WITH PAD'; cCol = '#ffaa44'; }
+      else if (Math.abs(padM.dx) >= 44) { cue = padM.dx > 0 ? 'STRAFE LEFT [A]' : 'STRAFE RIGHT [D]'; cCol = '#ffaa44'; }
+      else if (Math.abs(padM.dz) >= 50) { cue = padM.dz > 0 ? 'REVERSE [S]' : 'FORWARD [W]'; cCol = '#ffaa44'; }
+      else if (!padM.speedOk) { cue = 'REDUCE SPEED [X]'; cCol = '#ff3b3b'; }
+      ctx.fillStyle = cCol; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${cue} • ALT ${Math.max(0, Math.round(padM.dy - 16))}M`, 0, radY + 18);
+
+    } else if (onSurface && !inSRV && !PL.surf.landed && landM) {
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.90)';
+      ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      const col = (landM.flatOk && landM.gearOk) ? '#38ff7a' : '#ffaa44';
+      ctx.strokeStyle = col; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = landM.flatOk ? 'rgba(56,255,122,0.5)' : 'rgba(255,60,60,0.55)'; ctx.lineWidth = 1.2;
+      for (let r = -3; r <= 3; r++) { ctx.beginPath(); ctx.moveTo(-98, r * 11); ctx.lineTo(98, r * 11 + (1 - landM.norm.y) * 38); ctx.stroke(); }
+      const cue = !landM.gearOk ? 'DEPLOY GEAR [L]' : (!landM.flatOk ? 'FIND FLATTER GROUND OR [9] AUTO-LAND' : 'DESCEND [F] TO TOUCHDOWN');
+      ctx.fillStyle = !landM.gearOk ? '#ff3b3b' : '#38ff7a'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${landM.onPad ? 'SETTLEMENT PAD ALIGNED' : cue} • ALT ${Math.round(landM.alt)}M`, 0, radY + 18);
+
+    } else {
+      const rg = ctx.createRadialGradient(0, 0, 8, 0, 0, radX);
+      rg.addColorStop(0, inSRV ? 'rgba(56,217,255,0.20)' : 'rgba(255,108,0,0.24)');
+      rg.addColorStop(0.75, inSRV ? 'rgba(56,217,255,0.08)' : 'rgba(255,92,0,0.10)');
+      rg.addColorStop(1, 'rgba(0,0,0,0.02)');
+      ctx.fillStyle = rg; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      [0.34, 0.67, 1.0].forEach((sc, idx) => {
+        ctx.strokeStyle = inSRV ? (idx === 2 ? 'rgba(56,217,255,0.85)' : 'rgba(56,217,255,0.35)') : (idx === 2 ? 'rgba(255,130,20,0.85)' : 'rgba(255,113,0,0.40)');
+        ctx.lineWidth = idx === 2 ? 2.0 : 1.0;
+        ctx.beginPath(); ctx.ellipse(0, 0, radX * sc, radY * sc, 0, 0, Math.PI * 2); ctx.stroke();
+      });
+      ctx.strokeStyle = inSRV ? 'rgba(56,255,122,0.5)' : 'rgba(255,155,50,0.55)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-radX * 0.42, -radY * 0.90); ctx.moveTo(0, 0); ctx.lineTo(radX * 0.42, -radY * 0.90); ctx.stroke();
+      ctx.fillStyle = '#ffdd55';
+      ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(-4.5, 3); ctx.lineTo(4.5, 3); ctx.closePath(); ctx.fill();
+
+      if (onSurface && PL?.surf) {
+        const sf = PL.surf, ox = inSRV ? sf.srvPos.x : sf.shipPos.x, oz = inSRV ? sf.srvPos.z : sf.shipPos.z;
+        const yaw = inSRV ? sf.srvYaw : new THREE.Euler().setFromQuaternion(sf.shipQuat, 'YXZ').y;
+        const cyw = Math.cos(-yaw), syw = Math.sin(-yaw), sRange = inSRV ? 650 : 1200;
+        const dot = (wx, wz, col, sz = 3.5) => {
+          const dx = wx - ox, dz = wz - oz;
+          if (Math.hypot(dx, dz) > sRange) return;
+          const lx = dx * cyw - dz * syw, lz = dx * syw + dz * cyw;
+          ctx.fillStyle = col; ctx.fillRect((lx / sRange) * radX - sz, (lz / sRange) * radY - sz, sz * 2, sz * 2);
+        };
+        if (sf.profile?.isInhabited) dot(0, 0, '#38d9ff', 5.5);
+        if (inSRV) dot(sf.shipPos.x, sf.shipPos.z, '#38ff7a', 5.0);
+        for (const p of sf.pois) if (!p.done) dot(p.x, p.z, p.color, 3.8);
+        for (const sh of sf.srvShards) dot(sh.pos.x, sh.pos.z, '#ffffff', 2.2);
+      } else {
+        const invQ = s.quat.clone().invert(), rRange = hud.range || 6000;
+        for (const e of sys.entities) {
+          if (!e.radarVisible || !e.pos) continue;
+          const rx = e.pos.x - s.pos.x, ry = e.pos.y - s.pos.y, rz = e.pos.z - s.pos.z;
+          if (Math.hypot(rx, ry, rz) > rRange) continue;
+          const loc = new THREE.Vector3(rx, ry, rz).applyQuaternion(invQ);
+          const px = (loc.x / rRange) * radX, py = (loc.z / rRange) * radY;
+          const by = py - clamp((loc.y / rRange) * 74, -52, 52);
+          const isLk = target && !target.isStarSystem && target.id === e.id;
+          ctx.strokeStyle = e.radarColor || '#ffaa33'; ctx.fillStyle = e.radarColor || '#ffaa33'; ctx.lineWidth = isLk ? 1.8 : 1.1;
+          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, by); ctx.stroke();
+          ctx.fillRect(px - 2, py - 1, 4, 2);
+          const bSz = e.type === 'STATION' ? 5 : 3.5; ctx.fillRect(px - bSz, by - bSz, bSz * 2, bSz * 2);
+          if (isLk) { ctx.strokeStyle = '#ffffff'; ctx.strokeRect(px - bSz - 3, by - bSz - 3, (bSz + 3) * 2, (bSz + 3) * 2); }
+        }
+      }
+      ctx.fillStyle = 'rgba(255,155,65,0.68)'; ctx.font = '9.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(onSurface ? (inSRV ? 'SURFACE SENSORS: 650M' : 'SURFACE SENSORS: 1.2KM') : `SENSORS: ${((hud.range || 6000) / 1000).toFixed(1)} KM`, 0, radY + 15);
+    }
+
+    // 6e. HUGGING HEAT ARC + LIVE THERMAL WAVEFORM (LEFT) & SPEED / JET ARC (RIGHT)
+    const arcRx = radX + 18, arcRy = radY + 13;
+    ctx.strokeStyle = 'rgba(255,113,0,0.30)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.66, Math.PI * 1.24); ctx.stroke();
+    ctx.strokeStyle = s.heat > 80 ? '#ff2e2e' : (s.silentRunning ? '#38d9ff' : '#ff7b00'); ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 1.24 - clamp(s.heat / 100, 0, 1) * Math.PI * 0.58, Math.PI * 1.24); ctx.stroke();
+
+    const sigAmp = s.silentRunning ? 0.7 : clamp((s.heat - 18) / 70, 0.15, 1.3) * (s.boostTimer > 0 ? 1.6 : 1.0);
+    ctx.strokeStyle = s.silentRunning ? '#38d9ff' : (s.heat > 80 ? '#ff3b3b' : '#ff8c28'); ctx.lineWidth = 1.25; ctx.beginPath();
+    for (let i = 0; i <= 14; i++) {
+      const wx = -radX - 18 + i * 2.1, wy = -radY - 15 + Math.sin(holoTime * 14 + i * 1.9) * Math.sin((i / 14) * Math.PI) * 5.2 * sigAmp;
+      if (i === 0) ctx.moveTo(wx, wy); else ctx.lineTo(wx, wy);
+    }
+    ctx.stroke();
+    ctx.fillStyle = s.heat > 80 ? '#ff2e2e' : '#ffaa44'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+    ctx.fillText(`${Math.round(s.heat)}%`, -radX + 16, -radY - 11);
+
+    ctx.strokeStyle = 'rgba(255,113,0,0.30)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.24, Math.PI * 0.34); ctx.stroke();
+    if (inSRV) {
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.34 - clamp((PL.surf.srvJetFuel || 0) / 100, 0, 1) * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+      ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(`${Math.round(Math.abs(PL.surf.srvSpeed || 0))}m/s`, radX - 24, -radY - 11);
+    } else {
+      ctx.strokeStyle = s.inBlueZone ? '#38d9ff' : 'rgba(56,217,255,0.55)'; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.03, Math.PI * 0.13); ctx.stroke();
+      const spd = s.vel.length();
+      ctx.strokeStyle = s.boostTimer > 0 ? '#38d9ff' : '#ff8c1a'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx - 6, arcRy - 4, 0, Math.PI * 0.34 - clamp(spd / Math.max(1, s.currentMaxSpeed), 0, 1) * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+      const thrAng = Math.PI * 0.34 - clamp(Math.max(0, s.throttle), 0, 1) * Math.PI * 0.58;
+      ctx.fillStyle = '#ffdd66'; ctx.beginPath(); ctx.arc(Math.cos(thrAng) * (arcRx + 7), Math.sin(thrAng) * (arcRy + 6), 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(fmtSpd(spd, s.supercruise), radX - 24, -radY - 11);
+    }
+
+    // 6f. SPHERICAL NAV COMPASS
+    const compX = -182, compY = -43, compR = 19, invShipQ = s.quat.clone().invert();
+    ctx.strokeStyle = 'rgba(255,130,30,0.85)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(compX, compY, compR, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,113,0,0.35)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(compX - compR, compY); ctx.lineTo(compX + compR, compY); ctx.moveTo(compX, compY - compR); ctx.lineTo(compX, compY + compR); ctx.stroke();
+    let compDir = null;
+    if (inSRV && PL?.surf) {
+      compDir = new THREE.Vector3(PL.surf.shipPos.x - PL.surf.srvPos.x, PL.surf.shipPos.y - PL.surf.srvPos.y, PL.surf.shipPos.z - PL.surf.srvPos.z).normalize().applyQuaternion(invShipQ);
+    } else {
+      const nt = target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, systemData: jumpSys } : null);
+      if (nt) compDir = nt.isStarSystem ? s.jumpDir(sys.data, nt.systemData).clone().applyQuaternion(invShipQ) : new THREE.Vector3(nt.pos.x - s.pos.x, nt.pos.y - s.pos.y, nt.pos.z - s.pos.z).normalize().applyQuaternion(invShipQ);
+    }
+    if (compDir) {
+      ctx.fillStyle = inSRV ? '#38ff7a' : '#38d9ff'; ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(compX + clamp(compDir.x, -1, 1) * (compR - 3), compY + clamp(-compDir.y, -1, 1) * (compR - 3), 3.6, 0, Math.PI * 2);
+      if (compDir.z < 0) ctx.fill(); else ctx.stroke();
+    }
+
+    // 6g. LEFT 3D WIREFRAME TARGET HOLOGRAM (REAL 3D ORIENTATION!)
+    const thX = -270, thY = 4;
+    ctx.strokeStyle = 'rgba(255,113,0,0.26)'; ctx.lineWidth = 1.1;
+    ctx.beginPath(); ctx.ellipse(thX, thY + 32, 46, 12, 0, 0, Math.PI * 2); ctx.stroke();
+    if (onSurface && PL?.surf) {
+      _rq.setFromEuler(new THREE.Euler(0.42, holoTime * 0.55, 0, 'YXZ'));
+      drawWire(ctx, inSRV ? (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder) : WIRE.planet, thX, thY, 32, _rq, inSRV ? '#38ff7a' : '#38d9ff', 1.15);
+    } else if (target && !target.isStarSystem) {
+      let wire = WIRE.eagle;
+      if (target.type === 'STATION') {
+        const pt = target.portType || sys.data?.portType || 'CORIOLIS';
+        wire = pt === 'OCELLUS' ? WIRE.ocellus : (pt === 'ORBIS' ? WIRE.orbis : (pt === 'OUTPOST' ? WIRE.outpost : WIRE.coriolis));
+      } else if (target.type === 'PLANET' || target.type === 'MOON' || target.type === 'STAR') {
+        wire = (target.mesh?.children?.length > 1) ? WIRE.ringPlanet : WIRE.planet;
+      }
+      if (target.mesh?.quaternion && (target.type === 'STATION' || target.type === 'SHIP')) {
+        _rq.copy(invShipQ).multiply(target.mesh.quaternion).normalize();
+      } else {
+        _rq.setFromEuler(new THREE.Euler(0.38, holoTime * 0.55, 0, 'YXZ'));
+      }
+      drawWire(ctx, wire, thX, thY, 33, _rq, target._p4Pirate ? '#ff4433' : '#ff8c28', 1.15);
+    } else if (target?.isStarSystem) {
+      _rq.setFromEuler(new THREE.Euler(0.35, holoTime * 0.65, 0, 'YXZ'));
+      drawWire(ctx, WIRE.planet, thX, thY, 27, _rq, '#38d9ff', 1.15);
+    }
+
+    // 6h. FAR BOTTOM-LEFT ANGLED TARGET READOUT (SAFE MARGIN AT -545)
+    ctx.save();
+    ctx.translate(-545, -26); ctx.rotate(-0.068); ctx.textAlign = 'left';
+    if (onSurface && PL?.surf) {
+      const sf = PL.surf, title = inSRV ? 'PARKED VESSEL' : (sf.profile?.isInhabited ? sf.profile.settlementName : sf.profile.biome.name);
+      const val = inSRV ? `${Math.round(Math.hypot(sf.shipPos.x - sf.srvPos.x, sf.shipPos.z - sf.srvPos.z))}m` : `${sf.profile.gravityG}G`;
+      ctx.fillStyle = 'rgba(56,217,255,0.18)'; ctx.fillRect(0, 0, 214, 19);
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(214, 19); ctx.stroke();
+      ctx.fillStyle = '#8ce8ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.fillText(title.slice(0, 17), 6, 13);
+      ctx.textAlign = 'right'; ctx.fillText(val, 210, 13);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#ffbb55'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText(sf.body?.name || 'SURFACE', 6, 36);
+      ctx.fillStyle = '#38ff7a'; ctx.font = '10px Consolas, monospace'; ctx.fillText(inSRV ? '[8] BOARD • [9] RECALL' : '[8] SRV • [9] AUTO-LAND', 6, 54);
+    } else if (!target) {
+      ctx.fillStyle = 'rgba(255,113,0,0.16)'; ctx.fillRect(0, 0, 210, 18);
+      ctx.strokeStyle = '#ff7100'; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(0, 18); ctx.lineTo(210, 18); ctx.stroke();
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText('NO TARGET LOCKED', 6, 13);
+      ctx.font = '10px Consolas, monospace'; ctx.fillStyle = 'rgba(255,145,55,0.75)'; ctx.fillText('[T] LOCK AHEAD • [1] NAV', 6, 34);
+    } else {
+      const isStar = !!target.isStarSystem, isPir = !!target._p4Pirate;
+      const distStr = isStar ? `${distLy(sys.data, target.systemData).toFixed(1)} LY` : fmtDist(Math.hypot(target.pos.x - s.pos.x, target.pos.y - s.pos.y, target.pos.z - s.pos.z));
+      const hdr = isStar ? `CLASS ${target.systemData.starClass} STAR` : (target.portType ? `${target.portType} STARPORT` : target.type);
+      ctx.fillStyle = isPir ? 'rgba(255,40,40,0.28)' : 'rgba(255,113,0,0.22)'; ctx.fillRect(0, 0, 214, 19);
+      ctx.strokeStyle = isPir ? '#ff3b3b' : '#ff7b00'; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(214, 19); ctx.stroke();
+      ctx.fillStyle = isPir ? '#ff6666' : '#ffbb55'; ctx.font = 'bold 11px Consolas, monospace'; ctx.fillText(hdr.slice(0, 17), 6, 13);
+      ctx.textAlign = 'right'; ctx.fillText(distStr, 210, 13);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#ff9c3b'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText(target.name.slice(0, 22), 6, 35);
+      if (isPir) {
+        const p = target._p4Pirate;
+        ctx.fillStyle = 'rgba(56,217,255,0.22)'; ctx.fillRect(6, 42, 202, 5);
+        ctx.fillStyle = '#38d9ff'; ctx.fillRect(6, 42, 202 * clamp(p.shields / p.maxShields, 0, 1), 5);
+        ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(6, 50, 202, 5);
+        ctx.fillStyle = '#ff7100'; ctx.fillRect(6, 50, 202 * clamp(p.hull / p.maxHull, 0, 1), 5);
+        ctx.fillStyle = '#ff4444'; ctx.font = 'bold 10px Consolas, monospace'; ctx.fillText(`WANTED // ${p.bounty.toLocaleString()} CR`, 6, 68);
+        const sk = UI?.state?.selectedSubKey;
+        if (target._eduiSub && sk) {
+          const hp = Math.round(target._eduiSub[sk]);
+          ctx.fillStyle = hp <= 0 ? '#ff3b3b' : '#38d9ff';
+          ctx.fillText(`SUB: ${sk.toUpperCase()} ${hp <= 0 ? 'OFFLINE' : hp + '%'}`, 6, 82);
+        }
+      } else {
+        ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, 54); ctx.lineTo(214, 54); ctx.stroke();
+        const fac = isStar ? (target.systemData.allegiance || target.systemData.economy || 'SYSTEM').toUpperCase() : (sys.data.allegiance || sys.data.economy || 'INDEPENDENT').toUpperCase();
+        ctx.fillStyle = 'rgba(255,165,75,0.88)'; ctx.font = '10.5px Consolas, monospace';
+        ctx.fillText(`◈ ${sys.name}`, 6, 69); ctx.fillText(fac.slice(0, 25), 6, 84);
+      }
+    }
+    ctx.restore();
+
+    // 6i. RIGHT 3D OWN-SHIP (OR SRV) WIREFRAME + 3 CYAN SHIELD RINGS + HULL ARC
+    const shX = 272, shY = -2;
+    for (let i = 0; i < 3; i++) {
+      const on = inSRV ? true : (s.shieldsOnline && s.shields > i * 33);
+      ctx.strokeStyle = on ? (inSRV ? '#38ff7a' : (i === 2 ? '#55d8ff' : '#2aa8ff')) : 'rgba(56,217,255,0.14)';
+      ctx.lineWidth = on ? 2.1 : 1.1;
+      ctx.beginPath(); ctx.ellipse(shX, shY, 44 + i * 11, 22 + i * 6.5, 0.08, 0, Math.PI * 2); ctx.stroke();
+    }
+    _oq.setFromEuler(new THREE.Euler(0.46, -0.58 + Math.sin(holoTime * 0.42) * 0.12, 0, 'YXZ'));
+    drawWire(ctx, inSRV ? WIRE.srv : (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder), shX, shY + 2, 33, _oq, inSRV ? '#38ff7a' : '#ff8c28', 1.25);
+    ctx.strokeStyle = 'rgba(255,113,0,0.28)'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(shX, shY, 72, 45, 0.08, Math.PI * 0.18, Math.PI * 0.78); ctx.stroke();
+    ctx.strokeStyle = s.hull < 30 ? '#ff2e2e' : '#ff8414'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(shX, shY, 72, 45, 0.08, Math.PI * 0.78 - clamp(s.hull / 100, 0, 1) * Math.PI * 0.60, Math.PI * 0.78); ctx.stroke();
+    ctx.fillStyle = s.hull < 30 ? '#ff3b3b' : '#ffaa44'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'right';
+    ctx.fillText(`${Math.round(s.hull)}%`, shX - 24, shY + 53);
+
+    // 6j. SEGMENTED POWER DISTRIBUTOR (SYS / ENG / WEP + RST)
+    ctx.save();
+    ctx.translate(378, -28); ctx.rotate(0.062);
+    [{ k: 'sys', l: 'SYS' }, { k: 'eng', l: 'ENG' }, { k: 'wep', l: 'WEP' }].forEach((c, idx) => {
+      const bx = idx * 31, segs = 12, filled = Math.round((s.cap[c.k] / 100) * segs);
+      for (let i = 0; i < segs; i++) {
+        ctx.fillStyle = i < filled ? '#ff8a18' : 'rgba(255,113,0,0.16)';
+        ctx.fillRect(bx, 44 - i * 4.2, 19, 2.7);
+      }
+      const pv = s.pips[c.k];
+      for (let p = 0; p < 4; p++) {
+        ctx.fillStyle = pv >= p + 1 ? '#ffcc55' : (pv >= p + 0.5 ? '#ff8811' : 'rgba(255,113,0,0.22)');
+        ctx.fillRect(bx + p * 5.0, 52, 3.8, 4);
+      }
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(c.l, bx + 9.5, 68);
+    });
+    ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.strokeRect(29, 72, 24, 12);
+    ctx.fillStyle = 'rgba(255,170,68,0.85)'; ctx.font = '8.5px Consolas, monospace'; ctx.textAlign = 'center';
+    ctx.fillText('RST', 41, 81);
+    ctx.restore();
+
+    // 6k. FAR BOTTOM-RIGHT FUEL + BURN RATE + INDICATOR LAMPS (SAFE MARGIN AT +482)
+    ctx.save();
+    ctx.translate(482, -20); ctx.rotate(0.08);
+    const maxF = P5 ? P5.getActiveSpec().fuelCap : 2.0;
+    const fPct = clamp(s.fuel / maxF, 0, 1);
+    const burn = (inSRV ? 0.14 : (s.supercruise ? 0.68 : 0.28 + Math.abs(s.throttle) * 0.22)).toFixed(2);
+    ctx.fillStyle = fPct < 0.22 ? '#ff3b3b' : '#ffaa44'; ctx.font = 'bold 10.5px Consolas, monospace';
+    ctx.textAlign = 'left'; ctx.fillText('FUEL', 0, 0);
+    ctx.textAlign = 'right'; ctx.fillText(`${burn}/h`, 108, 0);
+    ctx.fillStyle = '#ff9922'; ctx.fillRect(0, 5, 108, 2.2);
+    const fSegs = 12, fFill = Math.round(fPct * fSegs);
+    for (let i = 0; i < fSegs; i++) {
+      ctx.fillStyle = i < fFill ? (fPct < 0.22 ? '#ff3b3b' : (s.scooping ? '#38d9ff' : '#ff8414')) : 'rgba(255,113,0,0.18)';
+      ctx.fillRect(i * 9.0, 10, 7.2, 5.5);
+    }
+    const lamps = inSRV
+      ? [{ l: 'SRV LIGHTS', on: !!PL.surf.srvLights, c: '#38ff7a' }, { l: 'CARGO SCOOP', on: !!PL.surf.srvScoop, c: '#4cc3ff' }, { l: 'JUMP JETS', on: (PL.surf.srvJetFuel || 0) > 15, c: '#4cc3ff' }]
+      : [{ l: 'MASS LOCKED', on: s.massLocked, c: '#4cc3ff' }, { l: 'LANDING GEAR', on: s.landingGear, c: '#4cc3ff' }, { l: 'CARGO SCOOP', on: !!(P4?.combat?.cargoScoop), c: '#4cc3ff' }];
+    if (!inSRV && s.silentRunning) lamps.push({ l: 'SILENT RUN', on: true, c: '#ff2e2e' });
+    lamps.forEach((b, i) => {
+      const ly = 24 + i * 14;
+      ctx.fillStyle = b.on ? b.c : 'rgba(255,113,0,0.16)'; ctx.fillRect(0, ly, 9, 9);
+      ctx.strokeStyle = b.on ? b.c : 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.strokeRect(0, ly, 9, 9);
+      ctx.fillStyle = b.on ? b.c : 'rgba(255,150,60,0.62)'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(b.l, 14, ly + 8);
+    });
+    ctx.restore();
+
+    ctx.restore(); // End bottom console transform
+    ctx.restore(); // End G-force sway
+  };
+
+  E.pushInfo('MASTER HUD FIX 15.2 ACTIVE // ZERO DOUBLE-DRAW & CLEAN MARGINS', 'cyan');
+})();
+</script>
+  <!-- =========================================================================
+     PHASE 16 (APPEND-ONLY PATCH): SRV FREE-LOOK, FREE MOVEMENT & EXTENDED
+     PLANETARY TERRAIN STREAMING (2.4 KM HORIZON)
+     - Full SRV Free-Look & Turret Aiming:
+         * [I / K] Look & Aim Up / Down (-58° to +78°)
+         * [Q / E] or [RMB + DRAG] Look & Aim Left / Right (360° turret)
+         * [C] or [Middle-Click] Smoothly recenter view forward
+         * Plasma Turret [CTRL / L-Click] fires accurately along look vector
+           and visibly swivels the 3D roof turret in 3rd-person [F11]
+     - Free Vertical & Hover Movement in Buggy:
+         * [R / F] Smooth vertical hover thrusters (ascend cliffs / descend)
+         * [SPACE] High-power jump-jets + aerial glide steering with [I / K]
+     - Extended Multi-LOD Planetary Terrain Streaming:
+         * Expands SRV terrain from 5x5 (800 m) to 15x15 (2,400 m x 2,400 m
+           = 1.2 km in every direction) using 3 seamless LOD rings (24/12/8/6
+           segments) built incrementally at 8 chunks/frame (zero lag)
+         * Adjusts planetary horizon fog so distant craters, mountains,
+           settlements, and POIs are clearly visible
+     Requires ELITE_PHASE2 and ELITE_PLANETARY (Phase 12).
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E  = window.ELITE_PHASE2;
+  const PL = window.ELITE_PLANETARY;
+  if (!E || !PL || typeof THREE === 'undefined') {
+    console.warn('[ELITE SRV FREE-LOOK & TERRAIN] Requires ELITE_PHASE2 and ELITE_PLANETARY (Phase 12).');
+    return;
+  }
+
+  const P6  = window.ELITE_PHASE6 || null;
+  const SET = window.ELITE_SETTINGS || null;
+  const { scene, camera, renderer, ship, hud, gmap, audio } = E;
+  const { surf } = PL;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp  = (a, b, t) => a + (b - a) * t;
+  const overlay = document.getElementById('overlay');
+
+  const isPaused = () => !!(overlay && !overlay.classList.contains('hidden'));
+  const isTyping = () => {
+    const el = document.activeElement;
+    if (!el) return false;
+    return el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['range', 'checkbox', 'button'].includes(el.type));
+  };
+  const isSrvControlActive = () => !!(
+    surf.active && surf.inSRV && !isPaused() && !gmap?.isOpen && !P6?.smap?.isOpen && !surf.servicesOpen
+  );
+  const isThirdPerson = () => !!Array.from(document.querySelectorAll('button')).find(
+    b => b.textContent && b.textContent.includes('CAM [F11]: 3RD')
+  );
+
+  /* =========================================================================
+     1. SRV FREE-LOOK & FREE-MOVEMENT STATE
+     ========================================================================= */
+  const srvLook = {
+    yaw: 0,           // Radians (full 360° turret/head rotation)
+    pitch: 0,         // Radians (-1.02 rad / -58° down to +1.36 rad / +78° up)
+    recenter: false,
+    rmbDrag: false,
+    hoverMode: false, // Toggle with [X] in SRV for effortless canyon/hill hovering
+    lastX: 0,
+    lastY: 0,
+    keys: { i: false, k: false, q: false, e: false, r: false, f: false, w: false, s: false, space: false }
+  };
+
+  function resetSrvLook(instant = false) {
+    if (instant) {
+      srvLook.yaw = 0;
+      srvLook.pitch = 0;
+      srvLook.recenter = false;
+    } else {
+      srvLook.recenter = true;
+    }
+  }
+
+  function clearSrvLookKeys() {
+    for (const k in srvLook.keys) srvLook.keys[k] = false;
+    srvLook.rmbDrag = false;
+  }
+
+  const _headQ     = new THREE.Quaternion();
+  const _invHeadQ  = new THREE.Quaternion();
+  const _worldLookQ = new THREE.Quaternion();
+  const _euler     = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  function computeWorldLookQuat(outQ) {
+    _euler.set(srvLook.pitch, srvLook.yaw, 0, 'YXZ');
+    _headQ.setFromEuler(_euler);
+    return outQ.copy(surf.srvQuat).multiply(_headQ).normalize();
+  }
+
+  /* =========================================================================
+     2. EXTENDED MULTI-LOD PLANETARY TERRAIN STREAMER (UP TO 15x15 = 2.4 KM!)
+     ========================================================================= */
+  const CHUNK_SIZE = 160;
+  const INNER_RAD  = 2; // Matches Phase 12's inner 5x5 (24x24 segs)
+
+  const extGroup = new THREE.Group();
+  extGroup.name = 'p16-ext-terrain';
+  surf.root.add(extGroup);
+
+  const extChunks = new Map(); // key -> { mesh, segs, cx, cz }
+  let buildQueue = [];
+  let lastCenterKey = '';
+  let lastSeedStr = '';
+  let lastModeRadius = 0;
+
+  function disposeAllExtChunks() {
+    extChunks.forEach(entry => {
+      extGroup.remove(entry.mesh);
+      entry.mesh.geometry.dispose();
+      entry.mesh.material.dispose();
+    });
+    extChunks.clear();
+    buildQueue.length = 0;
+    lastCenterKey = '';
+  }
+
+  function getLodSegs(chebDist) {
+    // All divisors of Phase 12's 24 segments so chunk borders line up cleanly!
+    if (chebDist <= 3) return 12;
+    if (chebDist <= 5) return 8;
+    return 6;
+  }
+
+  function buildExtChunk(cx, cz, segs) {
+    const geo = new THREE.PlaneGeometry(CHUNK_SIZE, CHUNK_SIZE, segs, segs);
+    geo.rotateX(-Math.PI * 0.5);
+    const pos = geo.attributes.position;
+    const colors = new Float32Array(pos.count * 3);
+    const ox = cx * CHUNK_SIZE, oz = cz * CHUNK_SIZE;
+    const { heightAt, normalAt } = surf.terrain;
+    const colorFn = surf.profile.biome.colorFn;
+
+    for (let i = 0; i < pos.count; i++) {
+      const wx = ox + pos.getX(i);
+      const wz = oz + pos.getZ(i);
+      const h = heightAt(wx, wz);
+      // Slight -0.18m offset on far LOD tiles prevents any seam flicker against inner tiles
+      pos.setY(i, h - (segs <= 8 ? 0.18 : 0.06));
+      const n = normalAt(wx, wz);
+      const [r, g, b] = colorFn(h, 1 - n.y);
+      colors[i * 3] = r; colors[i * 3 + 1] = g; colors[i * 3 + 2] = b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.92, metalness: 0.06, flatShading: true
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(ox, 0, oz);
+    extGroup.add(mesh);
+    return mesh;
+  }
+
+  function stepExtendedTerrain() {
+    if (!surf.active || !surf.terrain || !surf.profile) {
+      if (extChunks.size > 0) disposeAllExtChunks();
+      lastSeedStr = '';
+      return;
+    }
+
+    if (surf.profile.seedStr !== lastSeedStr) {
+      disposeAllExtChunks();
+      lastSeedStr = surf.profile.seedStr;
+    }
+
+    // Load 15x15 (2.4 km) in SRV Buggy, and 11x11 (1.76 km) when flying over surface
+    const targetRad = surf.inSRV ? 7 : 5;
+    const fx = surf.inSRV ? surf.srvPos.x : surf.shipPos.x;
+    const fz = surf.inSRV ? surf.srvPos.z : surf.shipPos.z;
+    const centerX = Math.round(fx / CHUNK_SIZE);
+    const centerZ = Math.round(fz / CHUNK_SIZE);
+    const cKey = `${centerX},${centerZ}|${targetRad}`;
+
+    // Soften exponential fog so the full 1.2 km extended terrain is crisp and clear
+    if (scene.fog?.isFogExp2) {
+      const targetDens = surf.inSRV ? 0.00048 : 0.00062;
+      if (Math.abs(scene.fog.density - targetDens) > 0.00005) {
+        scene.fog.density = targetDens;
+      }
+    }
+
+    // Remove any ext chunk that Phase 12's inner 5x5 grid has now taken over
+    for (const [k, entry] of extChunks.entries()) {
+      const d = Math.max(Math.abs(entry.cx - centerX), Math.abs(entry.cz - centerZ));
+      if (d <= INNER_RAD || d > targetRad + 1 || surf.chunks.has(k)) {
+        extGroup.remove(entry.mesh);
+        entry.mesh.geometry.dispose();
+        entry.mesh.material.dispose();
+        extChunks.delete(k);
+      }
+    }
+
+    if (cKey !== lastCenterKey || targetRad !== lastModeRadius) {
+      lastCenterKey = cKey;
+      lastModeRadius = targetRad;
+      buildQueue.length = 0;
+
+      for (let dz = -targetRad; dz <= targetRad; dz++) {
+        for (let dx = -targetRad; dx <= targetRad; dx++) {
+          const d = Math.max(Math.abs(dx), Math.abs(dz));
+          if (d <= INNER_RAD) continue;
+          const cx = centerX + dx, cz = centerZ + dz;
+          const k = `${cx},${cz}`;
+          if (surf.chunks.has(k)) continue;
+          const segs = getLodSegs(d);
+          const existing = extChunks.get(k);
+          if (!existing || existing.segs !== segs) {
+            buildQueue.push({ k, cx, cz, segs, dist2: dx * dx + dz * dz });
+          }
+        }
+      }
+      // Build closest rings first so terrain expands outward smoothly from the buggy
+      buildQueue.sort((a, b) => a.dist2 - b.dist2);
+    }
+
+    // Build up to 8 chunks per frame for stutter-free streaming
+    let built = 0;
+    while (buildQueue.length > 0 && built < 8) {
+      const job = buildQueue.shift();
+      if (surf.chunks.has(job.k)) continue;
+      const old = extChunks.get(job.k);
+      if (old) {
+        extGroup.remove(old.mesh);
+        old.mesh.geometry.dispose();
+        old.mesh.material.dispose();
+      }
+      const mesh = buildExtChunk(job.cx, job.cz, job.segs);
+      extChunks.set(job.k, { mesh, segs: job.segs, cx: job.cx, cz: job.cz });
+      built++;
+    }
+  }
+
+  /* =========================================================================
+     3. INPUT INTERCEPTION (I/K LOOK UP/DOWN, Q/E PAN, R/F HOVER, C CENTER)
+     ========================================================================= */
+  const SRV_LOOK_CODES = new Set(['KeyI', 'KeyK', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'KeyC', 'KeyX']);
+
+  const prevPatchDesc = Object.getOwnPropertyDescriptor(KeyboardEvent.prototype, '_elitePatch');
+  Object.defineProperty(KeyboardEvent.prototype, '_elitePatch', {
+    configurable: true,
+    get() {
+      if ((this.type === 'keydown' || this.type === 'keyup') && !isTyping() && isSrvControlActive() && SRV_LOOK_CODES.has(this.code)) {
+        return true;
+      }
+      return prevPatchDesc?.get ? prevPatchDesc.get.call(this) : false;
+    },
+    set(v) { if (prevPatchDesc?.set) prevPatchDesc.set.call(this, v); }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (isTyping() || !isSrvControlActive()) return;
+    const k = srvLook.keys;
+    if (e.code === 'KeyW' || e.code === 'ArrowUp')   k.w = true;
+    if (e.code === 'KeyS' || e.code === 'ArrowDown') k.s = true;
+    if (e.code === 'Space') k.space = true;
+
+    if (!SRV_LOOK_CODES.has(e.code)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    switch (e.code) {
+      case 'KeyI': k.i = true; srvLook.recenter = false; break;
+      case 'KeyK': k.k = true; srvLook.recenter = false; break;
+      case 'KeyQ': k.q = true; srvLook.recenter = false; break;
+      case 'KeyE': k.e = true; srvLook.recenter = false; break;
+      case 'KeyR': k.r = true; break;
+      case 'KeyF': k.f = true; break;
+      case 'KeyC': if (!e.repeat) { resetSrvLook(false); audio.beep(720, 0.04, 0.1); } break;
+      case 'KeyX':
+        if (!e.repeat) {
+          srvLook.hoverMode = !srvLook.hoverMode;
+          audio.beep(srvLook.hoverMode ? 880 : 520, 0.06, 0.14);
+          E.pushInfo(`SRV HOVER ASSIST // ${srvLook.hoverMode ? 'ON ([R/F] UP/DOWN • [I/K] FREE LOOK)' : 'OFF (WHEELED DRIVE)'}`, 'cyan');
+        }
+        break;
+    }
+  }, true);
+
+  window.addEventListener('keyup', (e) => {
+    const k = srvLook.keys;
+    if (e.code === 'KeyW' || e.code === 'ArrowUp')   k.w = false;
+    if (e.code === 'KeyS' || e.code === 'ArrowDown') k.s = false;
+    if (e.code === 'Space') k.space = false;
+    if (e.code === 'KeyI') k.i = false;
+    if (e.code === 'KeyK') k.k = false;
+    if (e.code === 'KeyQ') k.q = false;
+    if (e.code === 'KeyE') k.e = false;
+    if (e.code === 'KeyR') k.r = false;
+    if (e.code === 'KeyF') k.f = false;
+  }, true);
+
+  // Right-Click + Drag OR Middle-Click for smooth mouse free-look in SRV
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (!isSrvControlActive()) return;
+    if (e.button === 2) {
+      srvLook.rmbDrag = true;
+      srvLook.recenter = false;
+      srvLook.lastX = e.clientX;
+      srvLook.lastY = e.clientY;
+    } else if (e.button === 1) {
+      e.preventDefault();
+      resetSrvLook(false);
+    }
+  }, true);
+
+  window.addEventListener('pointermove', (e) => {
+    if (!isSrvControlActive()) return;
+    const lockedMouse = document.pointerLockElement && !srvLook.rmbDrag && Math.abs(e.movementX) + Math.abs(e.movementY) > 0;
+    if (!srvLook.rmbDrag && !lockedMouse) return;
+    const dx = srvLook.rmbDrag ? (e.clientX - srvLook.lastX) : e.movementX;
+    const dy = srvLook.rmbDrag ? (e.clientY - srvLook.lastY) : e.movementY;
+    srvLook.lastX = e.clientX;
+    srvLook.lastY = e.clientY;
+    srvLook.yaw -= dx * 0.0042;
+    srvLook.pitch = clamp(srvLook.pitch - dy * 0.0042, -1.02, 1.36);
+    srvLook.recenter = false;
+  }, true);
+
+  window.addEventListener('pointerup', (e) => {
+    if (e.button === 2) srvLook.rmbDrag = false;
+  }, true);
+  window.addEventListener('blur', clearSrvLookKeys);
+
+  /* =========================================================================
+     4. SRV FREE-LOOK PHYSICS, VERTICAL THRUSTERS & TURRET AIM REDIRECTION
+     ========================================================================= */
+  let wasInSrv = false;
+  const prevShipUpdate = ship.update.bind(ship);
+
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    prevShipUpdate(dt, inp, sys, aud, info, cb);
+
+    // Update extended 2.4 km terrain chunks every frame on planets
+    stepExtendedTerrain();
+
+    const inSrvNow = !!(surf.active && surf.inSRV);
+    if (!inSrvNow) {
+      if (wasInSrv) {
+        wasInSrv = false;
+        resetSrvLook(true);
+        srvLook.hoverMode = false;
+        clearSrvLookKeys();
+        const cock = camera.getObjectByName('p12-srv-cockpit');
+        if (cock) cock.quaternion.identity();
+      }
+      return;
+    }
+    wasInSrv = true;
+    if (surf.servicesOpen) return;
+
+    const k = srvLook.keys;
+
+    // 1. Update Free-Look Pitch [I / K] & Yaw [Q / E]
+    const pitchIn = (k.i ? 1 : 0) - (k.k ? 1 : 0);
+    const yawIn   = (k.q ? 1 : 0) - (k.e ? 1 : 0);
+
+    if (pitchIn !== 0 || yawIn !== 0) {
+      srvLook.recenter = false;
+      srvLook.pitch = clamp(srvLook.pitch + pitchIn * 1.45 * dt, -1.02, 1.36);
+      srvLook.yaw  += yawIn * 1.95 * dt;
+      // Normalize yaw to [-PI, PI]
+      if (srvLook.yaw > Math.PI) srvLook.yaw -= Math.PI * 2;
+      if (srvLook.yaw < -Math.PI) srvLook.yaw += Math.PI * 2;
+    } else if (srvLook.recenter) {
+      const f = 1 - Math.exp(-8.5 * dt);
+      srvLook.yaw   = lerp(srvLook.yaw, 0, f);
+      srvLook.pitch = lerp(srvLook.pitch, 0, f);
+      if (Math.abs(srvLook.yaw) < 0.008 && Math.abs(srvLook.pitch) < 0.008) {
+        srvLook.yaw = 0; srvLook.pitch = 0; srvLook.recenter = false;
+      }
+    }
+
+    // 2. Free Vertical Hover Movement ([R] Up / [F] Down / Hover Mode [X] / Aerial Pitch-Glide)
+    const gY = surf.terrain.heightAt(surf.srvPos.x, surf.srvPos.z);
+    const alt = surf.srvPos.y - (gY + 1.4);
+    const grav = 9.8 * (surf.profile?.gravityG || 0.5);
+
+    if (k.r || k.f || srvLook.hoverMode) {
+      const vCmd = (k.r ? 1 : 0) - (k.f ? 1 : 0);
+      if (vCmd !== 0) {
+        const targetVy = vCmd * 26;
+        surf.srvVel.y = lerp(surf.srvVel.y, targetVy, 1 - Math.exp(-6.0 * dt));
+        if (vCmd > 0) surf.srvJetFuel = Math.max(8, surf.srvJetFuel - 10 * dt);
+      } else if (srvLook.hoverMode) {
+        // Hold steady hover altitude smoothly (cancel gravity while hovering!)
+        surf.srvVel.y = lerp(surf.srvVel.y, 0, 1 - Math.exp(-7.5 * dt));
+        surf.srvPos.y += grav * dt * dt * 0.5;
+      }
+      // Allow moving along your I/K look pitch when flying with [W] in hover/air!
+      if ((srvLook.hoverMode || alt > 2.0) && (k.w || k.s)) {
+        const moveSign = (k.w ? 1 : 0) - (k.s ? 1 : 0);
+        const lookFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(computeWorldLookQuat(_worldLookQ));
+        surf.srvPos.addScaledVector(lookFwd, moveSign * 28 * dt);
+      }
+      surf.srvPos.y += surf.srvVel.y * dt;
+      const newGY = surf.terrain.heightAt(surf.srvPos.x, surf.srvPos.z);
+      if (surf.srvPos.y < newGY + 1.4) {
+        surf.srvPos.y = newGY + 1.4;
+        if (surf.srvVel.y < 0) surf.srvVel.y = 0;
+      }
+    } else if (alt > 2.2 && k.space && k.w && Math.abs(srvLook.pitch) > 0.08) {
+      // Mid-air jump-jet directional boost along I/K pitch!
+      surf.srvVel.y = clamp(surf.srvVel.y + Math.sin(srvLook.pitch) * 18 * dt, -30, 32);
+    }
+
+    // 3. Redirect Newly Fired Phase 12 Plasma Turret Bolts Along Exact Free-Look Vector!
+    if (surf.srvBolts.length > 0) {
+      const lookDir = new THREE.Vector3(0, 0, -1).applyQuaternion(computeWorldLookQuat(_worldLookQ)).normalize();
+      for (const b of surf.srvBolts) {
+        if (b._p16Aimed) continue;
+        b._p16Aimed = true;
+
+        // Smart micro-assist onto outcrops/relays right near our free-look crosshair
+        let aimDir = lookDir.clone();
+        let bestDot = 0.94;
+        for (const p of surf.pois) {
+          if (p.done || (p.kind !== 'OUTCROP' && p.kind !== 'RELAY')) continue;
+          const toP = new THREE.Vector3(p.x - b.pos.x, p.y - b.pos.y, p.z - b.pos.z);
+          const dist = toP.length();
+          if (dist > 260) continue;
+          toP.divideScalar(dist);
+          const dot = toP.dot(lookDir);
+          if (dot > bestDot) { bestDot = dot; aimDir = toP; }
+        }
+        b.vel.copy(aimDir).multiplyScalar(280);
+        b.mesh.lookAt(b.pos.clone().addScaledVector(aimDir, 20));
+      }
+    }
+
+    // 4. Visually swivel 3D SRV roof turret mesh in 3rd-person [F11]
+    const srv3D = scene.getObjectByName('p12-srv-3d');
+    if (srv3D && srv3D.children[2]) {
+      srv3D.children[2].rotation.set(srvLook.pitch, srvLook.yaw, 0, 'YXZ');
+    }
+  };
+
+  /* =========================================================================
+     5. APPLY FREE-LOOK TO CAMERA RIGHT BEFORE RENDER (1ST & 3RD PERSON SAFE)
+     ========================================================================= */
+  const prevRender = renderer.render.bind(renderer);
+  const _savedShipQ = new THREE.Quaternion();
+
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera && surf.active && surf.inSRV) {
+      const in3P = isThirdPerson();
+      const srvCockpit = camera.getObjectByName('p12-srv-cockpit');
+
+      if (!in3P) {
+        // 1st-Person SRV: Rotate camera freely with I/K/Q/E while keeping roll-cage bolted to buggy!
+        computeWorldLookQuat(_worldLookQ);
+        camera.quaternion.copy(_worldLookQ);
+        camera.updateMatrixWorld();
+
+        if (srvCockpit) {
+          _euler.set(srvLook.pitch, srvLook.yaw, 0, 'YXZ');
+          _invHeadQ.setFromEuler(_euler).invert();
+          srvCockpit.quaternion.copy(_invHeadQ);
+        }
+        return prevRender(s, c);
+      } else {
+        // 3rd-Person [F11] SRV: Temporarily apply clamped look tilt to ship.quat so I/K/Q/E also look up/down/around!
+        _savedShipQ.copy(ship.quat);
+        _euler.set(clamp(srvLook.pitch, -0.45, 0.32), srvLook.yaw, 0, 'YXZ');
+        _headQ.setFromEuler(_euler);
+        ship.quat.copy(surf.srvQuat).multiply(_headQ).normalize();
+        try {
+          return prevRender(s, c);
+        } finally {
+          ship.quat.copy(_savedShipQ);
+        }
+      }
+    }
+    return prevRender(s, c);
+  };
+
+  /* =========================================================================
+     6. CRISP SRV FREE-LOOK RETICLE & TERRAIN HORIZON HUD INDICATOR
+     ========================================================================= */
+  const prevHudRender = hud.render.bind(hud);
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    prevHudRender(s, sys, target, jumpSys, routeLen, cam, stick);
+    if (!isSrvControlActive()) return;
+
+    const ctx = hud.ctx;
+    const cx = hud.w * 0.5, cy = hud.h * 0.5;
+    const pitchDeg = Math.round(THREE.MathUtils.radToDeg(srvLook.pitch));
+    const yawDeg   = Math.round(THREE.MathUtils.radToDeg(-srvLook.yaw));
+
+    ctx.save();
+    // Turret Free-Look Crosshair Ring
+    ctx.strokeStyle = srvLook.hoverMode ? '#38d9ff' : 'rgba(56, 255, 122, 0.78)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+    ctx.moveTo(cx - 22, cy); ctx.lineTo(cx - 10, cy);
+    ctx.moveTo(cx + 10, cy); ctx.lineTo(cx + 22, cy);
+    ctx.moveTo(cx, cy - 22); ctx.lineTo(cx, cy - 10);
+    ctx.moveTo(cx, cy + 10); ctx.lineTo(cx, cy + 22);
+    ctx.stroke();
+
+    // Compact Pitch / Yaw & Hover Readout under center reticle
+    ctx.fillStyle = srvLook.hoverMode ? '#38d9ff' : 'rgba(130, 255, 175, 0.9)';
+    ctx.font = 'bold 10px Consolas, monospace';
+    ctx.textAlign = 'center';
+    const modeTag = srvLook.hoverMode ? 'HOVER [X]: ON • ' : '';
+    ctx.fillText(
+      `${modeTag}LOOK PITCH ${pitchDeg >= 0 ? '+' : ''}${pitchDeg}°  YAW ${yawDeg >= 0 ? '+' : ''}${yawDeg}°`,
+      cx, cy + 36
+    );
+    ctx.fillStyle = 'rgba(140, 225, 255, 0.72)';
+    ctx.font = '9.5px Consolas, monospace';
+    ctx.fillText('[I/K] UP/DN • [Q/E/RMB] PAN • [C] CENTER • [R/F] HOVER UP/DN • [X] HOVER', cx, cy + 50);
+    ctx.restore();
+  };
+
+  /* =========================================================================
+     7. REGISTER NEW SRV CONTROLS IN SETTINGS [F9] MASTER CONTROLS LIST
+     ========================================================================= */
+  if (SET?.getMasterControls) {
+    const origGetCtrls = SET.getMasterControls;
+    SET.getMasterControls = function () {
+      const list = origGetCtrls();
+      const srvSec = list.find(sec => sec.cat === 'SRV BUGGY');
+      if (srvSec && !srvSec.items.some(it => it.key.includes('I / K'))) {
+        srvSec.items.splice(3, 0,
+          { action: 'Free Look / Aim Up & Down',  key: 'I / K',          note: 'Tilt head & plasma turret (-58° to +78°)' },
+          { action: 'Free Look / Aim Left & Right', key: 'Q / E or RMB', note: '360° turret & cockpit free-look' },
+          { action: 'Recenter SRV View',          key: 'C or MMB',       note: 'Smoothly centers turret straight ahead' },
+          { action: 'Hover Thrusters Up / Down',  key: 'R / F',          note: 'Move up cliffs or descend cleanly' },
+          { action: 'Toggle SRV Hover Mode',      key: 'X (IN SRV)',     note: 'Holds altitude & flies along I/K aim' }
+        );
+      }
+      return list;
+    };
+  }
+
+  window.ELITE_SRV_FREELOOK = { srvLook, extChunks, resetSrvLook, disposeAllExtChunks };
+  E.pushInfo('SRV FREE-LOOK & 2.4 KM TERRAIN ONLINE // [I/K] LOOK UP/DN • [R/F] HOVER • [X] FREE HOVER', 'cyan');
+})();
+</script>
+  <!-- =========================================================================
+     HOTFIX 15.3 (APPEND-ONLY): STRICT REFERENCE-UI ENFORCER
+     Guarantees ONLY the reference cockpit UI is shown:
+     - Hides old #sys-header, inline top-left buttons & all bottom hint strips
+     - Ensures angled top-left COMMS & top-right INFO panels always exist
+     - Collapses [1-4] & toolbar shortcuts into a single subtle top MENU toggle
+     Paste directly before </body> (as the very last script).
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E) return;
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const UI  = window.ELITE_TRUE_UI || null;
+  const PL  = window.ELITE_PLANETARY || null;
+  const SET = window.ELITE_SETTINGS || null;
+  const { ship, gmap, audio } = E;
+
+  const isDocked = () => (P61 ? P61.odock.status === 'DOCKED' : P3?.dock?.status === 'DOCKED');
+
+  // 1. Tag every possible legacy bottom hint bar so CSS hides them all reliably
+  Array.from(document.body.children).forEach(el => {
+    if (el.tagName !== 'DIV' || el.id === 'p15-comms-box') return;
+    const t = el.textContent || '';
+    if (
+      el.id === 'qol-hint-bar' ||
+      (el.style?.position === 'fixed' && (el.style?.bottom === '8px' || t.includes('ARROWS:') || t.includes('SPACE/CTRL:') || t.includes('SIMPLE KEYS')))
+    ) {
+      el.classList.add('hf153-legacy-hint');
+    }
+  });
+
+  // 2. Enforce clean reference-screenshot styling (hide old headers & chrome)
+  const css = document.createElement('style');
+  css.id = 'hf153-style';
+  css.textContent = `
+    /* Hide old Phase 1-6 top-left header, floating UTC badge & legacy bottom hints */
+    #sys-header,
+    #edui-utc-clock,
+    body:not(.p14-show-hints) .hf153-legacy-hint,
+    body:not(.p14-show-hints) #qol-hint-bar {
+      display: none !important;
+    }
+
+    /* Hide toolbar clutter & top [1-4] strip unless user clicks MENU */
+    body:not(.hf153-menu-open) #edui-dock-strip,
+    body:not(.hf153-menu-open) #qol-toolbar,
+    body:not(.hf153-menu-open) #qol-telemetry {
+      display: none !important;
+    }
+    body.hf153-menu-open #edui-dock-strip { top: 34px !important; }
+    body.hf153-menu-open #qol-left-stack { top: 108px !important; }
+
+    /* Subtle top-center MENU button so nothing is lost */
+    #hf153-menu-btn {
+      position: fixed; top: 6px; left: 50%; transform: translateX(-50%);
+      z-index: 28; background: rgba(16, 8, 2, 0.55);
+      border: 1px solid rgba(255, 113, 0, 0.42);
+      color: rgba(255, 170, 68, 0.82); padding: 2px 11px;
+      font-family: Consolas, monospace; font-size: 9.5px; letter-spacing: 2px;
+      cursor: pointer; transition: all 0.14s;
+    }
+    #hf153-menu-btn:hover,
+    body.hf153-menu-open #hf153-menu-btn {
+      background: rgba(255, 113, 0, 0.34); color: #fff; border-color: #ffaa44;
+    }
+
+    /* Reference-matched angled Top-Left COMMS & Top-Right INFO */
+    #p15-comms-box {
+      position: fixed; top: 16px; left: 20px; width: 325px; z-index: 16;
+      pointer-events: none; font-family: Consolas, monospace;
+      transform: perspective(900px) rotateY(10deg) rotateX(-4deg);
+      transform-origin: left top;
+    }
+    #p15-comms-hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; letter-spacing: 2.5px; font-weight: bold;
+      color: var(--amber-bright, #ffaa44);
+      border-bottom: 2px solid var(--amber, #ff7100);
+      padding: 3px 8px;
+      background: linear-gradient(90deg, rgba(255, 113, 0, 0.24), rgba(255, 113, 0, 0.03));
+      text-shadow: 0 0 8px var(--amber, #ff7100);
+      pointer-events: auto; cursor: pointer;
+    }
+    #p15-comms-hdr .sub { font-size: 9.5px; letter-spacing: 1px; opacity: 0.78; font-weight: normal; }
+    #p15-comms-lines {
+      padding: 5px 8px; font-size: 10.5px; line-height: 1.42;
+      color: rgba(255, 130, 50, 0.88);
+      text-shadow: 0 0 6px rgba(255, 90, 0, 0.55);
+      background: linear-gradient(180deg, rgba(16, 7, 2, 0.42), transparent);
+    }
+    #p15-comms-lines .line { margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #p15-comms-lines .line.cyan { color: #5ee3ff; }
+
+    #p15-info-hdr {
+      position: fixed; top: 16px; right: 20px; width: 295px; z-index: 16;
+      pointer-events: none; text-align: right;
+      font-family: Consolas, monospace; font-size: 12px; letter-spacing: 2.5px; font-weight: bold;
+      color: var(--amber-bright, #ffaa44);
+      border-bottom: 2px solid var(--amber, #ff7100);
+      padding: 3px 8px;
+      background: linear-gradient(270deg, rgba(255, 113, 0, 0.24), transparent);
+      text-shadow: 0 0 8px var(--amber, #ff7100);
+      transform: perspective(900px) rotateY(-10deg) rotateX(-4deg);
+      transform-origin: right top;
+    }
+    #info-panel {
+      top: 44px !important; right: 20px !important; width: 295px !important;
+      transform: perspective(900px) rotateY(-10deg) rotateX(-4deg);
+      transform-origin: right top;
+    }
+    #info-panel .info-line {
+      background: rgba(18, 8, 2, 0.44) !important;
+      font-size: 11px !important; padding: 3px 8px !important;
+    }
+
+    /* Hide cleanly in Clean HUD [F10] or when left panels are focused */
+    body.qol-clean-hud #p15-comms-box,
+    body.qol-clean-hud #p15-info-hdr,
+    body.qol-clean-hud #hf153-menu-btn,
+    body.edui-left-open #p15-comms-box {
+      opacity: 0 !important; pointer-events: none !important;
+    }
+  `;
+  document.head.appendChild(css);
+
+  // 3. Ensure angled COMMS & INFO headers exist even if Phase 15 wasn't pasted
+  let infoHdr = document.getElementById('p15-info-hdr');
+  if (!infoHdr) {
+    infoHdr = document.createElement('div');
+    infoHdr.id = 'p15-info-hdr';
+    infoHdr.textContent = 'INFO';
+    document.body.appendChild(infoHdr);
+  }
+
+  let commsBox = document.getElementById('p15-comms-box');
+  if (!commsBox) {
+    commsBox = document.createElement('div');
+    commsBox.id = 'p15-comms-box';
+    commsBox.innerHTML = `
+      <div id="p15-comms-hdr" title="Click or press [2] for Comms Panel">
+        <span>COMMS</span>
+        <span class="sub" id="p15-comms-sys"></span>
+      </div>
+      <div id="p15-comms-lines"></div>
+    `;
+    document.body.appendChild(commsBox);
+    document.getElementById('p15-comms-hdr').onclick = () => UI?.togglePanel?.('comms');
+  }
+
+  // 4. Add tiny top-center MENU toggle so toolbar/panels stay hidden until needed
+  const menuBtn = document.createElement('button');
+  menuBtn.id = 'hf153-menu-btn';
+  menuBtn.textContent = 'MENU';
+  menuBtn.title = 'Toggle [1-4] Panel Bar & Quick Tools (or use keys 1-4, B, F9, HOME)';
+  menuBtn.onclick = () => {
+    const on = document.body.classList.toggle('hf153-menu-open');
+    menuBtn.textContent = on ? 'HIDE MENU' : 'MENU';
+    audio.beep(on ? 780 : 520, 0.04, 0.1);
+  };
+  document.body.appendChild(menuBtn);
+
+  // 5. Keep COMMS / INFO / MENU visibility & live log synced cleanly
+  let tick = 0;
+  E.addTickHook((dt) => {
+    tick += dt;
+    if (tick < 0.3) return;
+    tick = 0;
+
+    const blocked = !!(
+      SET?.cfg?.open ||
+      document.getElementById('sv-modal')?.classList.contains('open') ||
+      document.getElementById('p4-rebuy')?.classList.contains('open') ||
+      !document.getElementById('overlay')?.classList.contains('hidden') ||
+      isDocked() || gmap?.isOpen || P6?.smap?.isOpen || PL?.surf?.servicesOpen ||
+      ship.fsdState === 'WITCHSPACE'
+    );
+
+    commsBox.style.display = blocked ? 'none' : 'block';
+    infoHdr.style.display  = blocked ? 'none' : 'block';
+    menuBtn.style.display  = blocked ? 'none' : 'block';
+    if (blocked) return;
+
+    const sys = E.getSystem();
+    const sysLbl = document.getElementById('p15-comms-sys');
+    if (sysLbl && sys) {
+      const loc = PL?.surf?.active ? (PL.surf.inSRV ? 'SRV' : 'SURFACE') : (ship.supercruise ? 'SC' : (ship.flightAssist ? 'FA-ON' : 'FA-OFF'));
+      sysLbl.textContent = `${sys.name} // ${loc}`;
+    }
+
+    const linesEl = document.getElementById('p15-comms-lines');
+    if (linesEl) {
+      const msgs = UI?.state?.commsLog?.slice(-2) || [];
+      linesEl.innerHTML = '';
+      if (!msgs.length) {
+        const d = document.createElement('div');
+        d.className = 'line';
+        d.textContent = '[Local] Channel clear.';
+        linesEl.appendChild(d);
+      } else {
+        msgs.forEach(m => {
+          const d = document.createElement('div');
+          d.className = `line ${m.cls || ''}`;
+          d.textContent = `[${m.sender}]: ${m.text}`;
+          linesEl.appendChild(d);
+        });
+      }
+    }
+  });
+})();
+</script>
+  <!-- =========================================================================
+     HOTFIX 16.1 (APPEND-ONLY): NAVIGATION & COCKPIT PANEL SCROLL FIX
+     - Stops Phase 7's 0.5s auto-refresh from wiping #edui-body-external &
+       resetting scrollTop (updates live distances & HP bars in-place!)
+     - Fixes Flexbox overflow (min-height: 0, flex-shrink: 0 on all rows)
+     - Adds smooth wheel/trackpad scroll forwarding across all 3D-tilted panels
+       plus Up/Down keyboard scrolling inside the Navigation list
+     - Frees cursor cleanly in Relative Mouse mode [M] when any panel [1-4]
+       is open without triggering the Pause Menu
+     - Also preserves scroll position on Panel [4] Internal tabs
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E  = window.ELITE_PHASE2;
+  const UI = window.ELITE_TRUE_UI;
+  if (!E || !UI) {
+    console.warn('[ELITE NAV SCROLL FIX] Requires ELITE_PHASE2 and ELITE_TRUE_UI (Phase 7).');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P4  = window.ELITE_PHASE4 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const PL  = window.ELITE_PLANETARY || null;
+
+  const { ship, audio, galaxy, gmap } = E;
+  const { state, fmtDist, fmtCr, distLy, getMaxJumpRange, closePanel } = UI;
+  const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  /* =========================================================================
+     1. CSS FLEXBOX & SCROLLBAR FIX FOR ALL COCKPIT PANELS [1–4]
+     ========================================================================= */
+  const style = document.createElement('style');
+  style.id = 'hf161-scroll-style';
+  style.textContent = `
+    .edui-body,
+    .edui-split,
+    .edui-col-side,
+    .edui-col-list,
+    .edui-col-detail,
+    .edui-scroll,
+    .edui-chat-log {
+      min-height: 0 !important;
+      overscroll-behavior: contain;
+    }
+    .edui-col-side,
+    .edui-col-list,
+    .edui-col-detail,
+    .edui-scroll,
+    .edui-chat-log {
+      overflow-y: auto !important;
+      scrollbar-gutter: stable;
+    }
+    /* Prevent flex children from squishing vertically instead of scrolling */
+    .edui-col-list > *,
+    .edui-col-side > *,
+    .edui-col-detail > *,
+    .edui-scroll > *,
+    .edui-row,
+    .edui-mod-row,
+    .edui-filter {
+      flex-shrink: 0 !important;
+    }
+    /* Slightly wider, easy-to-grab scrollbar inside cockpit panels */
+    .edui-panel ::-webkit-scrollbar { width: 8px; }
+    .edui-panel ::-webkit-scrollbar-thumb {
+      background: rgba(255, 130, 30, 0.72);
+      border-radius: 3px;
+    }
+    .edui-panel ::-webkit-scrollbar-thumb:hover { background: #38d9ff; }
+  `;
+  document.head.appendChild(style);
+
+  /* =========================================================================
+     2. EXPLICIT WHEEL FORWARDING & RELATIVE-MOUSE POINTER LOCK RELEASE
+     ========================================================================= */
+  const SCROLL_SEL = '.edui-col-list, .edui-col-side, .edui-col-detail, .edui-scroll, .edui-chat-log';
+
+  document.querySelectorAll('.edui-panel').forEach(panel => {
+    panel.addEventListener('wheel', (e) => {
+      if (!panel.classList.contains('open')) return;
+      // Pick the scrollable column under the pointer, or fall back to the main list
+      let scroller = e.target?.closest?.(SCROLL_SEL);
+      if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {
+        scroller = Array.from(panel.querySelectorAll(SCROLL_SEL))
+          .find(el => el.scrollHeight > el.clientHeight + 1) || null;
+      }
+      if (!scroller) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const mult = e.deltaMode === 1 ? 28 : (e.deltaMode === 2 ? scroller.clientHeight : 1);
+      scroller.scrollTop += e.deltaY * mult;
+    }, { passive: false });
+  });
+
+  // Free cursor cleanly in Relative Mouse mode [M] when opening [1-4] without pausing the game
+  const oldCanvas = document.querySelector('#viewport canvas');
+  const overlay   = document.getElementById('overlay');
+  const btnLaunch = document.getElementById('btn-launch');
+  let rearmMouseAfterPanel = false;
+
+  const prevLockDesc = Object.getOwnPropertyDescriptor(document, 'pointerLockElement');
+  if (prevLockDesc?.get) {
+    Object.defineProperty(document, 'pointerLockElement', {
+      configurable: true,
+      get() {
+        const val = prevLockDesc.get.call(this);
+        if (val) return val;
+        const paused = !!(overlay && !overlay.classList.contains('hidden'));
+        if (!paused && state.activePanel) return oldCanvas || true;
+        return val;
+      }
+    });
+  }
+
+  let prevOpenPanel = state.activePanel;
+  E.addTickHook(() => {
+    const cur = state.activePanel;
+    if (cur && !prevOpenPanel) {
+      if (document.pointerLockElement && document.exitPointerLock) {
+        rearmMouseAfterPanel = true;
+        try { document.exitPointerLock(); } catch (_) {}
+      }
+    } else if (!cur && prevOpenPanel && rearmMouseAfterPanel) {
+      rearmMouseAfterPanel = false;
+      const paused = !!(overlay && !overlay.classList.contains('hidden'));
+      if (!paused && !gmap?.isOpen && !P6?.smap?.isOpen) {
+        setTimeout(() => btnLaunch?.click(), 0);
+      }
+    }
+    prevOpenPanel = cur;
+  });
+
+  /* =========================================================================
+     3. STOP THE 0.5s DOM WIPE ON #edui-body-external & PRESERVE PANEL [4] SCROLL
+     ========================================================================= */
+  const innerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+  const rawSetHtml = innerHtmlDesc.set;
+  const rawGetHtml = innerHtmlDesc.get;
+
+  const extBody = document.getElementById('edui-body-external');
+  let allowExtClear = true;
+
+  if (extBody) {
+    Object.defineProperty(extBody, 'innerHTML', {
+      configurable: true,
+      get() { return rawGetHtml.call(this); },
+      set(val) {
+        // Block Phase 7's 0.5s closed-over `bodyEl.innerHTML = ''` when updating in-place!
+        if (val === '' && !allowExtClear && extBody.dataset.hfTab === state.activeTab.external) {
+          return;
+        }
+        return rawSetHtml.call(this, val);
+      }
+    });
+  }
+
+  function clearBodyHard(el) {
+    allowExtClear = true;
+    rawSetHtml.call(el, '');
+  }
+
+  // Also preserve scroll position on Panel [4] Internal & Panel [3] Role during 0.75s refresh
+  ['edui-body-internal', 'edui-body-role'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    let savedScroll = [];
+    Object.defineProperty(el, 'innerHTML', {
+      configurable: true,
+      get() { return rawGetHtml.call(this); },
+      set(val) {
+        if (val === '') {
+          savedScroll = Array.from(el.querySelectorAll(SCROLL_SEL)).map(n => n.scrollTop);
+        }
+        rawSetHtml.call(this, val);
+        if (val !== '' && savedScroll.length) {
+          const snap = savedScroll;
+          savedScroll = [];
+          queueMicrotask(() => {
+            Array.from(el.querySelectorAll(SCROLL_SEL)).forEach((n, i) => {
+              if (snap[i] !== undefined) n.scrollTop = snap[i];
+            });
+          });
+        }
+      }
+    });
+  });
+
+  /* =========================================================================
+     4. ZERO-FLICKER EXTERNAL PANEL [1] TABS (IN-PLACE LIVE DISTANCE UPDATES)
+     ========================================================================= */
+  if (state.navFilters && state.navFilters.MOON === undefined) {
+    state.navFilters.MOON = true;
+  }
+
+  function getNavItems() {
+    const sys = E.getSystem();
+    const maxRange = getMaxJumpRange();
+    const items = [];
+
+    sys.entities.forEach(e => {
+      if (!e.navVisible) return;
+      const cat = e.type === 'BEACON' ? 'SIGNAL' : e.type;
+      if (state.navFilters[cat] === false) return;
+      const d = ship.pos.distTo(e.pos);
+      items.push({
+        id: e.id, name: e.name,
+        sub: e.portType ? `${e.portType} STARPORT` : e.type,
+        cat, dist: d, distTxt: fmtDist(d), isStar: false, entity: e
+      });
+    });
+
+    if (state.navFilters.SIGNAL !== false) {
+      const ast = sys.entities.find(e => e.type === 'ASTEROID');
+      if (ast) {
+        const d = ship.pos.distTo(ast.pos);
+        items.push({
+          id: 'nav-res-belt', name: `${sys.name} ASTEROID BELT [RES]`,
+          sub: 'RESOURCE EXTRACTION / MINING', cat: 'SIGNAL',
+          dist: d, distTxt: fmtDist(d), isStar: false, entity: ast
+        });
+      }
+    }
+    items.sort((a, b) => a.dist - b.dist);
+
+    if (state.navFilters.SYSTEM !== false) {
+      const stars = galaxy
+        .filter(s => s.id !== sys.data.id && distLy(sys.data, s) <= maxRange)
+        .sort((a, b) => distLy(sys.data, a) - distLy(sys.data, b))
+        .slice(0, 20);
+      stars.forEach(s => {
+        const ly = distLy(sys.data, s);
+        items.push({
+          id: s.id, name: `◈ ${s.name}`,
+          sub: `CLASS ${s.starClass} STAR • ${s.economy.toUpperCase()}`,
+          cat: 'SYSTEM', dist: ly * 1e16, distTxt: `${ly.toFixed(2)} LY`,
+          isStar: true, sysData: s
+        });
+      });
+    }
+    return items;
+  }
+
+  function lockNavItem(it) {
+    if (it.isStar) {
+      gmap.cb.onLock(it.sysData);
+    } else {
+      E.setTarget(it.entity);
+      audio.beep(840, 0.06, 0.15);
+      E.pushInfo(`TARGET LOCKED // ${it.name}`, 'cyan');
+    }
+  }
+
+  function renderNavDetail(det, sel) {
+    if (!det) return;
+    if (!sel) { det.innerHTML = '<div style="opacity:0.65;font-size:11px;">No objects match active filters.</div>'; return; }
+    const sys = E.getSystem();
+    const canLand = !sel.isStar && PL?.isLandableBody?.(sel.entity);
+
+    det.innerHTML = `
+      <div style="font-size:13px;font-weight:bold;color:#fff;">${escHtml(sel.name)}</div>
+      <div style="font-size:10px;color:#38d9ff;">${escHtml(sel.sub)}</div>
+      <div class="edui-kv"><span>DISTANCE</span><span id="hf161-det-dist">${escHtml(sel.distTxt)}</span></div>
+      ${sel.isStar ? `
+        <div class="edui-kv"><span>SECURITY</span><span>${escHtml(sel.sysData.security.toUpperCase())}</span></div>
+        <div class="edui-kv"><span>STARPORT</span><span>${escHtml(sel.sysData.stationName || 'UNINHABITED')}</span></div>
+        <button class="edui-btn cyan" id="edui-nav-lock">◈ LOCK DESTINATION</button>
+        <button class="edui-btn green" id="edui-nav-lock-jump">▲ LOCK &amp; ENGAGE FSD</button>
+        <button class="edui-btn" id="edui-nav-scout">VIEW IN SYSTEM MAP</button>
+      ` : `
+        <div class="edui-kv"><span>TYPE</span><span>${escHtml(sel.entity.type)}${canLand ? ' (LANDABLE)' : ''}</span></div>
+        <button class="edui-btn cyan" id="edui-nav-lock">◈ LOCK TARGET</button>
+        <button class="edui-btn green" id="edui-nav-sc">▲ LOCK &amp; SUPERCRUISE</button>
+      `}
+    `;
+
+    det.querySelector('#edui-nav-lock')?.addEventListener('click', () => { lockNavItem(sel); syncNavLive(extBody); });
+    det.querySelector('#edui-nav-lock-jump')?.addEventListener('click', () => {
+      lockNavItem(sel); closePanel();
+      ship.toggleFSD(false, sys.data, sel.sysData, audio, E.pushInfo);
+    });
+    det.querySelector('#edui-nav-scout')?.addEventListener('click', () => {
+      closePanel(); P6?.openSysMap?.(sel.sysData);
+    });
+    det.querySelector('#edui-nav-sc')?.addEventListener('click', () => {
+      lockNavItem(sel); closePanel();
+      ship.toggleFSD(true, sys.data, null, audio, E.pushInfo);
+    });
+  }
+
+  let latestNavItems = [];
+
+  function syncNavLive(body) {
+    const items = getNavItems();
+    latestNavItems = items;
+    const curTarget = E.getTarget();
+    const byId = new Map(items.map(i => [i.id, i]));
+    const rowsWrap = body.querySelector('#edui-nav-rows');
+    if (!rowsWrap) return false;
+
+    const domRows = rowsWrap.querySelectorAll('.edui-row[data-nid]');
+    if (domRows.length !== items.length) return false;
+    for (let i = 0; i < items.length; i++) {
+      if (domRows[i].dataset.nid !== items[i].id) return false;
+    }
+
+    // Update distances & locked badges purely in-place — ZERO scroll jump!
+    domRows.forEach(row => {
+      const it = byId.get(row.dataset.nid);
+      if (!it) return;
+      const isLocked = !!(curTarget && curTarget.id === it.id);
+      row.classList.toggle('locked', isLocked);
+      row.classList.toggle('selected', it.id === state.selectedNavId);
+      const distEl = row.querySelector('.hf-dist');
+      if (distEl) distEl.textContent = it.distTxt;
+      const nameEl = row.querySelector('.hf-name');
+      if (nameEl) nameEl.textContent = (isLocked ? '◈ ' : '') + it.name;
+    });
+
+    const detDist = body.querySelector('#hf161-det-dist');
+    const sel = byId.get(state.selectedNavId);
+    if (detDist && sel) detDist.textContent = sel.distTxt;
+    return true;
+  }
+
+  function renderNavTab(body, force = false) {
+    const sys = E.getSystem();
+    const structKey = `${sys.name}|${JSON.stringify(state.navFilters)}`;
+
+    // Fast path: already mounted on same system/filters -> update live numbers in-place!
+    if (!force && body.dataset.hfTab === 'nav' && body.dataset.hfStruct === structKey) {
+      if (syncNavLive(body)) { allowExtClear = false; return; }
+    }
+
+    const prevScroll = body.querySelector('#edui-nav-rows')?.scrollTop || 0;
+    const items = getNavItems();
+    latestNavItems = items;
+    const curTarget = E.getTarget();
+    const route = gmap?.cb?.route ? gmap.cb.route() : [];
+    const maxRange = getMaxJumpRange();
+
+    if (!state.selectedNavId || !items.some(i => i.id === state.selectedNavId)) {
+      state.selectedNavId = curTarget?.id || items[0]?.id || null;
+    }
+    const sel = items.find(i => i.id === state.selectedNavId) || items[0];
+
+    clearBodyHard(body);
+    body.dataset.hfTab = 'nav';
+    body.dataset.hfStruct = structKey;
+
+    rawSetHtml.call(body, `
+      <div style="padding:7px 12px;background:rgba(0,0,0,0.45);border-bottom:1px solid rgba(255,113,0,0.3);display:flex;justify-content:space-between;font-size:11px;flex-shrink:0;">
+        <span>SYSTEM: <b style="color:#fff">${escHtml(sys.name)}</b> (${escHtml(sys.data.economy.toUpperCase())} • ${escHtml(sys.data.security.toUpperCase())} SEC)</span>
+        <span style="color:#38d9ff">${route.length ? `ROUTE: ${route.length} HOPS → ${escHtml(route[route.length - 1].name)}` : `JUMP RANGE: ${maxRange.toFixed(2)} LY`}</span>
+      </div>
+      <div class="edui-split">
+        <div class="edui-col-side">
+          <button class="edui-btn cyan" id="edui-nav-gmap">◈ GALAXY MAP [B]</button>
+          <button class="edui-btn cyan" id="edui-nav-smap">◈ SYSTEM MAP [\\]</button>
+          ${route.length ? `<button class="edui-btn" id="edui-nav-hop">NEXT HOP [6]</button>` : ''}
+          <div style="font-size:9.5px;color:#38d9ff;letter-spacing:1.4px;margin-top:6px;">SET FILTERS</div>
+          ${[
+            ['STAR', 'STARS'], ['PLANET', 'PLANETS'], ['MOON', 'MOONS'],
+            ['STATION', 'STATIONS'], ['SIGNAL', 'SIGNALS / RES'], ['SYSTEM', 'STAR SYSTEMS']
+          ].map(([k, lbl]) => `
+            <div class="edui-filter ${state.navFilters[k] !== false ? 'on' : ''}" data-flt="${k}">
+              <span>${lbl}</span><span>${state.navFilters[k] !== false ? 'ON' : 'OFF'}</span>
+            </div>
+          `).join('')}
+        </div>
+        <div class="edui-col-list" id="edui-nav-rows"></div>
+        <div class="edui-col-detail" id="edui-nav-detail"></div>
+      </div>
+    `);
+
+    body.querySelector('#edui-nav-gmap').onclick = () => { closePanel(); gmap.open(); };
+    body.querySelector('#edui-nav-smap').onclick = () => { closePanel(); P6 ? P6.openSysMap(null) : E.pushInfo('SYSTEM MAP NOT INSTALLED', 'warn'); };
+    body.querySelector('#edui-nav-hop')?.addEventListener('click', () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit6', key: '6', bubbles: true }));
+      syncNavLive(body);
+    });
+    body.querySelectorAll('[data-flt]').forEach(el => {
+      el.onclick = () => {
+        const k = el.dataset.flt;
+        state.navFilters[k] = state.navFilters[k] === false;
+        audio.beep(720, 0.04, 0.1);
+        renderNavTab(body, true);
+      };
+    });
+
+    const listEl = body.querySelector('#edui-nav-rows');
+    const detEl  = body.querySelector('#edui-nav-detail');
+
+    items.forEach(it => {
+      const isLocked = !!(curTarget && curTarget.id === it.id);
+      const row = document.createElement('div');
+      row.dataset.nid = it.id;
+      row.className = 'edui-row' +
+        (it.id === state.selectedNavId ? ' selected' : '') +
+        (isLocked ? ' locked' : '') +
+        (it.isStar ? ' star' : '');
+      row.innerHTML = `
+        <div>
+          <div class="hf-name">${isLocked ? '◈ ' : ''}${escHtml(it.name)}</div>
+          <span class="meta">${escHtml(it.sub)}</span>
+        </div>
+        <div class="hf-dist" style="white-space:nowrap;font-weight:bold;">${escHtml(it.distTxt)}</div>
+      `;
+      row.onclick = () => {
+        state.selectedNavId = it.id;
+        audio.beep(660, 0.03, 0.09);
+        listEl.querySelectorAll('.edui-row').forEach(r => r.classList.toggle('selected', r.dataset.nid === it.id));
+        renderNavDetail(detEl, it);
+      };
+      row.ondblclick = () => { lockNavItem(it); syncNavLive(body); };
+      listEl.appendChild(row);
+    });
+
+    renderNavDetail(detEl, sel);
+    listEl.scrollTop = prevScroll;
+    allowExtClear = false;
+  }
+
+  function renderTransactionsTab(body, force = false) {
+    const missions = P3?.cmdr?.missions || [];
+    const bounties = P3?.cmdr?.bounties || 0;
+    const fines    = P3?.cmdr?.fines || 0;
+    const kills    = P3?.cmdr?.kills || 0;
+    const curSys   = E.getSystem().data;
+    const sig = `${curSys.id}|${missions.map(m => m.id).join(',')}|${bounties}|${fines}|${kills}`;
+
+    if (!force && body.dataset.hfTab === 'transactions' && body.dataset.hfStruct === sig) {
+      allowExtClear = false;
+      return;
+    }
+
+    const prevScroll = body.querySelector('.edui-col-list')?.scrollTop || 0;
+    clearBodyHard(body);
+    body.dataset.hfTab = 'transactions';
+    body.dataset.hfStruct = sig;
+
+    rawSetHtml.call(body, `
+      <div class="edui-split">
+        <div class="edui-col-list" style="flex:1.4;">
+          <div style="font-size:10px;color:#38d9ff;letter-spacing:1.6px;margin-bottom:4px;">ACTIVE MISSIONS (${missions.length} / 5)</div>
+          <div id="edui-tx-missions" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+        <div class="edui-col-detail" style="width:245px;">
+          <div style="font-size:11px;color:#38ff7a;letter-spacing:1.6px;font-weight:bold;">BOUNTY VOUCHERS</div>
+          <div style="font-size:18px;color:#38ff7a;font-weight:bold;">${fmtCr(bounties)}</div>
+          <div style="font-size:10px;opacity:0.8;">Redeem at any Starport via Starport Services → Contacts.</div>
+          <div class="edui-kv"><span>CONFIRMED KILLS</span><span>${kills}</span></div>
+          <div class="edui-kv"><span>ACTIVE FINES</span><span style="color:${fines > 0 ? '#ff4444' : '#fff'}">${fmtCr(fines)}</span></div>
+          <div class="edui-kv"><span>NOTORIETY</span><span>0</span></div>
+        </div>
+      </div>
+    `);
+
+    const mWrap = body.querySelector('#edui-tx-missions');
+    if (!missions.length) {
+      mWrap.innerHTML = `<div style="font-size:11px;opacity:0.68;padding:12px;">No active contracts. Dock at any Starport and open the Mission Board.</div>`;
+    } else {
+      missions.forEach((m, idx) => {
+        const ready = m.destId === curSys.id;
+        const card = document.createElement('div');
+        card.className = 'edui-row' + (ready ? ' locked' : '');
+        card.style.cssText = 'flex-direction:column;align-items:stretch;';
+        card.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <b style="color:${ready ? '#38ff7a' : '#fff'}">${escHtml(m.title)}</b>
+            <span style="color:#38ff7a;font-weight:bold;">${fmtCr(m.reward)}</span>
+          </div>
+          <div class="meta">DESTINATION: ${escHtml(m.destName)} (${escHtml(m.destPort)}) ${m.cargoQty ? `• ${m.cargoQty}T CARGO` : '• DATA'}</div>
+          <div style="display:flex;gap:6px;margin-top:6px;">
+            ${ready
+              ? `<button class="edui-btn green" data-a="dock" style="flex:1;">DOCK AT ${escHtml(m.destPort)} TO CLAIM</button>`
+              : `<button class="edui-btn cyan" data-a="map" style="flex:1;">OPEN IN GALAXY MAP</button>`
+            }
+            <button class="edui-btn red" data-a="drop">ABANDON</button>
+          </div>
+        `;
+        card.querySelector('[data-a="map"]')?.addEventListener('click', () => {
+          const s = galaxy.find(x => x.id === m.destId);
+          closePanel(); gmap.open(); if (s) gmap.select(s);
+        });
+        card.querySelector('[data-a="dock"]')?.addEventListener('click', () => {
+          if (E.getSystem().station) E.setTarget(E.getSystem().station);
+          state.activeTab.external = 'contacts';
+          renderContactsTab(body, true);
+        });
+        card.querySelector('[data-a="drop"]').onclick = () => {
+          P3.cmdr.missions.splice(idx, 1); P3.saveCmdr();
+          audio.beep(420, 0.08, 0.14); renderTransactionsTab(body, true);
+        };
+        mWrap.appendChild(card);
+      });
+    }
+    const col = body.querySelector('.edui-col-list');
+    if (col) col.scrollTop = prevScroll;
+    allowExtClear = false;
+  }
+
+  function renderContactsTab(body, force = false) {
+    const sys = E.getSystem();
+    const curTarget = E.getTarget();
+    const contacts = sys.entities
+      .filter(e => e.radarVisible || e.type === 'STATION' || e.type === 'BEACON')
+      .map(e => ({ e, d: ship.pos.distTo(e.pos) }))
+      .filter(x => x.d <= 25000 || x.e.type === 'STATION')
+      .sort((a, b) => a.d - b.d);
+
+    const sig = `${sys.name}|${contacts.map(c => c.e.id).join(',')}|${state.selectedContactId}|${curTarget?.id || ''}|${(P61 ? P61.odock.status : P3?.dock?.status) || ''}`;
+
+    // Fast in-place distance update if contact list hasn't structurally changed
+    if (!force && body.dataset.hfTab === 'contacts' && body.dataset.hfStruct === sig) {
+      contacts.forEach(({ e, d }) => {
+        const el = body.querySelector(`[data-cid="${CSS.escape(e.id)}"] .hf-cdist`);
+        if (el) el.textContent = fmtDist(d);
+      });
+      const selC = contacts.find(c => c.e.id === state.selectedContactId);
+      const dEl = body.querySelector('#hf161-cdet-dist');
+      if (selC && dEl) dEl.textContent = fmtDist(selC.d);
+      allowExtClear = false;
+      return;
+    }
+
+    const prevScroll = body.querySelector('#edui-con-list')?.scrollTop || 0;
+    if (!state.selectedContactId || !contacts.some(c => c.e.id === state.selectedContactId)) {
+      state.selectedContactId = (curTarget && contacts.some(c => c.e.id === curTarget.id))
+        ? curTarget.id : contacts[0]?.e.id || null;
+    }
+    const sel = contacts.find(c => c.e.id === state.selectedContactId) || contacts[0];
+
+    clearBodyHard(body);
+    body.dataset.hfTab = 'contacts';
+    body.dataset.hfStruct = `${sys.name}|${contacts.map(c => c.e.id).join(',')}|${state.selectedContactId}|${curTarget?.id || ''}|${(P61 ? P61.odock.status : P3?.dock?.status) || ''}`;
+
+    rawSetHtml.call(body, `
+      <div class="edui-split">
+        <div class="edui-col-list" id="edui-con-list"></div>
+        <div class="edui-col-detail" id="edui-con-detail"></div>
+      </div>
+    `);
+
+    const listEl = body.querySelector('#edui-con-list');
+    if (!contacts.length) {
+      listEl.innerHTML = `<div style="font-size:11px;opacity:0.65;padding:12px;">No contacts within sensor range (25 km).</div>`;
+      allowExtClear = false;
+      return;
+    }
+
+    contacts.forEach(({ e, d }) => {
+      const isPirate = !!e._p4Pirate;
+      const isLocked = !!(curTarget && curTarget.id === e.id);
+      const row = document.createElement('div');
+      row.dataset.cid = e.id;
+      row.className = 'edui-row' +
+        (e.id === state.selectedContactId ? ' selected' : '') +
+        (isPirate ? ' hostile' : (isLocked ? ' locked' : ''));
+      const tag = isPirate
+        ? `<span style="color:#ff4444">WANTED • ${fmtCr(e._p4Pirate.bounty)}</span>`
+        : (e.type === 'STATION' ? `${e.portType || 'CORIOLIS'} STARPORT` : (e.type === 'CARGO' ? 'SCOOPABLE OBJECT' : 'CLEAN VESSEL'));
+      row.innerHTML = `
+        <div>
+          <div>${isLocked ? '◈ ' : ''}${escHtml(e.name)}</div>
+          <span class="meta">${tag}</span>
+        </div>
+        <div class="hf-cdist" style="font-weight:bold;white-space:nowrap;">${fmtDist(d)}</div>
+      `;
+      row.onclick = () => {
+        state.selectedContactId = e.id;
+        audio.beep(660, 0.03, 0.09);
+        renderContactsTab(body, true);
+      };
+      listEl.appendChild(row);
+    });
+
+    const det = body.querySelector('#edui-con-detail');
+    if (sel) {
+      const e = sel.e;
+      const dockObj = P61 ? P61.odock : P3?.dock;
+      let extraHtml = '';
+      if (e.type === 'STATION' && P3) {
+        const inRange = sel.d <= 7500 && !ship.supercruise;
+        const cleared = dockObj?.status === 'CLEARED';
+        extraHtml = `
+          <div class="edui-kv"><span>CLEARANCE RANGE</span><span style="color:${inRange ? '#38ff7a' : '#ff6666'}">${inRange ? 'IN RANGE (<7.5KM)' : 'TOO FAR'}</span></div>
+          <div class="edui-kv"><span>DOCK STATUS</span><span>${dockObj?.status || 'NONE'}</span></div>
+          <button class="edui-btn ${cleared ? '' : 'green'}" id="edui-con-dock" ${(!inRange && !cleared) ? 'disabled' : ''}>
+            ${cleared ? `CANCEL PAD ${dockObj.pad?.label || '01'} [8]` : 'REQUEST DOCKING [8]'}
+          </button>
+          ${cleared ? `<button class="edui-btn cyan" id="edui-con-auto">${dockObj.autoMode === 'DOCK' ? 'CANCEL AUTO-DOCK [9]' : 'ENGAGE AUTO-DOCK [9]'}</button>` : ''}
+        `;
+      } else if (e._p4Pirate) {
+        const p = e._p4Pirate;
+        extraHtml = `
+          <div class="edui-kv"><span>LEGAL STATUS</span><span style="color:#ff4444">WANTED</span></div>
+          <div class="edui-kv"><span>BOUNTY</span><span style="color:#38ff7a">${fmtCr(p.bounty)}</span></div>
+          <div class="edui-kv"><span>SHIELDS / HULL</span><span>${Math.round((p.shields / p.maxShields) * 100)}% / ${Math.round((p.hull / p.maxHull) * 100)}%</span></div>
+          <button class="edui-btn red" id="edui-con-sub">INSPECT SUB-TARGETS</button>
+        `;
+      } else if (e.type === 'CARGO' && P4) {
+        extraHtml = `<button class="edui-btn cyan" id="edui-con-scoop">${P4.combat.cargoScoop ? 'CLOSE CARGO SCOOP [O]' : 'DEPLOY CARGO SCOOP [O]'}</button>`;
+      }
+
+      det.innerHTML = `
+        <div style="font-size:13px;font-weight:bold;color:#fff;">${escHtml(e.name)}</div>
+        <div style="font-size:10px;color:#38d9ff;">${escHtml(e.type)}</div>
+        <div class="edui-kv"><span>DISTANCE</span><span id="hf161-cdet-dist">${fmtDist(sel.d)}</span></div>
+        <button class="edui-btn cyan" id="edui-con-lock">◈ LOCK TARGET</button>
+        ${extraHtml}
+      `;
+      det.querySelector('#edui-con-lock').onclick = () => { E.setTarget(e); audio.beep(840, 0.06, 0.15); E.pushInfo(`TARGET LOCKED // ${e.name}`, 'cyan'); renderContactsTab(body, true); };
+      det.querySelector('#edui-con-dock')?.addEventListener('click', () => { P3.requestOrCancelDocking(); renderContactsTab(body, true); });
+      det.querySelector('#edui-con-auto')?.addEventListener('click', () => { P3.toggleAutoDock(); closePanel(); });
+      det.querySelector('#edui-con-sub')?.addEventListener('click', () => { E.setTarget(e); state.activeTab.external = 'target'; renderTargetTab(body, true); });
+      det.querySelector('#edui-con-scoop')?.addEventListener('click', () => { P4.toggleCargoScoop(); renderContactsTab(body, true); });
+    }
+    listEl.scrollTop = prevScroll;
+    allowExtClear = false;
+  }
+
+  const SUBS = [
+    { key: 'powerPlant', label: 'POWER PLANT',       effect: '0% triggers critical reactor damage (2x hull dmg).' },
+    { key: 'thrusters',  label: 'THRUSTERS',         effect: '0% cripples target engines (-70% speed).' },
+    { key: 'shields',    label: 'SHIELD GENERATOR',  effect: '0% disables enemy shield regeneration.' },
+    { key: 'weapons',    label: 'HARDPOINTS',        effect: '0% disables hostile weapon fire.' },
+    { key: 'fsd',        label: 'FRAME SHIFT DRIVE', effect: '0% prevents target escape.' }
+  ];
+
+  function renderTargetTab(body, force = false) {
+    const tgt = E.getTarget();
+    const prevScroll = body.querySelector('#edui-sub-list')?.scrollTop || 0;
+
+    clearBodyHard(body);
+    body.dataset.hfTab = 'target';
+    body.dataset.hfStruct = tgt?.id || 'none';
+
+    if (!tgt || tgt.isStarSystem || tgt.type !== 'SHIP') {
+      rawSetHtml.call(body, `
+        <div style="padding:26px;text-align:center;opacity:0.8;font-size:12px;">
+          <div style="font-size:14px;color:#38d9ff;margin-bottom:8px;">NO VESSEL TARGETED</div>
+          <div>Lock any ship via <b>CONTACTS</b>, <b>[T] Target Ahead</b>, or <b>[/] Target Pirate</b> to pinpoint internal subsystems.</div>
+        </div>
+      `);
+      allowExtClear = false;
+      return;
+    }
+
+    const p = tgt._p4Pirate;
+    if (p && !tgt._eduiSub) tgt._eduiSub = { powerPlant: 100, thrusters: 100, shields: 100, weapons: 100, fsd: 100 };
+    const sub = tgt._eduiSub || { powerPlant: 100, thrusters: 100, shields: 100, weapons: 100, fsd: 100 };
+    const shdPct = p ? Math.round((p.shields / p.maxShields) * 100) : 100;
+    const hullPct = p ? Math.round((p.hull / p.maxHull) * 100) : 100;
+    const activeMeta = SUBS.find(s => s.key === state.selectedSubKey) || SUBS[0];
+
+    rawSetHtml.call(body, `
+      <div class="edui-split">
+        <div class="edui-col-list" id="edui-sub-list"></div>
+        <div class="edui-col-detail">
+          <div style="font-size:13px;font-weight:bold;color:#fff;">${escHtml(tgt.name)}</div>
+          <div style="font-size:10px;color:${p ? '#ff4444' : '#38ff7a'};font-weight:bold;">${p ? `WANTED // ${fmtCr(p.bounty)}` : 'CLEAN VESSEL'}</div>
+          <div><div class="edui-kv"><span>SHIELDS</span><span>${shdPct}%</span></div><div class="edui-bar-wrap"><div class="edui-bar-fill cyan" style="width:${shdPct}%"></div></div></div>
+          <div><div class="edui-kv"><span>HULL INTEGRITY</span><span>${hullPct}%</span></div><div class="edui-bar-wrap"><div class="edui-bar-fill" style="width:${hullPct}%"></div></div></div>
+          <div style="margin-top:6px;padding:8px;background:rgba(56,217,255,0.08);border:1px solid rgba(56,217,255,0.35);font-size:10px;line-height:1.45;">
+            <div style="color:#38d9ff;font-weight:bold;">TARGETED SUBSYSTEM:</div>
+            <div style="color:#fff;margin:2px 0;">${activeMeta.label} (${Math.round(sub[activeMeta.key])}%)</div>
+            <div style="opacity:0.85;">${activeMeta.effect}</div>
+          </div>
+        </div>
+      </div>
+    `);
+
+    const listEl = body.querySelector('#edui-sub-list');
+    SUBS.forEach(s => {
+      const hp = Math.round(sub[s.key]);
+      const isSel = state.selectedSubKey === s.key;
+      const row = document.createElement('div');
+      row.className = 'edui-row' + (isSel ? ' selected locked' : '');
+      row.innerHTML = `
+        <div style="flex:1;">
+          <div>${isSel ? '⊕ ' : ''}${s.label}</div>
+          <div class="edui-bar-wrap" style="height:5px;"><div class="edui-bar-fill ${hp <= 0 ? 'red' : (hp < 50 ? '' : 'green')}" style="width:${hp}%"></div></div>
+        </div>
+        <div style="min-width:64px;text-align:right;color:${hp <= 0 ? '#ff3b3b' : (hp < 50 ? '#ffaa44' : '#38ff7a')};font-weight:bold;">${hp <= 0 ? 'OFFLINE' : hp + '%'}</div>
+      `;
+      row.onclick = () => {
+        state.selectedSubKey = s.key;
+        audio.beep(860, 0.05, 0.14);
+        E.pushInfo(`SUB-TARGET LOCKED // ${s.label}`, 'cyan');
+        renderTargetTab(body, true);
+      };
+      listEl.appendChild(row);
+    });
+    listEl.scrollTop = prevScroll;
+    allowExtClear = false;
+  }
+
+  // Register our scroll-stable External Panel [1] directly onto Phase 7's engine
+  UI.registerPanel('external', {
+    title: 'EXTERNAL PANEL // LEFT',
+    tabs: [
+      { id: 'nav',          label: 'NAVIGATION',   render: (b) => renderNavTab(b, false) },
+      { id: 'transactions', label: 'TRANSACTIONS', render: (b) => renderTransactionsTab(b, false) },
+      { id: 'contacts',     label: 'CONTACTS',     render: (b) => renderContactsTab(b, false) },
+      { id: 'target',       label: 'TARGET',       render: (b) => renderTargetTab(b, false) }
+    ]
+  });
+
+  // Keyboard scrolling ([PageUp/PageDown] or [U/O] when External Navigation tab is open)
+  window.addEventListener('keydown', (e) => {
+    if (state.activePanel !== 'external' || state.activeTab.external !== 'nav') return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+    const listEl = document.getElementById('edui-nav-rows');
+    if (!listEl || !latestNavItems.length) return;
+
+    if (e.code === 'KeyU' || e.code === 'KeyO' || e.code === 'PageUp' || e.code === 'PageDown' || e.code === 'Enter') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const idx = latestNavItems.findIndex(i => i.id === state.selectedNavId);
+      if (e.code === 'Enter' && idx >= 0) {
+        lockNavItem(latestNavItems[idx]);
+        syncNavLive(extBody);
+        return;
+      }
+      const delta = (e.code === 'KeyO' || e.code === 'PageDown') ? 1 : -1;
+      const next = Math.max(0, Math.min(latestNavItems.length - 1, (idx < 0 ? 0 : idx) + delta));
+      const item = latestNavItems[next];
+      state.selectedNavId = item.id;
+      audio.beep(660, 0.03, 0.09);
+      const row = listEl.querySelector(`.edui-row[data-nid="${CSS.escape(item.id)}"]`);
+      listEl.querySelectorAll('.edui-row').forEach(r => r.classList.toggle('selected', r === row));
+      row?.scrollIntoView({ block: 'nearest' });
+      renderNavDetail(document.getElementById('edui-nav-detail'), item);
+    }
+  }, true);
+
+  E.pushInfo('NAV PANEL SCROLL FIX APPLIED // SMOOTH WHEEL, DRAG & IN-PLACE UPDATES', 'cyan');
+})();
+</script>
   
 </body>
 </html>
