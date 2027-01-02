@@ -32196,6 +32196,884 @@ E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE R
   E.pushInfo('ZERO-LAG GRAPHICS OVERHAUL ONLINE // PMREM REFLECTIONS, SKY DOME & TERRAIN GRIT', 'cyan');
 })();
 </script>
+<!-- =========================================================================
+     PHASE 18 (APPEND-ONLY PATCH): LOW-LAG PBR TEXTURE OVERHAUL
+     - Planets & Moons: Crisp PBR Albedo + Specular Ocean/Ice Roughness Maps +
+       Bump Maps + Glowing Coastal City Lights (Terrestrial) & Magma Fissures
+       (Volcanic) — generated asynchronously 1 body/frame (zero jump stutter)
+     - Space Stations: Shared 512x512 Beveled Armor PBR (Coriolis / Outpost /
+       Bulkheads) & Ceramic Habitation PBR (Orbis / Ocellus) with panel bevels,
+       rivets, vents, hazard stripes, roughness & lit window emissive maps
+     - Your Ship & Cockpit:
+         * 3rd-Person [F11] & Parked Planetary Ship: Symmetrical aerospace UVs,
+           panel seams, heat tiles, vents, bump/roughness & live Phase 9 Livery
+         * 1st-Person V-Frame Cockpit: Fine brushed-metal & carbon-weave PBR
+         * NPC / Pirate Ships: Shared tactical armored plating texture
+     - 4x Anisotropic Filtering, automatic [F7] Ultra/Simple sync & full VRAM
+       disposal on every hyperspace jump.
+     Paste directly before </body>.
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
 
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE TEXTURE OVERHAUL] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P5  = window.ELITE_PHASE5 || null;
+  const P62 = window.ELITE_VISUAL_OVERHAUL || null;
+  const P9  = window.ELITE_OUTFITTING_LIVERY || null;
+  const PL  = window.ELITE_PLANETARY || null;
+
+  const { scene, camera, renderer, ship } = E;
+  const CONST_LS = 299792458;
+  const MAX_ANISO = Math.min(4, renderer.capabilities?.getMaxAnisotropy?.() || 1);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeNoise2D(seedStr) {
+    const rng = createPRNG(seedStr);
+    const perm = new Uint8Array(512);
+    for (let i = 0; i < 256; i++) perm[i] = i;
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+    }
+    for (let i = 0; i < 256; i++) perm[i + 256] = perm[i];
+    const vals = new Float32Array(256);
+    for (let i = 0; i < 256; i++) vals[i] = rng();
+    const fade = (t) => t * t * (3 - 2 * t);
+    const lerp = (a, b, t) => a + (b - a) * t;
+
+    function n2(x, y, px = 256) {
+      const xi = Math.floor(x), yi = Math.floor(y);
+      const xf = fade(x - xi), yf = fade(y - yi);
+      const x0 = ((xi % px) + px) % px & 255;
+      const x1 = (((xi + 1) % px) + px) % px & 255;
+      const y0 = yi & 255, y1 = (yi + 1) & 255;
+      return lerp(
+        lerp(vals[perm[perm[x0] + y0]], vals[perm[perm[x1] + y0]], xf),
+        lerp(vals[perm[perm[x0] + y1]], vals[perm[perm[x1] + y1]], xf),
+        yf
+      );
+    }
+    return (x, y, oct = 4, px = 256) => {
+      let s = 0, a = 0.5, f = 1, norm = 0;
+      for (let i = 0; i < oct; i++) {
+        s += n2(x * f, y * f, px * f) * a;
+        norm += a; a *= 0.5; f *= 2;
+      }
+      return s / norm;
+    };
+  }
+
+  function prepTex(canvas, repeatX = 1, repeatY = 1, isColor = true) {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    if (repeatX !== 1 || repeatY !== 1) tex.repeat.set(repeatX, repeatY);
+    tex.anisotropy = MAX_ANISO;
+    if (isColor) tex.encoding = THREE.sRGBEncoding;
+    return tex;
+  }
+
+  /* =========================================================================
+     1. SHARED STATION & COCKPIT PBR TEXTURES (BAKED ONCE AT STARTUP)
+     ========================================================================= */
+  // A. Heavy Armored Station Hull PBR (Coriolis, Outpost, Bulkheads, Sponsons)
+  function buildStationArmorPBR() {
+    const S = 512;
+    const dC = document.createElement('canvas'); dC.width = S; dC.height = S;
+    const bC = document.createElement('canvas'); bC.width = S; bC.height = S;
+    const rC = document.createElement('canvas'); rC.width = S; rC.height = S;
+    const eC = document.createElement('canvas'); eC.width = S; eC.height = S;
+    const d = dC.getContext('2d'), b = bC.getContext('2d'), r = rC.getContext('2d'), e = eC.getContext('2d');
+
+    d.fillStyle = '#2d3540'; d.fillRect(0, 0, S, S);
+    b.fillStyle = '#787878'; b.fillRect(0, 0, S, S);
+    r.fillStyle = '#b4b4b4'; r.fillRect(0, 0, S, S);
+    e.fillStyle = '#000000'; e.fillRect(0, 0, S, S);
+
+    const rng = createPRNG('P18-STATION-ARMOR');
+
+    // Layered beveled steel plates + contrasting metallic roughness + rivets
+    for (let y = 0; y < S; y += 32) {
+      let x = 0;
+      while (x < S) {
+        const w = Math.min(S - x, rng() > 0.45 ? 64 : (rng() > 0.5 ? 32 : 96));
+        const h = 32;
+        const base = Math.floor(46 + rng() * 34);
+        const warmShift = rng() > 0.8 ? 8 : 0;
+        d.fillStyle = `rgb(${base + warmShift}, ${base + 5 + warmShift * 0.5}, ${base + 14})`;
+        d.fillRect(x + 2, y + 2, w - 4, h - 4);
+
+        // Crisp 1px top/left bevel highlight & bottom/right groove shadow (instant low-poly depth!)
+        d.fillStyle = 'rgba(255,255,255,0.12)';
+        d.fillRect(x + 2, y + 2, w - 4, 1);
+        d.fillRect(x + 2, y + 2, 1, h - 4);
+        d.fillStyle = 'rgba(0,0,0,0.45)';
+        d.fillRect(x + 2, y + h - 3, w - 4, 2);
+        d.fillRect(x + w - 3, y + 2, 2, h - 4);
+
+        // Bump height & specular roughness contrast per plate
+        const bVal = Math.floor(115 + rng() * 80);
+        b.fillStyle = `rgb(${bVal},${bVal},${bVal})`;
+        b.fillRect(x + 2, y + 2, w - 4, h - 4);
+        b.strokeStyle = '#181818'; b.lineWidth = 2;
+        b.strokeRect(x + 1, y + 1, w - 2, h - 2);
+
+        const rVal = Math.floor(90 + rng() * 115); // Mix of brushed metal & matte armor
+        r.fillStyle = `rgb(${rVal},${rVal},${rVal})`;
+        r.fillRect(x + 2, y + 2, w - 4, h - 4);
+
+        // Corner rivets
+        d.fillStyle = 'rgba(210,225,240,0.22)';
+        d.fillRect(x + 5, y + 5, 2, 2);
+        d.fillRect(x + w - 7, y + 5, 2, 2);
+        d.fillRect(x + 5, y + h - 7, 2, 2);
+        d.fillRect(x + w - 7, y + h - 7, 2, 2);
+
+        // Recessed radiator vents & technical hatches
+        const feat = rng();
+        if (feat > 0.72 && w >= 64) {
+          d.fillStyle = '#181e26';
+          d.fillRect(x + 10, y + 7, w - 20, h - 14);
+          b.fillStyle = '#282828';
+          b.fillRect(x + 10, y + 7, w - 20, h - 14);
+          r.fillStyle = '#d8d8d8';
+          r.fillRect(x + 10, y + 7, w - 20, h - 14);
+          // Louver slats
+          d.fillStyle = '#384454';
+          for (let lx = x + 13; lx < x + w - 13; lx += 5) d.fillRect(lx, y + 9, 2, h - 18);
+        } else if (feat < 0.28) {
+          // Lit observation windows (warm habitat gold + occasional cyan ops decks)
+          const cyan = rng() > 0.74;
+          e.fillStyle = cyan ? '#4ce4ff' : '#ffd48a';
+          const count = Math.min(6, Math.floor((w - 14) / 8));
+          for (let k = 0; k < count; k++) {
+            if (rng() > 0.22) e.fillRect(x + 7 + k * 8, y + 12, 5, 3);
+          }
+          // Glossy glass roughness
+          r.fillStyle = '#282828';
+          r.fillRect(x + 6, y + 11, w - 12, 5);
+        }
+        x += w;
+      }
+    }
+
+    // Major heavy girder cross-seams + subtle amber caution stripes
+    d.strokeStyle = '#141920'; d.lineWidth = 5;
+    d.strokeRect(2, 2, S - 4, S - 4);
+    d.beginPath(); d.moveTo(0, 256); d.lineTo(S, 256); d.moveTo(256, 0); d.lineTo(256, S); d.stroke();
+    d.fillStyle = 'rgba(255, 145, 35, 0.36)';
+    for (let sx = 8; sx < S; sx += 24) d.fillRect(sx, 251, 10, 3);
+    e.fillStyle = 'rgba(255, 130, 30, 0.45)';
+    e.fillRect(0, 255, S, 2);
+
+    return {
+      map: prepTex(dC, 1, 1, true),
+      bumpMap: prepTex(bC, 1, 1, false),
+      roughnessMap: prepTex(rC, 1, 1, false),
+      emissiveMap: prepTex(eC, 1, 1, true)
+    };
+  }
+
+  // B. Sleek White Ceramic Habitation PBR (Orbis & Ocellus Starports)
+  function buildStationWhitePBR() {
+    const S = 512;
+    const dC = document.createElement('canvas'); dC.width = S; dC.height = S;
+    const bC = document.createElement('canvas'); bC.width = S; bC.height = S;
+    const rC = document.createElement('canvas'); rC.width = S; rC.height = S;
+    const eC = document.createElement('canvas'); eC.width = S; eC.height = S;
+    const d = dC.getContext('2d'), b = bC.getContext('2d'), r = rC.getContext('2d'), e = eC.getContext('2d');
+
+    d.fillStyle = '#c8d2de'; d.fillRect(0, 0, S, S);
+    b.fillStyle = '#a0a0a0'; b.fillRect(0, 0, S, S);
+    r.fillStyle = '#787878'; r.fillRect(0, 0, S, S);
+    e.fillStyle = '#000000'; e.fillRect(0, 0, S, S);
+
+    const rng = createPRNG('P18-STATION-WHITE');
+    for (let y = 0; y < S; y += 64) {
+      for (let x = 0; x < S; x += 64) {
+        const shade = Math.floor(188 + rng() * 34);
+        d.fillStyle = `rgb(${shade}, ${shade + 5}, ${shade + 12})`;
+        d.fillRect(x + 2, y + 2, 60, 60);
+        d.strokeStyle = 'rgba(40,52,68,0.45)'; d.lineWidth = 2;
+        d.strokeRect(x + 1, y + 1, 62, 62);
+        b.strokeStyle = '#303030'; b.lineWidth = 2;
+        b.strokeRect(x + 1, y + 1, 62, 62);
+
+        const rv = Math.floor(68 + rng() * 55);
+        r.fillStyle = `rgb(${rv},${rv},${rv})`;
+        r.fillRect(x + 2, y + 2, 60, 60);
+
+        if (rng() > 0.52) {
+          // Dark panoramic glass band + warm lit interior cabins
+          d.fillStyle = '#1b2430';
+          d.fillRect(x + 8, y + 24, 48, 12);
+          r.fillStyle = '#202020';
+          r.fillRect(x + 8, y + 24, 48, 12);
+          e.fillStyle = rng() > 0.3 ? '#ffe0a6' : '#52e0ff';
+          for (let wx = x + 11; wx < x + 52; wx += 9) {
+            if (rng() > 0.25) e.fillRect(wx, y + 27, 6, 5);
+          }
+        }
+      }
+    }
+    // High-tech cyan accent band
+    d.fillStyle = '#2b394a'; d.fillRect(0, 248, S, 16);
+    e.fillStyle = 'rgba(56, 217, 255, 0.55)'; e.fillRect(0, 254, S, 3);
+
+    return {
+      map: prepTex(dC, 2, 2, true),
+      bumpMap: prepTex(bC, 2, 2, false),
+      roughnessMap: prepTex(rC, 2, 2, false),
+      emissiveMap: prepTex(eC, 2, 2, true)
+    };
+  }
+
+  // C. Brushed Carbon-Alloy Cockpit PBR (bright-neutral so Phase 9 Trim tint stays accurate!)
+  function buildCockpitCarbonPBR() {
+    const S = 256;
+    const dC = document.createElement('canvas'); dC.width = S; dC.height = S;
+    const bC = document.createElement('canvas'); bC.width = S; bC.height = S;
+    const rC = document.createElement('canvas'); rC.width = S; rC.height = S;
+    const d = dC.getContext('2d'), b = bC.getContext('2d'), r = rC.getContext('2d');
+
+    // Fine carbon-fiber / brushed alloy weave (values 205–250 so material.color tints cleanly)
+    d.fillStyle = '#e0e3e8'; d.fillRect(0, 0, S, S);
+    b.fillStyle = '#808080'; b.fillRect(0, 0, S, S);
+    r.fillStyle = '#8c8c8c'; r.fillRect(0, 0, S, S);
+
+    for (let y = 0; y < S; y += 4) {
+      for (let x = 0; x < S; x += 4) {
+        const alt = ((x >> 2) + (y >> 2)) & 1;
+        d.fillStyle = alt ? '#f2f5fa' : '#cfd5de';
+        d.fillRect(x, y, 4, 2);
+        b.fillStyle = alt ? '#9e9e9e' : '#646464';
+        b.fillRect(x, y, 4, 2);
+        r.fillStyle = alt ? '#6e6e6e' : '#a8a8a8';
+        r.fillRect(x, y, 4, 2);
+      }
+    }
+    // Subtle industrial panel seams & bolt dots
+    d.strokeStyle = 'rgba(70,80,95,0.45)'; d.lineWidth = 2;
+    d.strokeRect(2, 2, S - 4, S - 4);
+    d.beginPath(); d.moveTo(0, 128); d.lineTo(S, 128); d.stroke();
+    b.strokeStyle = '#242424'; b.lineWidth = 2;
+    b.strokeRect(2, 2, S - 4, S - 4);
+    b.beginPath(); b.moveTo(0, 128); b.lineTo(S, 128); b.stroke();
+
+    return {
+      map: prepTex(dC, 3, 3, true),
+      bumpMap: prepTex(bC, 3, 3, false),
+      roughnessMap: prepTex(rC, 3, 3, false)
+    };
+  }
+
+  // D. Shared Aerospace Ship Panel Bump & Roughness Maps (256x256, symmetrical left-to-right!)
+  function buildShipSurfacePBR() {
+    const S = 256;
+    const bC = document.createElement('canvas'); bC.width = S; bC.height = S;
+    const rC = document.createElement('canvas'); rC.width = S; rC.height = S;
+    const b = bC.getContext('2d'), r = rC.getContext('2d');
+
+    b.fillStyle = '#909090'; b.fillRect(0, 0, S, S);
+    r.fillStyle = '#787878'; r.fillRect(0, 0, S, S);
+
+    // Symmetrical aerospace hull seams, fuselage spine, wing flaps & heat-shield tiles
+    const symRect = (x, y, w, h, bCol, rCol) => {
+      b.fillStyle = bCol; b.fillRect(x, y, w, h); b.fillRect(S - x - w, y, w, h);
+      r.fillStyle = rCol; r.fillRect(x, y, w, h); r.fillRect(S - x - w, y, w, h);
+    };
+    const symStroke = (x, y, w, h) => {
+      b.strokeStyle = '#222222'; b.lineWidth = 2;
+      b.strokeRect(x, y, w, h); b.strokeRect(S - x - w, y, w, h);
+    };
+
+    // Wing panels & control surfaces
+    symRect(14, 48, 74, 130, '#a8a8a8', '#6e6e6e');
+    symStroke(14, 48, 74, 130);
+    symStroke(24, 96, 56, 72);
+    // Center fuselage armor spine
+    b.fillStyle = '#b8b8b8'; b.fillRect(92, 18, 72, 215);
+    b.strokeStyle = '#1e1e1e'; b.lineWidth = 2; b.strokeRect(92, 18, 72, 215);
+    r.fillStyle = '#5c5c5c'; r.fillRect(92, 18, 72, 215);
+    // Heat-shield intake louvers near rear thrusters
+    for (let y = 185; y < 236; y += 8) {
+      symRect(36, y, 42, 4, '#363636', '#c8c8c8');
+    }
+    // Nose sensor access hatches
+    symStroke(102, 28, 22, 34);
+
+    return {
+      bumpMap: prepTex(bC, 1, 1, false),
+      roughnessMap: prepTex(rC, 1, 1, false)
+    };
+  }
+
+  const SHARED = {
+    stationArmor: buildStationArmorPBR(),
+    stationWhite: buildStationWhitePBR(),
+    cockpit:      buildCockpitCarbonPBR(),
+    shipPBR:      buildShipSurfacePBR(),
+    shipPaintCache: new Map() // paintId -> CanvasTexture (cached lazily on demand)
+  };
+
+  /* =========================================================================
+     2. PLAYER SHIP (3RD-PERSON [F11], PARKED SHIP & COCKPIT) & NPC TEXTURES
+     ========================================================================= */
+  function getShipLiveryTexture(paintId) {
+    if (SHARED.shipPaintCache.has(paintId)) return SHARED.shipPaintCache.get(paintId);
+    const paint = P9?.PAINT_JOBS?.find(p => p.id === paintId) || {
+      id: 'stock', base: '#647282', sec: '#2d3540', acc: '#ff8822', pat: 'panel'
+    };
+
+    const S = 256;
+    const c = document.createElement('canvas'); c.width = S; c.height = S;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = paint.base; ctx.fillRect(0, 0, S, S);
+
+    // Paint pattern (mirrored cleanly left-to-right across fuselage)
+    if (paint.pat === 'stripe') {
+      ctx.fillStyle = paint.sec; ctx.fillRect(88, 0, 80, S);
+      ctx.fillStyle = paint.acc; ctx.fillRect(80, 0, 7, S); ctx.fillRect(169, 0, 7, S);
+    } else if (paint.pat === 'chevron') {
+      ctx.fillStyle = paint.sec;
+      ctx.beginPath(); ctx.moveTo(0, 170); ctx.lineTo(128, 70); ctx.lineTo(S, 170); ctx.lineTo(S, 225); ctx.lineTo(128, 125); ctx.lineTo(0, 225); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = paint.acc; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.moveTo(0, 162); ctx.lineTo(128, 62); ctx.lineTo(S, 162); ctx.stroke();
+    } else if (paint.pat === 'hazard') {
+      ctx.fillStyle = paint.sec; ctx.fillRect(0, 185, S, 71);
+      ctx.fillStyle = paint.acc;
+      for (let x = -S; x < S * 2; x += 26) {
+        ctx.beginPath(); ctx.moveTo(x, 185); ctx.lineTo(x + 12, 185); ctx.lineTo(x - 10, S); ctx.lineTo(x - 22, S); ctx.closePath(); ctx.fill();
+      }
+    } else if (paint.pat === 'camo') {
+      [[16,32,68,54],[152,44,74,50],[34,116,86,62],[138,136,88,64],[78,186,98,52]].forEach(([x, y, w, h], i) => {
+        ctx.fillStyle = i % 2 === 0 ? paint.sec : paint.acc; ctx.fillRect(x, y, w, h);
+      });
+    } else if (paint.pat === 'grid') {
+      ctx.strokeStyle = paint.acc; ctx.lineWidth = 2;
+      for (let i = 0; i <= S; i += 24) {
+        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, S); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(S, i); ctx.stroke();
+      }
+    } else if (paint.pat === 'nebula') {
+      const g = ctx.createRadialGradient(128, 95, 14, 128, 128, 160);
+      g.addColorStop(0, paint.acc); g.addColorStop(0.45, paint.base); g.addColorStop(1, paint.sec);
+      ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+    } else {
+      // Crisp factory two-tone side panels + center accent
+      ctx.fillStyle = paint.sec; ctx.fillRect(0, 0, 52, S); ctx.fillRect(S - 52, 0, 52, S);
+      ctx.fillStyle = paint.acc; ctx.fillRect(52, 0, 4, S); ctx.fillRect(S - 56, 0, 4, S);
+    }
+
+    // Subtle aerospace panel shading, rivets & rear heat-scorch gradient
+    ctx.strokeStyle = 'rgba(0,0,0,0.34)'; ctx.lineWidth = 1.5;
+    ctx.strokeRect(92, 18, 72, 215);
+    ctx.strokeRect(14, 48, 74, 130); ctx.strokeRect(S - 88, 48, 74, 130);
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.fillRect(93, 19, 70, 1); ctx.fillRect(15, 49, 72, 1); ctx.fillRect(S - 87, 49, 72, 1);
+
+    const scorch = ctx.createLinearGradient(0, 195, 0, S);
+    scorch.addColorStop(0, 'rgba(0,0,0,0)');
+    scorch.addColorStop(1, 'rgba(10,12,16,0.52)');
+    ctx.fillStyle = scorch; ctx.fillRect(0, 195, S, 61);
+
+    // Wingtip accent bars
+    ctx.fillStyle = paint.acc;
+    ctx.fillRect(6, 120, 12, 48); ctx.fillRect(S - 18, 120, 12, 48);
+
+    const tex = prepTex(c, 1, 1, true);
+    SHARED.shipPaintCache.set(paintId, tex);
+    return tex;
+  }
+
+  function applySymmetricalShipUVs(geo) {
+    if (!geo?.attributes?.position || geo._p18ShipUV) return;
+    geo.computeBoundingBox();
+    const bb = geo.boundingBox;
+    const pos = geo.attributes.position;
+    const uvs = new Float32Array(pos.count * 2);
+    const sx = Math.max(0.01, bb.max.x - bb.min.x);
+    const sy = Math.max(0.01, bb.max.y - bb.min.y);
+    for (let i = 0; i < pos.count; i++) {
+      uvs[i * 2]     = clamp((pos.getX(i) - bb.min.x) / sx, 0, 1);
+      uvs[i * 2 + 1] = clamp((pos.getY(i) - bb.min.y) / sy, 0, 1);
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo._p18ShipUV = true;
+  }
+
+  function upgradePlayerShipMesh(group) {
+    if (!group) return;
+    const hull = group.children.find(c => c.isMesh && c.geometry?.type === 'ConeGeometry');
+    if (!hull || !hull.material) return;
+
+    applySymmetricalShipUVs(hull.geometry);
+    const paintId = P3?.cmdr?.livery?.paint || 'stock';
+    const paint = P9?.PAINT_JOBS?.find(p => p.id === paintId);
+    const ultra = P62 ? P62.vState.ultra : true;
+
+    const mat = hull.material;
+    if (mat._p18PaintId !== paintId || mat._p18Ultra !== ultra) {
+      mat.map = getShipLiveryTexture(paintId);
+      mat.bumpMap = ultra ? SHARED.shipPBR.bumpMap : null;
+      mat.bumpScale = 0.28;
+      mat.roughnessMap = ultra ? SHARED.shipPBR.roughnessMap : null;
+      mat.metalness = paint ? paint.metal : 0.54;
+      mat.roughness = paint ? paint.rough : 0.46;
+      mat.flatShading = false;
+      mat.color.setHex(0xffffff); // Prevent double-darkening on colored livery map!
+      mat._p18PaintId = paintId;
+      mat._p18Ultra = ultra;
+      mat.needsUpdate = true;
+    } else if (mat.color.getHex() !== 0xffffff) {
+      mat.color.setHex(0xffffff);
+    }
+  }
+
+  function upgradeCockpitTextures() {
+    const canopy = camera.getObjectByName('p5-dynamic-canopy');
+    if (!canopy) return;
+    const ultra = P62 ? P62.vState.ultra : true;
+    canopy.traverse(ch => {
+      if (!ch.isMesh || !ch.material || ch.material.type !== 'MeshStandardMaterial') return;
+      if (ch.material._p18Cockpit === ultra) return;
+      ch.material.map = ultra ? SHARED.cockpit.map : null;
+      ch.material.bumpMap = ultra ? SHARED.cockpit.bumpMap : null;
+      ch.material.bumpScale = 0.008;
+      ch.material.roughnessMap = ultra ? SHARED.cockpit.roughnessMap : null;
+      ch.material._p18Cockpit = ultra;
+      ch.material.needsUpdate = true;
+    });
+  }
+
+  function upgradeNpcShips(sys) {
+    if (!sys?.entities) return;
+    const ultra = P62 ? P62.vState.ultra : true;
+    for (let i = 0; i < sys.entities.length; i++) {
+      const e = sys.entities[i];
+      if (e.type !== 'SHIP' || !e.mesh || e._p18Npc === ultra) continue;
+      const hull = e.mesh.children.find(c => c.isMesh && c.geometry?.type === 'ConeGeometry');
+      if (hull?.material) {
+        applySymmetricalShipUVs(hull.geometry);
+        hull.material.bumpMap = ultra ? SHARED.shipPBR.bumpMap : null;
+        hull.material.bumpScale = 0.4;
+        hull.material.roughnessMap = ultra ? SHARED.shipPBR.roughnessMap : null;
+        hull.material.needsUpdate = true;
+      }
+      e._p18Npc = ultra;
+    }
+  }
+
+  /* =========================================================================
+     3. SPACE STATION PBR TEXTURE OVERHAUL (ALL 4 ARCHETYPES)
+     ========================================================================= */
+  function addBoxUVsIfMissing(geo, tileScale = 380) {
+    if (!geo?.attributes?.position) return;
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    const pos = geo.attributes.position, norm = geo.attributes.normal;
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const nx = Math.abs(norm.getX(i)), ny = Math.abs(norm.getY(i)), nz = Math.abs(norm.getZ(i));
+      uvs[i * 2]     = (nx >= ny && nx >= nz) ? z / tileScale : x / tileScale;
+      uvs[i * 2 + 1] = (ny >= nx && ny >= nz) ? z / tileScale : y / tileScale;
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+
+  function upgradeStationTextures(sys) {
+    const st = sys?.station;
+    if (!st || !st.mesh) return;
+    const ultra = P62 ? P62.vState.ultra : true;
+    if (st._p18TexUltra === ultra && st._p18TexDone) return;
+
+    // 1. Primary Coriolis Armored Hull (children[0])
+    const hull = st.mesh.children[0];
+    if (hull?.isMesh && hull.visible && hull.material) {
+      addBoxUVsIfMissing(hull.geometry, 360);
+      hull.material.map = SHARED.stationArmor.map;
+      hull.material.bumpMap = ultra ? SHARED.stationArmor.bumpMap : null;
+      hull.material.bumpScale = 18;
+      hull.material.roughnessMap = ultra ? SHARED.stationArmor.roughnessMap : null;
+      hull.material.emissive = new THREE.Color(0xffffff);
+      hull.material.emissiveMap = SHARED.stationArmor.emissiveMap;
+      hull.material.emissiveIntensity = 0.85;
+      hull.material.roughness = 0.62;
+      hull.material.metalness = 0.66;
+      hull.material.needsUpdate = true;
+    }
+
+    // 2. Upgrade Exterior Armor, Bulkheads, Orbis/Ocellus White Hulls & Outpost Trusses
+    st.mesh.traverse(ch => {
+      if (!ch.isMesh || !ch.material || ch === hull) return;
+      const mat = ch.material;
+      if (mat.type !== 'MeshStandardMaterial' || mat.map) return; // Skip already-textured walls, signs & solar panels
+
+      const col = mat.color;
+      const lum = col ? (col.r * 0.3 + col.g * 0.59 + col.b * 0.11) : 0.2;
+      if (lum > 0.55) {
+        // Sleek White Ceramic Orbis / Ocellus Habitation Hull
+        mat.map = SHARED.stationWhite.map;
+        mat.bumpMap = ultra ? SHARED.stationWhite.bumpMap : null;
+        mat.bumpScale = 10;
+        mat.roughnessMap = ultra ? SHARED.stationWhite.roughnessMap : null;
+        mat.emissive = new THREE.Color(0xffffff);
+        mat.emissiveMap = SHARED.stationWhite.emissiveMap;
+        mat.emissiveIntensity = 0.72;
+        mat.color.setHex(0xffffff);
+      } else {
+        // Dark Armored Bulkheads, Sponsons, Corridors & Truss Cores
+        if (!ch.geometry?.attributes?.uv) addBoxUVsIfMissing(ch.geometry, 240);
+        mat.map = SHARED.stationArmor.map;
+        mat.bumpMap = ultra ? SHARED.stationArmor.bumpMap : null;
+        mat.bumpScale = 9;
+        mat.roughnessMap = ultra ? SHARED.stationArmor.roughnessMap : null;
+        mat.color.setHex(0xd8e0ea);
+      }
+      mat.needsUpdate = true;
+    });
+
+    st._p18TexDone = true;
+    st._p18TexUltra = ultra;
+  }
+
+  /* =========================================================================
+     4. STREAMED PBR PLANET & MOON TEXTURE UPGRADER (1 BODY / FRAME, 0 LAG!)
+     ========================================================================= */
+  const pQueue = [];
+  const sysPlanetTextures = [];
+  let lastTexSys = null;
+
+  function disposeSysPlanetTextures() {
+    sysPlanetTextures.forEach(t => { try { t.dispose(); } catch (_) {} });
+    sysPlanetTextures.length = 0;
+    pQueue.length = 0;
+  }
+
+  function classifyPlanetKind(p, sys) {
+    const distLs = p.pos.length() / CONST_LS;
+    const rng = createPRNG(`TYPE-${sys.name}-${p.name}`);
+    if (p.radius > 1.35e7) return 'GAS';
+    if (distLs >= 250 && distLs <= 620 && rng() > 0.36) return 'TERRESTRIAL';
+    if (distLs > 780 && rng() > 0.38) return 'ICY';
+    if (distLs < 245 && rng() > 0.38) return 'VOLCANIC';
+    return 'ROCKY';
+  }
+
+  function buildPlanetPBRMaps(kind, baseHex, seedStr, hasCities, W = 512, H = 256) {
+    const dC = document.createElement('canvas'); dC.width = W; dC.height = H;
+    const bC = document.createElement('canvas'); bC.width = W; bC.height = H;
+    const rC = document.createElement('canvas'); rC.width = W; rC.height = H;
+    const needEmis = hasCities || kind === 'VOLCANIC';
+    const eC = needEmis ? document.createElement('canvas') : null;
+    if (eC) { eC.width = W; eC.height = H; }
+
+    const dCtx = dC.getContext('2d'), bCtx = bC.getContext('2d'), rCtx = rC.getContext('2d');
+    const eCtx = eC ? eC.getContext('2d') : null;
+    const dImg = dCtx.createImageData(W, H), bImg = bCtx.createImageData(W, H), rImg = rCtx.createImageData(W, H);
+    const eImg = eCtx ? eCtx.createImageData(W, H) : null;
+    const dd = dImg.data, bd = bImg.data, rd = rImg.data, ed = eImg?.data;
+
+    const base = new THREE.Color(baseHex);
+    const br = base.r * 255, bg = base.g * 255, bb = base.b * 255;
+    const fbm = makeNoise2D(`P18-PLN-${seedStr}`);
+    const rng = createPRNG(`P18-FEAT-${seedStr}`);
+
+    const stormU = 0.22 + rng() * 0.56, stormV = 0.32 + rng() * 0.36;
+    const craters = [];
+    if (kind === 'ROCKY' || kind === 'ICY' || kind === 'VOLCANIC') {
+      const cnt = W <= 256 ? 26 : 34;
+      for (let i = 0; i < cnt; i++) {
+        craters.push({ u: rng(), v: 0.12 + rng() * 0.76, r: 0.012 + rng() * 0.042 });
+      }
+    }
+
+    for (let y = 0; y < H; y++) {
+      const v = y / H;
+      const polar = Math.abs(v - 0.5) * 2.0;
+      for (let x = 0; x < W; x++) {
+        const u = x / W;
+        const idx = (y * W + x) * 4;
+        let r = br, g = bg, b = bb, hV = 128, rV = 220, er = 0, eg = 0, eb = 0;
+
+        if (kind === 'GAS') {
+          const warp = fbm(u * 6, v * 6, 3, 6) * 0.095;
+          const bands = Math.sin((v + warp) * Math.PI * 13.5) * 0.5 + 0.5;
+          const fine  = fbm(u * 16, (v + warp) * 20, 4, 16);
+          const swirl = fbm(u * 10 + fine * 0.4, v * 12, 3, 10);
+          const mixB  = clamp(bands * 0.58 + fine * 0.24 + swirl * 0.18, 0, 1);
+
+          r = br * (0.48 + mixB * 0.76) + fine * 34;
+          g = bg * (0.46 + mixB * 0.72) + (1 - mixB) * 28;
+          b = bb * (0.54 + mixB * 0.64) + swirl * 26;
+
+          const sd = Math.hypot((u - stormU) * 1.45, (v - stormV) * 2.9);
+          if (sd < 0.095) {
+            const st = Math.pow(1 - sd / 0.095, 1.3);
+            r += st * 78; g += st * 34; b -= st * 18;
+          }
+          hV = Math.floor(116 + fine * 32);
+          rV = Math.floor(170 + (1 - mixB) * 45);
+
+        } else if (kind === 'TERRESTRIAL') {
+          const elev = fbm(u * 7, v * 3.5, 4, 7);
+          const det  = fbm(u * 20, v * 10, 3, 20);
+          if (polar > 0.82 - det * 0.09) {
+            // Crisp polar ice cap
+            r = 228; g = 238; b = 248; hV = 152; rV = 115;
+          } else if (elev < 0.50) {
+            // Deep sapphire ocean -> bright turquoise coastal shelves (glossy roughness!)
+            const shelf = clamp((elev - 0.36) / 0.14, 0, 1);
+            r = 10 + shelf * 28;
+            g = 36 + shelf * 88 + (elev / 0.5) * 24;
+            b = 98 + shelf * 76 + (elev / 0.5) * 32;
+            hV = 92;
+            rV = 42; // Shiny specular ocean glint!
+          } else {
+            const land = clamp((elev - 0.50) / 0.50, 0, 1);
+            if (land < 0.30) {
+              r = 38 + det * 40; g = 98 + det * 48; b = 42 + det * 20;
+            } else if (land < 0.66) {
+              r = 128 + det * 46; g = 110 + det * 36; b = 68 + det * 22;
+            } else {
+              r = 158 + land * 75; g = 158 + land * 75; b = 166 + land * 75;
+            }
+            hV = Math.floor(126 + land * 124 + det * 18);
+            rV = land > 0.78 ? 145 : 235;
+
+            // Golden coastal metropolitan city clusters on inhabited terrestrial worlds!
+            if (hasCities && land > 0.01 && land < 0.24 && polar < 0.68) {
+              const city = fbm(u * 28 + 4.1, v * 14 + 2.3, 3, 28);
+              if (city > 0.69) {
+                const lum = clamp((city - 0.69) * 6.5, 0, 1);
+                er = 255 * lum; eg = 185 * lum; eb = 92 * lum;
+              }
+            }
+          }
+
+        } else if (kind === 'VOLCANIC') {
+          const n = fbm(u * 8, v * 4, 4, 8);
+          const crack = Math.abs(fbm(u * 14 + 2.1, v * 7 + 1.3, 3, 14) - 0.5);
+          const lava = clamp(1 - crack * 15, 0, 1);
+          r = 34 + n * 48; g = 28 + n * 34; b = 28 + n * 30;
+          hV = Math.floor(95 + n * 130 - lava * 60);
+          rV = lava > 0.25 ? 60 : Math.floor(190 + n * 55);
+          if (lava > 0.22) {
+            const heat = clamp((lava - 0.22) / 0.78, 0, 1);
+            r += heat * 220; g += heat * 92; b += heat * 12;
+            er = 255 * heat; eg = 110 * heat * heat; eb = 12 * heat;
+          }
+
+        } else if (kind === 'ICY') {
+          const n = fbm(u * 8, v * 4, 4, 8);
+          const rift = Math.abs(fbm(u * 16, v * 8, 3, 16) - 0.5);
+          const line = clamp(1 - rift * 11, 0, 1);
+          r = 166 + n * 66 - line * 52;
+          g = 198 + n * 50 - line * 22;
+          b = 228 + n * 28;
+          hV = Math.floor(124 + n * 76 - line * 58);
+          rV = Math.floor(85 + n * 70 - line * 45);
+
+        } else {
+          // ROCKY / HIGH METAL CONTENT
+          const n = fbm(u * 8, v * 4, 4, 8);
+          const ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
+          const strata = Math.sin(v * 34 + n * 5) * 0.5 + 0.5;
+          r = br * (0.44 + n * 0.80) + ridge * 28 + strata * 12;
+          g = bg * (0.42 + n * 0.76) + ridge * 20 + strata * 9;
+          b = bb * (0.40 + n * 0.72) + ridge * 16 + strata * 7;
+          hV = Math.floor(90 + n * 125 + ridge * 35);
+          rV = ridge > 0.72 ? 135 : 230; // Subtle metallic glint along ridges
+        }
+
+        // Sharp double-rimmed impact craters
+        if (craters.length) {
+          for (let ci = 0; ci < craters.length; ci++) {
+            const cr = craters[ci];
+            let du = Math.abs(u - cr.u); if (du > 0.5) du = 1 - du;
+            const dC = Math.hypot(du * 2.0, v - cr.v);
+            if (dC < cr.r) {
+              const t = dC / cr.r;
+              if (t < 0.76) { r *= 0.76; g *= 0.76; b *= 0.76; hV = Math.max(18, hV - 52); }
+              else { r *= 1.18; g *= 1.18; b *= 1.18; hV = Math.min(255, hV + 46); }
+            }
+          }
+        }
+
+        dd[idx] = clamp(r, 0, 255); dd[idx + 1] = clamp(g, 0, 255); dd[idx + 2] = clamp(b, 0, 255); dd[idx + 3] = 255;
+        bd[idx] = bd[idx + 1] = bd[idx + 2] = clamp(hV, 0, 255); bd[idx + 3] = 255;
+        rd[idx] = rd[idx + 1] = rd[idx + 2] = clamp(rV, 0, 255); rd[idx + 3] = 255;
+        if (ed) { ed[idx] = clamp(er, 0, 255); ed[idx + 1] = clamp(eg, 0, 255); ed[idx + 2] = clamp(eb, 0, 255); ed[idx + 3] = 255; }
+      }
+    }
+
+    dCtx.putImageData(dImg, 0, 0);
+    bCtx.putImageData(bImg, 0, 0);
+    rCtx.putImageData(rImg, 0, 0);
+    if (eCtx && eImg) eCtx.putImageData(eImg, 0, 0);
+
+    const out = {
+      map: prepTex(dC, 1, 1, true),
+      bumpMap: prepTex(bC, 1, 1, false),
+      roughnessMap: prepTex(rC, 1, 1, false),
+      emissiveMap: eC ? prepTex(eC, 1, 1, true) : null
+    };
+    sysPlanetTextures.push(out.map, out.bumpMap, out.roughnessMap);
+    if (out.emissiveMap) sysPlanetTextures.push(out.emissiveMap);
+    return out;
+  }
+
+  function applyPBRToBody(ent, sys) {
+    if (!ent?.mesh) return;
+    const ultra = P62 ? P62.vState.ultra : true;
+
+    if (ent.type === 'PLANET') {
+      const first = ent.mesh.children[0];
+      // Phase 6.2 wraps surface at bodyGroup.children[1]; fallback to first if bare mesh
+      const surfMesh = (first?.isGroup && first.name === 'p62-planet-body') ? first.children[1] : first;
+      if (!surfMesh?.isMesh || !surfMesh.material) return;
+
+      const colorTag = (first?.isGroup && first.children[0]?.material?.color) ? first.children[0].material.color.getHex() : 0x7b8c9e;
+      const kind = classifyPlanetKind(ent, sys);
+      const inhabited = sys.data?.economy !== 'Uninhabited' && !!sys.station && kind === 'TERRESTRIAL';
+      const maps = buildPlanetPBRMaps(kind, colorTag, `${sys.name}-${ent.name}`, inhabited, 512, 256);
+
+      const mat = surfMesh.material;
+      if (mat.map) mat.map.dispose();
+      if (mat.bumpMap) mat.bumpMap.dispose();
+      mat.map = maps.map;
+      mat.bumpMap = ultra ? maps.bumpMap : null;
+      mat.bumpScale = ent.radius * (kind === 'GAS' ? 0.0025 : 0.018);
+      mat.roughnessMap = ultra ? maps.roughnessMap : null;
+      mat.roughness = 1.0; // Driven cleanly by roughnessMap!
+      mat.metalness = kind === 'TERRESTRIAL' ? 0.14 : (kind === 'ROCKY' ? 0.10 : 0.04);
+      if (maps.emissiveMap) {
+        mat.emissive = new THREE.Color(0xffffff);
+        mat.emissiveMap = maps.emissiveMap;
+        mat.emissiveIntensity = kind === 'VOLCANIC' ? 1.15 : 0.55;
+      }
+      mat.needsUpdate = true;
+      ent._p18Done = true;
+
+    } else if (ent.type === 'MOON') {
+      const mat = ent.mesh.material;
+      if (!mat) return;
+      const arch = ent._igMoon?.arch || 'ROCKY';
+      const kind = arch === 'ICY' ? 'ICY' : (arch === 'VOLCANIC' ? 'VOLCANIC' : 'ROCKY');
+      const hex = ent._igMoon?.hex || '#8f857b';
+      const maps = buildPlanetPBRMaps(kind, hex, `${sys.name}-${ent.name}`, false, 256, 128);
+
+      if (mat.map) mat.map.dispose();
+      mat.map = maps.map;
+      mat.bumpMap = ultra ? maps.bumpMap : null;
+      mat.bumpScale = ent.radius * 0.022;
+      mat.roughnessMap = ultra ? maps.roughnessMap : null;
+      mat.roughness = 1.0;
+      mat.metalness = arch === 'METALLIC' ? 0.36 : 0.06;
+      if (maps.emissiveMap) {
+        mat.emissive = new THREE.Color(0xffffff);
+        mat.emissiveMap = maps.emissiveMap;
+        mat.emissiveIntensity = 1.05;
+      }
+      mat.needsUpdate = true;
+      ent._p18Done = true;
+    }
+  }
+
+  function queueBodiesForSystem(sys) {
+    if (!sys?.entities) return;
+    for (const e of sys.entities) {
+      if ((e.type === 'PLANET' || e.type === 'MOON') && !e._p18Done && !pQueue.includes(e)) {
+        pQueue.push(e);
+      }
+    }
+  }
+
+  /* =========================================================================
+     5. LIGHTWEIGHT RENDER & TICK SYNC (1 BODY/FRAME STREAMING + [F11] SYNC)
+     ========================================================================= */
+  let cached3PShip = null;
+  function getThirdPersonShip() {
+    if (cached3PShip && cached3PShip.parent === scene) return cached3PShip;
+    cached3PShip = scene.children.find(
+      ch => ch.isGroup && ch.name === '' && ch.children.length === 4 && ch.children[0]?.geometry?.type === 'ConeGeometry'
+    ) || null;
+    return cached3PShip;
+  }
+
+  // Keep 3rd-person ship livery & color synced right before render (~0.001 ms)
+  const prevRender = renderer.render.bind(renderer);
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera) {
+      const m3p = getThirdPersonShip();
+      if (m3p && m3p.visible) upgradePlayerShipMesh(m3p);
+    }
+    return prevRender(s, c);
+  };
+
+  let scanTick = 0;
+  E.addTickHook((dt) => {
+    const sys = E.getSystem();
+    if (sys !== lastTexSys) {
+      disposeSysPlanetTextures();
+      lastTexSys = sys;
+      queueBodiesForSystem(sys);
+    }
+
+    // Stream at most 1 planet or moon PBR texture per frame -> zero hyperspace lag!
+    if (pQueue.length > 0 && ship.fsdState !== 'WITCHSPACE') {
+      const next = pQueue.shift();
+      if (sys?.entities?.includes(next) && !next._p18Done) {
+        applyPBRToBody(next, sys);
+      }
+    }
+
+    scanTick += dt;
+    if (scanTick < 0.4) return;
+    scanTick = 0;
+
+    if (sys) {
+      queueBodiesForSystem(sys); // Picks up Phase 8 moons if spawned after initial tick
+      upgradeStationTextures(sys);
+      upgradeNpcShips(sys);
+    }
+    upgradeCockpitTextures();
+
+    if (PL?.surf?.parkedShipMesh) {
+      upgradePlayerShipMesh(PL.surf.parkedShipMesh);
+    }
+  });
+
+  // Initial pass
+  const initSys = E.getSystem();
+  lastTexSys = initSys;
+  queueBodiesForSystem(initSys);
+  upgradeStationTextures(initSys);
+  upgradeCockpitTextures();
+
+  window.ELITE_TEXTURE_OVERHAUL = { SHARED, getShipLiveryTexture, upgradeStationTextures, upgradeCockpitTextures };
+  E.pushInfo('PBR TEXTURE OVERHAUL ONLINE // PLANETS, STATIONS & SHIP PLATING UPGRADED', 'cyan');
+})();
+</script>
+  
 </body>
 </html>
