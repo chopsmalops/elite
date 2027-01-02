@@ -33074,6 +33074,889 @@ E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE R
   E.pushInfo('PBR TEXTURE OVERHAUL ONLINE // PLANETS, STATIONS & SHIP PLATING UPGRADED', 'cyan');
 })();
 </script>
-  
+  <!-- =========================================================================
+     PHASE 19 (APPEND-ONLY PATCH):
+     1. COMMODITIES PLOT BUTTON FIX (Regional Market Intel, Reliable Laden/
+        Fallback Routing, Instant Button & In-Modal Route Banner Feedback)
+     2. STARPORT LAUNCH [8]/[9] FIX (Departing [8]/[9] Auto-Launches out of
+        port instead of re-docking + One-Click AUTO-LAUNCH button in Services)
+     3. MATTE COCKPIT & ENTRANCE FIX (Removes shiny/glossy glare on ship
+        interior struts/dash and starport mail-slot / toaster rack / bulkheads)
+     4. UPGRADED STARPORT INTERIOR (Layered Economy Megacity Walls, Concentric
+        Rear Control Hub, Overhead Girders, Distant Pad Holos 05–12, Volumetric
+        Light Cones & 1-Draw-Call Animated Interior Highway Traffic)
+     5. PERFORMANCE OPTIMISATIONS & BUGFIXES (Static Matrix Freezing, Cached
+        Comms DOM Updates, DPR Cap, Visible Docked Toasts, Zero Texture Churn)
+     Paste directly before </body> (as the very last script).
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E  = window.ELITE_PHASE2;
+  const P3 = window.ELITE_PHASE3;
+  if (!E || !P3 || typeof THREE === 'undefined') {
+    console.warn('[ELITE PHASE 19] Requires ELITE_PHASE2 and ELITE_PHASE3.');
+    return;
+  }
+
+  const P5  = window.ELITE_PHASE5 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const P62 = window.ELITE_VISUAL_OVERHAUL || null;
+  const IG  = window.ELITE_INFINITE_GALAXIES || null;
+  const TRD = window.ELITE_TRADE_OVERHAUL || null;
+  const PL  = window.ELITE_PLANETARY || null;
+  const P18 = window.ELITE_TEXTURE_OVERHAUL || null;
+  const UI  = window.ELITE_TRUE_UI || null;
+
+  const { scene, camera, renderer, ship, galaxy, audio, gmap } = E;
+  const { cmdr } = P3;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const distLy = (a, b) => Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  const getGalKey = () => (IG?.ig?.activeCoords ? IG.ig.activeCoords.join(',') : '0,0,0');
+  const getDockObj = () => (P61 ? P61.odock : P3.dock);
+  const isDocked = () => getDockObj().status === 'DOCKED';
+  const spEl = document.getElementById('p3-starport');
+  const spBody = document.getElementById('p3-sp-body');
+  const spTabs = spEl?.querySelector('.p3-sp-tabs');
+
+  /* =========================================================================
+     1. COMMODITIES PLOT BUTTON FIX + REGIONAL INTEL + LIVE ROUTE BANNER
+     ========================================================================= */
+  function seedRegionalPriceBook() {
+    if (!TRD?.buildMarketForSystem || !cmdr) return;
+    if (!cmdr.priceBook || typeof cmdr.priceBook !== 'object') cmdr.priceBook = {};
+
+    const gk = getGalKey();
+    const curSys = E.getSystem()?.data;
+    if (!curSys) return;
+
+    // Populate up to 16 nearest inhabited starports in the current galaxy so every
+    // commodity has genuine best-sell data (including in newly jumped-to galaxies!)
+    const regional = galaxy
+      .filter(s => s.stationName)
+      .sort((a, b) => distLy(curSys, a) - distLy(curSys, b))
+      .slice(0, 16);
+
+    let added = false;
+    regional.forEach(s => {
+      const stKey = `${gk}|${s.id}`;
+      if (cmdr.priceBook[stKey] && cmdr.priceBook[stKey].prices && Object.keys(cmdr.priceBook[stKey].prices).length > 8) {
+        return;
+      }
+      const mkt = TRD.buildMarketForSystem(s, gk);
+      const prices = {};
+      mkt.rows.forEach(r => {
+        if (r.rare && r.stock === 0) return;
+        prices[r.id] = { b: r.buyPrice, s: r.sellPrice, k: r.stock, d: r.demand, n: r.name };
+      });
+      cmdr.priceBook[stKey] = {
+        galKey: gk, sysId: s.id, sysName: s.name, stationName: s.stationName,
+        economy: s.economy, security: s.security, stateId: mkt.state.id,
+        coords: { ...s.coords }, ts: Date.now(), prices
+      };
+      added = true;
+    });
+    if (added) P3.saveCmdr?.();
+  }
+
+  function runAStarRoute(curSys, destSys, maxRange) {
+    if (!curSys || !destSys || curSys.id === destSys.id) return [];
+    const byId = new Map(galaxy.map(s => [s.id, s]));
+    const open = new Set([curSys.id]);
+    const came = new Map();
+    const g = new Map([[curSys.id, 0]]);
+    const f = new Map([[curSys.id, distLy(curSys, destSys)]]);
+
+    while (open.size) {
+      let curId = null, best = Infinity;
+      for (const id of open) {
+        const v = f.get(id) ?? Infinity;
+        if (v < best) { best = v; curId = id; }
+      }
+      if (curId === destSys.id) {
+        const path = [];
+        let c = destSys.id;
+        while (c && c !== curSys.id) {
+          path.unshift(byId.get(c));
+          c = came.get(c);
+        }
+        return path;
+      }
+      open.delete(curId);
+      const node = byId.get(curId);
+      if (!node) continue;
+      for (const nb of galaxy) {
+        if (nb.id === curId) continue;
+        const d = distLy(node, nb);
+        if (d > maxRange) continue;
+        const tg = (g.get(curId) ?? Infinity) + d + 2.5;
+        if (tg < (g.get(nb.id) ?? Infinity)) {
+          came.set(nb.id, curId);
+          g.set(nb.id, tg);
+          f.set(nb.id, tg + distLy(nb, destSys));
+          open.add(nb.id);
+        }
+      }
+    }
+    return null;
+  }
+
+  function plotReliableTradeRoute(destSysId, clickedBtn = null) {
+    const curSys = E.getSystem()?.data;
+    if (!curSys) return false;
+
+    // Resolve destination by ID, or fall back to priceBook name match across expanded galaxies
+    let destObj = galaxy.find(s => s.id === destSysId);
+    if (!destObj && cmdr?.priceBook) {
+      const rec = Object.values(cmdr.priceBook).find(e => e.galKey === getGalKey() && e.sysId === destSysId);
+      if (rec) destObj = galaxy.find(s => s.name === rec.sysName);
+    }
+    if (!destObj) {
+      audio.beep(240, 0.14, 0.2);
+      E.pushInfo('TARGET SYSTEM NOT IN CURRENT GALAXY', 'warn');
+      return false;
+    }
+    if (destObj.id === curSys.id) {
+      audio.beep(480, 0.08, 0.14);
+      E.pushInfo(`ALREADY AT ${destObj.name}`, 'cyan');
+      return true;
+    }
+
+    const unladenMax = P5 ? P5.getActiveSpec().jumpRange : 7.80;
+    const ladenMax   = TRD?.getLadenJumpRange ? TRD.getLadenJumpRange() : unladenMax;
+
+    // 1. Try true Laden Jump Range first
+    let path = runAStarRoute(curSys, destObj, ladenMax);
+    let note = `${ladenMax.toFixed(2)} LY LADEN`;
+
+    // 2. If cargo weight made one hop slightly too wide, fall back cleanly so PLOT always works!
+    if (!path) {
+      path = runAStarRoute(curSys, destObj, unladenMax);
+      if (path) {
+        note = `UNLADEN ROUTE — LIGHTEN CARGO OR UPGRADE FSD TO JUMP`;
+      } else {
+        // 3. Final fallback: minimum-hop bridge range so player always gets a visible destination lock
+        path = runAStarRoute(curSys, destObj, Math.max(unladenMax * 1.4, 12.0)) || [destObj];
+        note = `DIRECT LOCK (${distLy(curSys, destObj).toFixed(1)} LY — FSD UPGRADE REQ.)`;
+      }
+    }
+
+    // Commit route into Phase 2's live activeRoute & lockedJumpSys cleanly
+    if (gmap?.cb?.onLock) gmap.cb.onLock(path[0]);
+    const liveRoute = gmap?.cb?.route ? gmap.cb.route() : null;
+    if (liveRoute) {
+      liveRoute.length = 0;
+      liveRoute.push(...path);
+    }
+    gmap?.rebuildRoute?.();
+    gmap?.refreshInsp?.();
+
+    audio.beep(960, 0.08, 0.18);
+    audio.speak(`Route plotted to ${destObj.name}. ${path.length} ${path.length === 1 ? 'jump' : 'jumps'}`);
+    E.pushInfo(`TRADE ROUTE PLOTTED (${path.length} HOP${path.length > 1 ? 'S' : ''}) → ${destObj.name} // NEXT: ${path[0].name}`, 'cyan');
+
+    if (clickedBtn) {
+      clickedBtn.textContent = '✓ PLOTTED';
+      clickedBtn.classList.remove('cyan');
+      clickedBtn.classList.add('green');
+    }
+    updateMarketRouteBanner(note);
+    return true;
+  }
+
+  function updateMarketRouteBanner(extraNote = '') {
+    if (!spBody) return;
+    let banner = document.getElementById('p19-mkt-route-bar');
+    const host = document.getElementById('trd-content-host');
+    if (!host) return;
+
+    const rt = gmap?.cb?.route ? gmap.cb.route() : [];
+    if (!rt.length) {
+      if (banner) banner.style.display = 'none';
+      return;
+    }
+
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'p19-mkt-route-bar';
+      banner.style.cssText = [
+        'display:flex', 'justify-content:space-between', 'align-items:center', 'gap:10px', 'flex-wrap:wrap',
+        'padding:8px 12px', 'margin-bottom:10px',
+        'border:1px solid #38ff7a', 'background:rgba(12, 38, 24, 0.72)',
+        'font-size:11px', 'color:#d8ffe8'
+      ].join(';');
+      spBody.insertBefore(banner, host);
+    }
+
+    banner.style.display = 'flex';
+    const curName = E.getSystem()?.name || 'HERE';
+    const chain = [curName, ...rt.map(s => s.name)].join(' → ');
+    banner.innerHTML = `
+      <div>
+        <b style="color:#38ff7a">◈ ACTIVE TRADE ROUTE (${rt.length} ${rt.length === 1 ? 'JUMP' : 'JUMPS'}):</b>
+        <span style="color:#fff;margin-left:4px;">${escHtml(chain)}</span>
+        ${extraNote ? `<div style="font-size:9.5px;color:#5ee3ff;margin-top:2px;">${escHtml(extraNote)}</div>` : ''}
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="p3-sbtn cyan" id="p19-rt-map">VIEW IN GALAXY MAP</button>
+        <button class="p3-sbtn" id="p19-rt-clr">CLEAR</button>
+      </div>
+    `;
+    banner.querySelector('#p19-rt-map').onclick = () => { gmap.open(); if (rt[rt.length - 1]) gmap.select(rt[rt.length - 1]); };
+    banner.querySelector('#p19-rt-clr').onclick = () => { gmap.cb.onClear(); gmap.rebuildRoute(); updateMarketRouteBanner(); };
+  }
+
+  // Capture-phase delegation on #p3-sp-body so EVERY [data-plot] button in Market & Trade Computer works reliably!
+  spBody?.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('[data-plot]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    plotReliableTradeRoute(btn.dataset.plot, btn);
+  }, true);
+
+  // Wrap Phase 11 Market renderer to ensure regional intel is seeded & Route Banner always shows
+  if (TRD?.renderOverhauledMarket) {
+    const origRenderMkt = TRD.renderOverhauledMarket;
+    const enhancedRenderMkt = function () {
+      seedRegionalPriceBook();
+      origRenderMkt();
+      updateMarketRouteBanner();
+    };
+    TRD.renderOverhauledMarket = enhancedRenderMkt;
+    TRD.plotLadenRouteTo = (sysObj) => plotReliableTradeRoute(sysObj?.id);
+
+    const mktBtn = spEl?.querySelector('.p3-tab[data-tab="market"]');
+    if (mktBtn && spTabs) {
+      mktBtn.onclick = () => {
+        spTabs.querySelectorAll('.p3-tab').forEach(b => b.classList.remove('active'));
+        mktBtn.classList.add('active');
+        audio.beep(760, 0.04, 0.12);
+        enhancedRenderMkt();
+      };
+    }
+  }
+  seedRegionalPriceBook();
+
+  /* =========================================================================
+     2. FIX LAUNCHING FROM STARPORT ([8] & [9] AUTO-LAUNCH OUT, NEVER BACK TO PAD!)
+     ========================================================================= */
+  function isDepartingPort() {
+    if (PL?.surf?.active) return false;
+    const d = getDockObj();
+    if (!d) return false;
+    if (d.status === 'DEPARTING') return true;
+    const st = E.getSystem()?.station;
+    if (st && d.inBay && d.status !== 'CLEARED' && d.status !== 'DOCKED') return true;
+    return false;
+  }
+
+  function engageCleanAutoLaunch(toggleCancel = false) {
+    const d = getDockObj();
+    const st = E.getSystem()?.station;
+    if (!st || ship.supercruise) return;
+
+    if (d.autoMode === 'LAUNCH') {
+      if (toggleCancel) {
+        P3.dock.autoMode = 'OFF';
+        audio.beep(440, 0.1, 0.16);
+        audio.speak('Auto launch disengaged');
+        E.pushInfo('AUTO-LAUNCH CANCELLED // MANUAL FLIGHT', 'warn');
+      }
+      return;
+    }
+
+    // Engage Launch Autopilot via Patch 6.1's setter
+    d.status = 'DEPARTING';
+    d.inBay = true;
+    ship.flightAssist = true;
+    P3.dock.autoMode = 'LAUNCH';
+
+    // Smart Stage Selection: if already near or inside the mail-slot, fly straight out instead of reversing!
+    const rel = ship.pos.sub(st.pos);
+    const invQ = st.mesh.quaternion.clone().invert();
+    const sLoc = new THREE.Vector3(rel.x, rel.y, rel.z).applyQuaternion(invQ);
+    if (P61?.odock && sLoc.z > 240 && Math.hypot(sLoc.x, sLoc.y) < 130) {
+      P61.odock.autoStage = 'LAUNCH_EXIT';
+    }
+
+    audio.beep(880, 0.1, 0.2);
+    audio.speak('Auto launch engaged. Exiting starport');
+    E.pushInfo('AUTO-LAUNCH ENGAGED // EXITING MAIL-SLOT (PRESS [9] TO CANCEL)', 'cyan');
+  }
+
+  // Override P3 docking/auto-dock functions so ALL UI buttons & Panel [1] respect Departing state
+  const origReqDock = P3.requestOrCancelDocking;
+  P3.requestOrCancelDocking = function () {
+    if (isDepartingPort()) {
+      engageCleanAutoLaunch(false);
+      return;
+    }
+    return origReqDock();
+  };
+
+  const origToggleAuto = P3.toggleAutoDock;
+  P3.toggleAutoDock = function () {
+    if (isDepartingPort()) {
+      engageCleanAutoLaunch(true);
+      return;
+    }
+    return origToggleAuto();
+  };
+
+  // Intercept Keyboard [8] & [9] BEFORE Phase 3's closed-over listener when departing a port!
+  const p19HandledEvents = new WeakSet();
+  const prevPatchDesc = Object.getOwnPropertyDescriptor(KeyboardEvent.prototype, '_elitePatch');
+  Object.defineProperty(KeyboardEvent.prototype, '_elitePatch', {
+    configurable: true,
+    get() {
+      if (this.type === 'keydown' && !p19HandledEvents.has(this) &&
+          (this.code === 'Digit8' || this.code === 'Digit9') &&
+          isDepartingPort() && !gmap?.isOpen && !isDocked() &&
+          document.activeElement?.tagName !== 'INPUT') {
+        return true;
+      }
+      return prevPatchDesc?.get ? prevPatchDesc.get.call(this) : false;
+    },
+    set(v) { if (prevPatchDesc?.set) prevPatchDesc.set.call(this, v); }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat || document.activeElement?.tagName === 'INPUT' || gmap?.isOpen || isDocked()) return;
+    if ((e.code === 'Digit8' || e.code === 'Digit9') && isDepartingPort()) {
+      p19HandledEvents.add(e);
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      engageCleanAutoLaunch(e.code === 'Digit9');
+    }
+  }, true);
+
+  // Add One-Click "▶ AUTO-LAUNCH" button directly inside Starport Services next to "▲ LAUNCH SHIP"
+  const launchBtn = document.getElementById('p3-sp-launch');
+  if (spTabs && launchBtn && !document.getElementById('p19-sp-autolaunch')) {
+    const autoLaunchBtn = document.createElement('button');
+    autoLaunchBtn.className = 'p3-tab launch';
+    autoLaunchBtn.id = 'p19-sp-autolaunch';
+    autoLaunchBtn.style.marginLeft = '0';
+    autoLaunchBtn.textContent = '▶ AUTO-LAUNCH';
+    autoLaunchBtn.title = 'Undock and autopilot straight out the mail-slot';
+    autoLaunchBtn.onclick = () => {
+      if (PL?.surf?.active && PL.surf.servicesOpen) {
+        PL.startPlanetaryAutoLaunch();
+        return;
+      }
+      P3.undockAndLaunch();
+      engageCleanAutoLaunch(false);
+    };
+    spTabs.insertBefore(autoLaunchBtn, launchBtn.nextSibling);
+  }
+
+  /* =========================================================================
+     3. MATTE COCKPIT INTERIOR & LESS-SHINY STARPORT ENTRANCE
+     ========================================================================= */
+  function enforceMatteCockpit() {
+    [camera.getObjectByName('p5-dynamic-canopy'), camera.getObjectByName('p12-srv-cockpit')].forEach(grp => {
+      if (!grp) return;
+      grp.traverse(ch => {
+        if (!ch.isMesh || !ch.material || ch.material.type !== 'MeshStandardMaterial') return;
+        const m = ch.material;
+        m.roughness = 0.90;
+        m.metalness = 0.14;
+        m.roughnessMap = null;
+        m.envMapIntensity = 0.14;
+        if (m.bumpMap) m.bumpScale = 0.003;
+        m._p17Polished = true;
+        m._p18Cockpit = true;
+        m.needsUpdate = true;
+      });
+    });
+
+    // Soften camera cockpit fill light so there's zero glossy hotspot on the dash
+    camera.children.forEach(ch => {
+      if (ch.isPointLight && ch.distance <= 4.0) ch.intensity = 0.36;
+    });
+  }
+
+  // Keep matte cockpit even after Phase 18 or Livery updates
+  if (P18?.upgradeCockpitTextures) {
+    const origUpCock = P18.upgradeCockpitTextures;
+    P18.upgradeCockpitTextures = function () {
+      origUpCock();
+      enforceMatteCockpit();
+    };
+  }
+
+  function toneDownEntranceShine(station) {
+    if (!station?.mesh) return;
+    const bay = station._p61Upgraded?.interior;
+
+    // 1. Tone down Patch 6.2 exterior floodlight & face collars at mail-slot
+    const ext62 = station._p62ExtUpgraded;
+    if (ext62) {
+      ext62.traverse(ch => {
+        if (ch.isPointLight) ch.intensity = 0.48;
+        if (ch.isMesh && ch.material?.type === 'MeshStandardMaterial') {
+          ch.material.roughness = Math.max(ch.material.roughness, 0.84);
+          ch.material.metalness = Math.min(ch.material.metalness, 0.28);
+          ch.material.roughnessMap = null;
+          ch.material.envMapIntensity = 0.22;
+          ch.material.needsUpdate = true;
+        }
+      });
+    }
+
+    // 2. Make front bulkhead, mail-slot tunnel walls & toaster-rack matte weathered metal
+    if (bay) {
+      bay.traverse(ch => {
+        if (!ch.isMesh || !ch.material) return;
+        const m = ch.material;
+        if (m.type === 'MeshStandardMaterial') {
+          const nearSlot = ch.position.z >= 580;
+          if (nearSlot) {
+            m.roughness = 0.88;
+            m.metalness = 0.22;
+            m.roughnessMap = null;
+            m.envMapIntensity = 0.18;
+            m.needsUpdate = true;
+          }
+        }
+      });
+      // Soften cyan containment field plane so it doesn't look overly bright/glossy
+      if (station._p61Upgraded.forcefield?.material) {
+        station._p61Upgraded.forcefield.material.opacity = 0.13;
+      }
+    }
+
+    // 3. Also calm Coriolis outer hull specular glare slightly
+    const outerHull = station.mesh.children[0];
+    if (outerHull?.isMesh && outerHull.material?.type === 'MeshStandardMaterial') {
+      outerHull.material.roughness = 0.78;
+      outerHull.material.metalness = 0.36;
+      outerHull.material.envMapIntensity = 0.38;
+      outerHull.material.needsUpdate = true;
+    }
+  }
+
+  /* =========================================================================
+     4. RICH STARPORT INTERIOR GRAPHICS OVERHAUL (LOW-LAG, CACHED TEXTURES)
+     ========================================================================= */
+  const INTERIOR_THEMES = {
+    Agriculture: { base: '#19231d', panel: '#25332a', accent: '#38ff7a', warm: '#ffd594', park: true,  hubHex: 0x38ff7a, coneHex: 0xc8ffdd },
+    'High Tech': { base: '#0e1622', panel: '#182436', accent: '#38d9ff', warm: '#c4ecff', park: true,  hubHex: 0x38d9ff, coneHex: 0x8ce8ff },
+    Industrial:  { base: '#1d1916', panel: '#2a231e', accent: '#ff8a24', warm: '#ffbe6e', park: false, hubHex: 0xff8a24, coneHex: 0xffc482 },
+    Refinery:    { base: '#201613', panel: '#2e201b', accent: '#ff6618', warm: '#ffaa58', park: false, hubHex: 0xff6618, coneHex: 0xffa666 },
+    Extraction:  { base: '#1b1815', panel: '#28231e', accent: '#ffaa33', warm: '#ffd080', park: false, hubHex: 0xffaa33, coneHex: 0xffd28c }
+  };
+  const cachedWallTex = new Map();
+  const cachedHubTex  = new Map();
+
+  function getRichWallTexture(econ) {
+    const key = INTERIOR_THEMES[econ] ? econ : 'Industrial';
+    if (cachedWallTex.has(key)) return cachedWallTex.get(key);
+    const th = INTERIOR_THEMES[key];
+
+    const W = 1024, H = 512;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+
+    ctx.fillStyle = th.base;
+    ctx.fillRect(0, 0, W, H);
+
+    // 1. Structural bay tiers + matte armor panels with subtle AO shading
+    for (let y = 0; y < H; y += 64) {
+      for (let x = 0; x < W; x += 64) {
+        ctx.fillStyle = ((x / 64 + y / 64) % 2 === 0) ? th.panel : th.base;
+        ctx.fillRect(x + 2, y + 2, 60, 60);
+        ctx.fillStyle = 'rgba(0,0,0,0.38)';
+        ctx.fillRect(x, y, 64, 3);
+        ctx.fillRect(x, y, 3, 64);
+      }
+    }
+
+    // 2. Botanical park terraces on Agriculture & High Tech starports (matches Elite screenshot!)
+    if (th.park) {
+      for (let x = 24; x < W; x += 128) {
+        ctx.fillStyle = '#1d4026';
+        ctx.fillRect(x, 76, 84, 38);
+        ctx.fillRect(x + 12, 332, 76, 36);
+        ctx.fillStyle = '#2d683b';
+        for (let tx = x + 6; tx < x + 76; tx += 14) {
+          ctx.beginPath(); ctx.arc(tx, 95, 6, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.arc(tx + 8, 350, 5, 0, Math.PI * 2); ctx.fill();
+        }
+        // Bright park border lamps
+        ctx.fillStyle = th.warm;
+        ctx.fillRect(x, 74, 84, 2);
+        ctx.fillRect(x + 12, 330, 76, 2);
+      }
+    }
+
+    // 3. Dense multi-tier illuminated megacity windows & lit commercial concourses
+    for (let row = 0; row < 24; row++) {
+      const wy = row * 21 + 8;
+      if (row === 6 || row === 12 || row === 18) continue; // Highway ring lanes
+      for (let col = 0; col < 96; col++) {
+        const hash = (row * 53 + col * 31) % 13;
+        if (hash < 4) continue;
+        const wx = col * 10.6 + 2;
+        ctx.fillStyle = hash > 10 ? th.accent : (hash > 6 ? th.warm : '#ffffff');
+        ctx.globalAlpha = 0.24 + (hash % 5) * 0.14;
+        ctx.fillRect(wx, wy, 6, 3);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // 4. Three glowing circumferential service-highway bands & red traffic markers
+    [130, 256, 382].forEach(hy => {
+      ctx.fillStyle = '#0d1118';
+      ctx.fillRect(0, hy - 7, W, 14);
+      ctx.fillStyle = th.accent;
+      ctx.globalAlpha = 0.72;
+      ctx.fillRect(0, hy - 7, W, 2);
+      ctx.fillRect(0, hy + 5, W, 2);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#ff4433';
+      for (let rx = 12; rx < W; rx += 48) ctx.fillRect(rx, hy - 1, 8, 2);
+    });
+
+    // 5. Soft front & rear edge depth darkening (ambient occlusion gradient)
+    const ao = ctx.createLinearGradient(0, 0, 0, H);
+    ao.addColorStop(0.0, 'rgba(0,0,0,0.62)');
+    ao.addColorStop(0.14, 'rgba(0,0,0,0)');
+    ao.addColorStop(0.86, 'rgba(0,0,0,0)');
+    ao.addColorStop(1.0, 'rgba(0,0,0,0.68)');
+    ctx.fillStyle = ao;
+    ctx.fillRect(0, 0, W, H);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(3, 1);
+    tex.encoding = THREE.sRGBEncoding;
+    cachedWallTex.set(key, tex);
+    return tex;
+  }
+
+  function getRearHubTexture(econ) {
+    const key = INTERIOR_THEMES[econ] ? econ : 'Industrial';
+    if (cachedHubTex.has(key)) return cachedHubTex.get(key);
+    const th = INTERIOR_THEMES[key];
+
+    const S = 512, cx = 256, cy = 256;
+    const c = document.createElement('canvas'); c.width = S; c.height = S;
+    const ctx = c.getContext('2d');
+
+    ctx.fillStyle = '#11161f'; ctx.fillRect(0, 0, S, S);
+
+    // Concentric radial architectural hub inspired by the Elite screenshot!
+    const bg = ctx.createRadialGradient(cx, cy, 18, cx, cy, 250);
+    bg.addColorStop(0.0, '#ffe8c2');
+    bg.addColorStop(0.12, '#9e6b48');
+    bg.addColorStop(0.36, '#332924');
+    bg.addColorStop(0.68, '#1d222b');
+    bg.addColorStop(1.0, '#0c1017');
+    ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(cx, cy, 252, 0, Math.PI * 2); ctx.fill();
+
+    // 12 radial steel spokes + warm recessed control bays
+    ctx.strokeStyle = '#0d1118'; ctx.lineWidth = 7;
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * 44, cy + Math.sin(a) * 44);
+      ctx.lineTo(cx + Math.cos(a) * 250, cy + Math.sin(a) * 250); ctx.stroke();
+    }
+    // Concentric structural rings & glowing observation windows
+    [62, 118, 178, 232].forEach((r, idx) => {
+      ctx.strokeStyle = idx % 2 === 0 ? th.warm : th.accent;
+      ctx.lineWidth = idx === 0 ? 4 : 2.5;
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#0d1118'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.arc(cx, cy, r + 6, 0, Math.PI * 2); ctx.stroke();
+    });
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.encoding = THREE.sRGBEncoding;
+    cachedHubTex.set(key, tex);
+    return tex;
+  }
+
+  function makeMiniPadHoloTex(numStr) {
+    const c = document.createElement('canvas'); c.width = 96; c.height = 64;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = 'rgba(255, 130, 30, 0.14)'; ctx.fillRect(4, 4, 88, 56);
+    ctx.strokeStyle = 'rgba(255, 150, 50, 0.65)'; ctx.lineWidth = 3; ctx.strokeRect(4, 4, 88, 56);
+    ctx.fillStyle = '#ffbb66'; ctx.font = 'bold 34px Consolas, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(numStr, 48, 34);
+    const t = new THREE.CanvasTexture(c); t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+
+  // Animated interior traffic registry for the currently active station
+  const activeTraffic = { mesh: null, vehicles: [], stationMesh: null };
+  const _tMat4 = new THREE.Matrix4();
+  const _tPos  = new THREE.Vector3();
+  const _tQuat = new THREE.Quaternion();
+  const _tScale = new THREE.Vector3(1, 1, 1);
+
+  function upgradeStarportInterior(station, sysData) {
+    if (!station?.mesh || !station._p61Upgraded || station._p19InteriorDone) return;
+    const econ = sysData?.economy || 'Industrial';
+    const th = INTERIOR_THEMES[econ] || INTERIOR_THEMES.Industrial;
+    const bay = station._p61Upgraded.interior;
+
+    // 1. Replace Patch 6.1's flat wall texture & plain rear wall with rich megacity & concentric hub!
+    bay.children.forEach(ch => {
+      if (!ch.isMesh || !ch.geometry) return;
+      if (ch.geometry.type === 'CylinderGeometry' && ch.material?.side === THREE.BackSide) {
+        if (ch.material.map && !cachedWallTex.has(econ)) ch.material.map.dispose();
+        ch.material.map = getRichWallTexture(econ);
+        ch.material.needsUpdate = true;
+      } else if (ch.geometry.type === 'CircleGeometry' && ch.position.z < -500) {
+        ch.material.map = getRearHubTexture(econ);
+        ch.material.color.setHex(0xffffff);
+        ch.material.needsUpdate = true;
+      }
+    });
+
+    const addGroup = new THREE.Group();
+    addGroup.name = 'p19-bay-details';
+
+    const girderMat = new THREE.MeshStandardMaterial({ color: 0x262d38, roughness: 0.88, metalness: 0.25, envMapIntensity: 0.18 });
+    const deckMat   = new THREE.MeshStandardMaterial({ color: 0x1d232c, roughness: 0.90, metalness: 0.20, envMapIntensity: 0.16 });
+    const coneMat   = new THREE.MeshBasicMaterial({
+      color: th.coneHex, transparent: true, opacity: 0.055,
+      side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
+    });
+
+    // 2. Eight Heavy Longitudinal Overhead Spine Trusses (gives strong 3D tunnel perspective!)
+    const spineGeo = new THREE.BoxGeometry(10, 14, 1130);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const sp = new THREE.Mesh(spineGeo, girderMat);
+      sp.position.set(Math.cos(a) * 388, Math.sin(a) * 388, 20);
+      sp.rotation.z = a;
+      sp.matrixAutoUpdate = false; sp.updateMatrix();
+      addGroup.add(sp);
+    }
+
+    // 3. Elevated Circumferential Service Highway Decks (z = -280, +20, +310)
+    const hwyGeo = new THREE.TorusGeometry(378, 5.5, 5, 28);
+    [-280, 20, 310].forEach(hz => {
+      const h = new THREE.Mesh(hwyGeo, deckMat);
+      h.position.z = hz;
+      h.matrixAutoUpdate = false; h.updateMatrix();
+      addGroup.add(h);
+    });
+
+    // 4. Soft Volumetric Interior Light Cones beaming inward from floodlights (ultra-cheap atmosphere!)
+    const coneGeo = new THREE.ConeGeometry(54, 155, 8, 1, true);
+    [-320, -40, 240, 460].forEach(lz => {
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+        const cn = new THREE.Mesh(coneGeo, coneMat);
+        cn.position.set(Math.cos(a) * 316, Math.sin(a) * 316, lz);
+        cn.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(Math.cos(a), Math.sin(a), 0));
+        cn.matrixAutoUpdate = false; cn.updateMatrix();
+        addGroup.add(cn);
+      }
+    });
+
+    // 5. Decorative Distant Pad Numbers (05–12) around upper walls for grand scale
+    const extraPads = [
+      ['05', Math.PI * 0.25, 280], ['06', Math.PI * 0.75, 280],
+      ['07', -Math.PI * 0.25, -240], ['08', -Math.PI * 0.75, -240],
+      ['09', Math.PI * 0.25, -240], ['10', Math.PI * 0.75, -240],
+      ['11', -Math.PI * 0.25, 280], ['12', -Math.PI * 0.75, 280]
+    ];
+    extraPads.forEach(([lbl, ang, pz]) => {
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const sign = new THREE.Mesh(
+        new THREE.PlaneGeometry(42, 26),
+        new THREE.MeshBasicMaterial({
+          map: makeMiniPadHoloTex(lbl), transparent: true, opacity: 0.55,
+          side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
+        })
+      );
+      sign.position.set(ca * 338, sa * 338, pz);
+      sign.rotation.z = ang + Math.PI * 0.5;
+      sign.matrixAutoUpdate = false; sign.updateMatrix();
+      addGroup.add(sign);
+    });
+
+    // 6. Subtle Floating Atmospheric Haze Motes inside bay
+    const moteCount = 110;
+    const mPos = new Float32Array(moteCount * 3);
+    for (let i = 0; i < moteCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 40 + Math.random() * 310;
+      mPos[i * 3] = Math.cos(a) * r;
+      mPos[i * 3 + 1] = Math.sin(a) * r;
+      mPos[i * 3 + 2] = -500 + Math.random() * 1060;
+    }
+    const mGeo = new THREE.BufferGeometry();
+    mGeo.setAttribute('position', new THREE.BufferAttribute(mPos, 3));
+    const motes = new THREE.Points(mGeo, new THREE.PointsMaterial({
+      color: th.coneHex, size: 1.8, transparent: true, opacity: 0.26, depthWrite: false
+    }));
+    addGroup.add(motes);
+
+    // 7. Animated Interior Highway Traffic (36 glowing vehicles in 1 single InstancedMesh draw call!)
+    const vCount = 36;
+    const vGeo = new THREE.BoxGeometry(5, 3, 12);
+    const vMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const inst = new THREE.InstancedMesh(vGeo, vMat, vCount);
+    const vehicles = [];
+    const lanes = [-280, 20, 310];
+    const tmpCol = new THREE.Color();
+
+    for (let i = 0; i < vCount; i++) {
+      const laneZ = lanes[i % 3] + (i % 2 === 0 ? -3.5 : 3.5);
+      const dir = (i % 2 === 0) ? 1 : -1;
+      const ang = (i / vCount) * Math.PI * 2;
+      const spd = (0.09 + (i % 5) * 0.025) * dir;
+      vehicles.push({ ang, spd, z: laneZ, r: 372 });
+      tmpCol.setHex(dir > 0 ? 0xffd58a : 0xff4433); // Warm headlights vs red tail-lights!
+      inst.setColorAt(i, tmpCol);
+    }
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    addGroup.add(inst);
+
+    activeTraffic.mesh = inst;
+    activeTraffic.vehicles = vehicles;
+    activeTraffic.stationMesh = station.mesh;
+
+    bay.add(addGroup);
+    station._p19InteriorDone = true;
+
+    // Freeze static meshes inside Patch 6.1's interior for faster Three.js traversal
+    bay.children.forEach(ch => {
+      if (ch === station._p61Upgraded.coreGlow || ch === station._p61Upgraded.approachGroup || ch === addGroup) return;
+      if (ch.isMesh && !ch.isPointLight) {
+        ch.matrixAutoUpdate = false;
+        ch.updateMatrix();
+      }
+    });
+  }
+
+  // Keep matte entrance + upgraded interior applied whenever Phase 18 runs
+  if (P18?.upgradeStationTextures) {
+    const origUpSt = P18.upgradeStationTextures;
+    P18.upgradeStationTextures = function (sys) {
+      origUpSt(sys);
+      if (sys?.station) {
+        upgradeStarportInterior(sys.station, sys.data);
+        toneDownEntranceShine(sys.station);
+      }
+    };
+  }
+
+  /* =========================================================================
+     5. PERFORMANCE OPTIMISATIONS & UI POLISH (DPR CAP, STATIC CHUNKS, TOASTS)
+     ========================================================================= */
+  // Adaptive DPR cap (1.5x max) — smoother 60 FPS on Retina/HiDPI laptops with sharp output
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+
+  // Ensure info toasts are ALWAYS visible above Starport Services when docked!
+  const uiCss = document.createElement('style');
+  uiCss.id = 'p19-style';
+  uiCss.textContent = `
+    #info-panel { z-index: 43 !important; }
+    #p19-sp-autolaunch {
+      border-color: #38d9ff !important; color: #38d9ff !important;
+      background: rgba(56, 217, 255, 0.14) !important;
+    }
+    #p19-sp-autolaunch:hover {
+      background: rgba(56, 217, 255, 0.34) !important; color: #fff !important;
+    }
+  `;
+  document.head.appendChild(uiCss);
+
+  // Freeze static terrain chunks once built (cuts Three.js matrix updates dramatically on planets!)
+  function freezeTerrainMatrices() {
+    if (!PL?.surf?.active) return;
+    [PL.surf.chunkGroup, PL.surf.root.getObjectByName('p16-ext-terrain')].forEach(grp => {
+      if (!grp) return;
+      for (let i = 0; i < grp.children.length; i++) {
+        const m = grp.children[i];
+        if (m.matrixAutoUpdate) {
+          m.updateMatrix();
+          m.matrixAutoUpdate = false;
+        }
+      }
+    });
+  }
+
+  // Per-frame tick: animate 1-draw-call interior traffic + sync matte/interior on jumps + freeze static terrain
+  let scanTick = 0;
+  let lastGalKeySeen = getGalKey();
+
+  E.addTickHook((dt) => {
+    const sys = E.getSystem();
+    const st = sys?.station;
+
+    // 1. Animate interior bay traffic ONLY when player is within 1,600 m of station (0 cost in deep space!)
+    if (st && activeTraffic.mesh && activeTraffic.stationMesh === st.mesh && !ship.supercruise) {
+      if (ship.pos.distTo(st.pos) < 1600) {
+        const arr = activeTraffic.vehicles;
+        for (let i = 0; i < arr.length; i++) {
+          const v = arr[i];
+          v.ang += v.spd * dt;
+          _tPos.set(Math.cos(v.ang) * v.r, Math.sin(v.ang) * v.r, v.z);
+          _tQuat.setFromAxisAngle(new THREE.Vector3(0, 0, 1), v.ang);
+          _tMat4.compose(_tPos, _tQuat, _tScale);
+          activeTraffic.mesh.setMatrixAt(i, _tMat4);
+        }
+        activeTraffic.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+
+    scanTick += dt;
+    if (scanTick < 0.45) return;
+    scanTick = 0;
+
+    // 2. Apply upgraded starport interior & matte entrance to newly entered starports
+    if (st) {
+      if (!st._p19InteriorDone && st._p61Upgraded) upgradeStarportInterior(st, sys.data);
+      if (!st._p19MatteDone && st._p61Upgraded) {
+        toneDownEntranceShine(st);
+        st._p19MatteDone = true;
+      }
+    }
+
+    // 3. Re-seed regional trade intel automatically after jumping to a new galaxy
+    const gk = getGalKey();
+    if (gk !== lastGalKeySeen) {
+      lastGalKeySeen = gk;
+      seedRegionalPriceBook();
+    }
+
+    // 4. Keep cockpit matte & freeze static planetary terrain chunks
+    enforceMatteCockpit();
+    freezeTerrainMatrices();
+  });
+
+  // Initial immediate pass
+  const initSys = E.getSystem();
+  if (initSys?.station) {
+    upgradeStarportInterior(initSys.station, initSys.data);
+    toneDownEntranceShine(initSys.station);
+    initSys.station._p19MatteDone = true;
+  }
+  enforceMatteCockpit();
+
+  window.ELITE_PHASE_19 = {
+    plotReliableTradeRoute, engageCleanAutoLaunch,
+    enforceMatteCockpit, toneDownEntranceShine, upgradeStarportInterior
+  };
+
+  E.pushInfo('PHASE 19 ONLINE // TRADE PLOT FIX, AUTO-LAUNCH FIX, MATTE COCKPIT & RICH BAY INTERIOR', 'cyan');
+})();
+</script>
 </body>
 </html>
