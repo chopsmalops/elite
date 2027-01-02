@@ -30679,6 +30679,1107 @@ E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE R
   E.pushInfo('NAV PANEL SCROLL FIX APPLIED // SMOOTH WHEEL, DRAG & IN-PLACE UPDATES', 'cyan');
 })();
 </script>
+  <!-- =========================================================================
+     HOTFIX 16.2 (APPEND-ONLY): STRICT REFERENCE-ONLY UI, FUEL SCOOP AUDIO
+     COOLDOWN (8s) & FINAL CROSS-PHASE BUGFIXES
+     - Guarantees ONLY the reference cockpit UI shows in flight (hides all
+       old headers, floating left-side tool/combat/dock pills, right-side
+       tracker cards, UTC box, and legacy bottom hint strips behind MENU)
+     - Single-pass master HUD renderer (zero double-drawn gauges; includes
+       Phase 16 SRV free-look crosshair & all Phase 3–15.1 features)
+     - Fixes Fuel Scooping Complete audio spam: enforces an 8-second cooldown,
+       blocks premature 2.0T triggers on larger fuel tanks, and stops passive
+       fuel burn from oscillating the tank at 100% while scooping
+     - Fixes SRV / [F11] 3rd-person canopy overlap, space weapons misfiring on
+       planetary surfaces, non-mutating HUD vector math, and modal overlaps
+     Paste directly before </body> (as the very last script).
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE HOTFIX 16.2] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P3  = window.ELITE_PHASE3 || null;
+  const P4  = window.ELITE_PHASE4 || null;
+  const P5  = window.ELITE_PHASE5 || null;
+  const P6  = window.ELITE_PHASE6 || null;
+  const P61 = window.ELITE_DOCKING_OVERHAUL || null;
+  const P10 = window.ELITE_PATCH_10 || null;
+  const SK  = window.ELITE_SIMPLE_KEYS || null;
+  const UI  = window.ELITE_TRUE_UI || null;
+  const PL  = window.ELITE_PLANETARY || null;
+  const V3  = window.ELITE_COCKPIT_V3 || null;
+  const SET = window.ELITE_SETTINGS || null;
+
+  const { scene, camera, renderer, ship, hud, gmap, audio } = E;
+  const CONST = { C: 299792458, LS: 299792458, LOCAL_RADIUS: 50000, HORIZON_LOG_STEP: 20000 };
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp  = (a, b, t) => a + (b - a) * t;
+  const isDocked = () => (P61 ? P61.odock.status === 'DOCKED' : P3?.dock?.status === 'DOCKED');
+  const getMaxFuel = () => (P5 ? P5.getActiveSpec().fuelCap : 2.0);
+  const isThirdPerson = () => !!Array.from(document.querySelectorAll('button')).find(
+    b => b.textContent && b.textContent.includes('CAM [F11]: 3RD')
+  );
+
+  function fmtDist(m) {
+    if (m < 1000) return `${Math.round(m)}m`;
+    if (m < 1e6) return `${(m / 1000).toFixed(2)}km`;
+    if (m < 0.1 * CONST.LS) return `${(m / 1e6).toFixed(2)}Mm`;
+    return `${(m / CONST.LS).toFixed(1)}Ls`;
+  }
+  function fmtSpd(mps, sc) {
+    if (!sc) return `${Math.round(mps)}`;
+    if (mps < 1e5) return `${(mps / 1e3).toFixed(0)}k`;
+    if (mps < 0.1 * CONST.C) return `${(mps / 1e6).toFixed(1)}M`;
+    return `${(mps / CONST.C).toFixed(2)}c`;
+  }
+  function distLy(a, b) {
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y, a.coords.z - b.coords.z);
+  }
+
+  /* =========================================================================
+     1. FIX FUEL SCOOPING COMPLETE SPAM (8-SECOND COOLDOWN + FULL-TANK FIX)
+     ========================================================================= */
+  const SCOOP_COMPLETE_COOLDOWN_MS = 8000; // 8 seconds (between 5–10s)
+  const SCOOP_START_COOLDOWN_MS    = 6000;
+  let lastScoopCompleteSpeak = 0;
+  let lastScoopCompleteInfo  = 0;
+  let lastScoopStartSpeak    = 0;
+  let lastScoopStartInfo     = 0;
+
+  const origSpeak = audio.speak.bind(audio);
+  audio.speak = function (text) {
+    const low = String(text || '').toLowerCase();
+    const now = performance.now();
+
+    if (low.includes('fuel scooping complete')) {
+      // Block Phase 2's premature 2.0T trigger on larger-tank ships!
+      if (ship.fuel < getMaxFuel() - 0.04) return;
+      if (now - lastScoopCompleteSpeak < SCOOP_COMPLETE_COOLDOWN_MS) return;
+      lastScoopCompleteSpeak = now;
+    } else if (low === 'fuel scooping') {
+      if (ship.fuel >= getMaxFuel() - 0.03) return;
+      if (now - lastScoopStartSpeak < SCOOP_START_COOLDOWN_MS) return;
+      lastScoopStartSpeak = now;
+    }
+    return origSpeak(text);
+  };
+
+  // Also mirror Security Scan state cleanly while throttling duplicate fuel toasts
+  const scanMirror = { active: false, prog: 0 };
+  const origPushInfo = E.pushInfo.bind(E);
+  E.pushInfo = function (msg, cls = '') {
+    const upper = String(msg || '').toUpperCase();
+    const now = performance.now();
+
+    if (upper.includes('FUEL TANK FULL')) {
+      if (ship.fuel < getMaxFuel() - 0.04) return;
+      if (now - lastScoopCompleteInfo < SCOOP_COMPLETE_COOLDOWN_MS) return;
+      lastScoopCompleteInfo = now;
+    } else if (upper.includes('FUEL SCOOPING ACTIVE')) {
+      if (ship.fuel >= getMaxFuel() - 0.03) return;
+      if (now - lastScoopStartInfo < SCOOP_START_COOLDOWN_MS) return;
+      lastScoopStartInfo = now;
+    }
+
+    if (upper.includes('SECURITY SCAN DETECTED')) {
+      scanMirror.active = true; scanMirror.prog = 0;
+    } else if (upper.includes('SECURITY SCAN EVADED') || upper.includes('SECURITY SCAN BROKEN') || upper.includes('FINE ISSUED')) {
+      scanMirror.active = false; scanMirror.prog = 0;
+    }
+    return origPushInfo(msg, cls);
+  };
+
+  /* =========================================================================
+     2. STRICT REFERENCE-ONLY DOM CLEANUP (HIDES ALL EXTRA / OLD UI CHROME)
+     ========================================================================= */
+  Array.from(document.body.children).forEach(el => {
+    if (el.tagName !== 'DIV' || el.id === 'p15-comms-box') return;
+    const t = el.textContent || '';
+    if (
+      el.id === 'qol-hint-bar' ||
+      el.classList.contains('hf152-bottom-hint') ||
+      el.classList.contains('hf153-legacy-hint') ||
+      (el.style?.position === 'fixed' && (
+        el.style?.bottom === '8px' ||
+        t.includes('ARROWS:') || t.includes('SPACE/CTRL:') || t.includes('SIMPLE KEYS') || t.includes('HARDPOINTS')
+      ))
+    ) {
+      el.classList.add('hf162-legacy-hint');
+    }
+  });
+
+  // Remove any earlier duplicate MENU button if Hotfix 15.3 ran before us
+  document.getElementById('hf153-menu-btn')?.remove();
+
+  const css = document.createElement('style');
+  css.id = 'hf162-style';
+  css.textContent = `
+    /* Permanently hide old Phase 1-6 header and all bottom flight hint strips */
+    #sys-header,
+    #p3-dock-pills,
+    body:not(.p14-show-hints) .hf162-legacy-hint,
+    body:not(.p14-show-hints) #qol-hint-bar {
+      display: none !important;
+    }
+
+    /* Hide ALL extra chrome, pill bars, trackers & toolbars until MENU is toggled */
+    body:not(.hf162-menu-open) #edui-utc-clock,
+    body:not(.hf162-menu-open) #edui-dock-strip,
+    body:not(.hf162-menu-open) #qol-left-stack,
+    body:not(.hf162-menu-open) #qol-toolbar,
+    body:not(.hf162-menu-open) #qol-telemetry,
+    body:not(.hf162-menu-open) #qol-tracker,
+    body:not(.hf162-menu-open) #p61-dock-bar,
+    body:not(.hf162-menu-open) #p4-combat-pills,
+    body:not(.hf162-menu-open) #p9-util-pills,
+    body:not(.hf162-menu-open) #p10-mount-pills,
+    body:not(.hf162-menu-open) #p12-planet-pills {
+      display: none !important;
+    }
+
+    /* Clean layout when MENU is opened */
+    body.hf162-menu-open #edui-dock-strip { display: flex !important; top: 32px !important; z-index: 28 !important; }
+    body.hf162-menu-open #qol-left-stack  { display: flex !important; top: 112px !important; left: 20px !important; z-index: 24 !important; }
+    body.hf162-menu-open #qol-toolbar,
+    body.hf162-menu-open #qol-telemetry   { display: flex !important; }
+    body.hf162-menu-open #qol-tracker.show{ display: flex !important; top: 186px !important; right: 20px !important; }
+    body.hf162-menu-open #edui-utc-clock  { display: block !important; top: 6px !important; right: 20px !important; }
+
+    /* Subtle top-center MENU pill (barely visible until hovered) */
+    #hf162-menu-btn {
+      position: fixed; top: 5px; left: 50%; transform: translateX(-50%);
+      z-index: 29; opacity: 0.42;
+      background: rgba(16, 8, 2, 0.52);
+      border: 1px solid rgba(255, 113, 0, 0.42);
+      color: var(--amber-bright, #ffaa44);
+      padding: 2px 11px; font-family: Consolas, monospace;
+      font-size: 9px; letter-spacing: 2px; cursor: pointer;
+      transition: opacity 0.15s, background 0.15s, color 0.15s;
+    }
+    #hf162-menu-btn:hover,
+    body.hf162-menu-open #hf162-menu-btn {
+      opacity: 1; background: rgba(255, 113, 0, 0.34); color: #fff; border-color: #ffaa44;
+    }
+
+    /* Reference-matched angled Top-Left COMMS & Top-Right INFO */
+    #p15-comms-box {
+      position: fixed !important; top: 16px !important; left: 20px !important;
+      width: 325px !important; z-index: 16 !important;
+      pointer-events: none; font-family: Consolas, monospace;
+      transform: perspective(900px) rotateY(10deg) rotateX(-4deg) !important;
+      transform-origin: left top !important;
+    }
+    #p15-comms-hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; letter-spacing: 2.5px; font-weight: bold;
+      color: var(--amber-bright, #ffaa44);
+      border-bottom: 2px solid var(--amber, #ff7100);
+      padding: 3px 8px;
+      background: linear-gradient(90deg, rgba(255, 113, 0, 0.24), rgba(255, 113, 0, 0.03));
+      text-shadow: 0 0 8px var(--amber, #ff7100);
+      pointer-events: auto; cursor: pointer;
+    }
+    #p15-comms-hdr .sub { font-size: 9.5px; letter-spacing: 1px; opacity: 0.78; font-weight: normal; }
+    #p15-comms-lines {
+      padding: 5px 8px; font-size: 10.5px; line-height: 1.42;
+      color: rgba(255, 130, 50, 0.88);
+      text-shadow: 0 0 6px rgba(255, 90, 0, 0.55);
+      background: linear-gradient(180deg, rgba(16, 7, 2, 0.42), transparent);
+    }
+    #p15-comms-lines .line { margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #p15-comms-lines .line.cyan { color: #5ee3ff; }
+
+    #p15-info-hdr {
+      position: fixed !important; top: 16px !important; right: 20px !important;
+      width: 295px !important; z-index: 16 !important;
+      pointer-events: none; text-align: right;
+      font-family: Consolas, monospace; font-size: 12px; letter-spacing: 2.5px; font-weight: bold;
+      color: var(--amber-bright, #ffaa44);
+      border-bottom: 2px solid var(--amber, #ff7100);
+      padding: 3px 8px;
+      background: linear-gradient(270deg, rgba(255, 113, 0, 0.24), transparent);
+      text-shadow: 0 0 8px var(--amber, #ff7100);
+      transform: perspective(900px) rotateY(-10deg) rotateX(-4deg) !important;
+      transform-origin: right top !important;
+    }
+    #info-panel {
+      top: 44px !important; right: 20px !important; width: 295px !important;
+      transform: perspective(900px) rotateY(-10deg) rotateX(-4deg) !important;
+      transform-origin: right top !important;
+    }
+    #info-panel .info-line {
+      background: rgba(18, 8, 2, 0.44) !important;
+      font-size: 11px !important; padding: 3px 8px !important;
+    }
+    #center-alert {
+      top: 22% !important; font-size: 14px !important;
+    }
+
+    body.qol-clean-hud #p15-comms-box,
+    body.qol-clean-hud #p15-info-hdr,
+    body.qol-clean-hud #hf162-menu-btn,
+    body.edui-left-open #p15-comms-box {
+      opacity: 0 !important; pointer-events: none !important;
+    }
+  `;
+  document.head.appendChild(css);
+
+  let infoHdr = document.getElementById('p15-info-hdr');
+  if (!infoHdr) {
+    infoHdr = document.createElement('div');
+    infoHdr.id = 'p15-info-hdr';
+    infoHdr.textContent = 'INFO';
+    document.body.appendChild(infoHdr);
+  }
+
+  let commsBox = document.getElementById('p15-comms-box');
+  if (!commsBox) {
+    commsBox = document.createElement('div');
+    commsBox.id = 'p15-comms-box';
+    commsBox.innerHTML = `
+      <div id="p15-comms-hdr" title="Click or press [2] for Comms Panel">
+        <span>COMMS</span>
+        <span class="sub" id="p15-comms-sys"></span>
+      </div>
+      <div id="p15-comms-lines"></div>
+    `;
+    document.body.appendChild(commsBox);
+    document.getElementById('p15-comms-hdr').onclick = () => UI?.togglePanel?.('comms');
+  }
+
+  const menuBtn = document.createElement('button');
+  menuBtn.id = 'hf162-menu-btn';
+  menuBtn.textContent = 'MENU';
+  menuBtn.title = 'Toggle Tools, Panel Bar & Contextual Buttons (All hotkeys work while hidden)';
+  menuBtn.onclick = () => {
+    const on = document.body.classList.toggle('hf162-menu-open');
+    menuBtn.textContent = on ? 'HIDE MENU' : 'MENU';
+    audio.beep(on ? 780 : 520, 0.04, 0.1);
+  };
+  document.body.appendChild(menuBtn);
+
+  /* =========================================================================
+     3. RUNTIME BUGFIXES: FUEL OSCILLATION, SURFACE WEAPONS & CANOPY GUARD
+     ========================================================================= */
+  const prevShipUpdate = ship.update.bind(ship);
+  ship.update = function (dt, inp, sys, aud, info, cb) {
+    const maxF = getMaxFuel();
+    const wasNearlyFull = ship.fuel >= maxF - 0.015;
+
+    // Prevent space weapons from misfiring while landed / driving SRV on a planet
+    let savedP = false, savedS = false;
+    if (PL?.surf?.active && P4?.combat) {
+      savedP = P4.combat.firingPrimary;
+      savedS = P4.combat.firingSecondary;
+      P4.combat.firingPrimary = false;
+      P4.combat.firingSecondary = false;
+    }
+
+    try {
+      prevShipUpdate(dt, inp, sys, aud, info, cb);
+    } finally {
+      if (PL?.surf?.active && P4?.combat) {
+        P4.combat.firingPrimary = savedP;
+        P4.combat.firingSecondary = savedS;
+      }
+    }
+
+    // Stop passive fuel burn from toggling scooping on/off when parked at 100% near a scoopable star
+    if (ship.supercruise && sys?.starSpec?.scoop && wasNearlyFull) {
+      const starD = Math.hypot(ship.pos.x - sys.starPos.x, ship.pos.y - sys.starPos.y, ship.pos.z - sys.starPos.z);
+      if (starD < sys.starSpec.radius * 5.2) {
+        ship.fuel = maxF;
+        ship.scooping = false;
+      }
+    }
+  };
+
+  // Enforce clean 3D canopy visibility right before WebGL render (fixes SRV + [F11] overlap!)
+  const prevRender = renderer.render.bind(renderer);
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera) {
+      const in3P = isThirdPerson();
+      const inSRV = !!(PL?.surf?.active && PL?.surf?.inSRV);
+      camera.children.forEach(ch => {
+        if (!ch.isGroup) return;
+        if (ch.name === '' && ch.children.length === 5) {
+          ch.visible = false; // Always hide Phase 2's stock 5-bar canopy
+        } else if (ch.name === 'p5-dynamic-canopy') {
+          ch.visible = !in3P && !inSRV;
+        }
+      });
+    }
+    return prevRender(s, c);
+  };
+
+  let holdingAlignC = false;
+  window.addEventListener('keydown', e => { if (e.code === 'KeyC') holdingAlignC = true; }, true);
+  window.addEventListener('keyup',   e => { if (e.code === 'KeyC') holdingAlignC = false; }, true);
+  window.addEventListener('blur',    () => { holdingAlignC = false; });
+
+  /* =========================================================================
+     4. MASTER SINGLE-PASS REFERENCE HUD RENDERER (INCLUDES SRV FREE-LOOK!)
+     ========================================================================= */
+  const WIRE = V3?.WIRE || (() => {
+    const ring = (r, s, pl = 'xz', o = 0) => {
+      const v = [], e = [];
+      for (let i = 0; i < s; i++) {
+        const a = (i / s) * Math.PI * 2, c = Math.cos(a) * r, sn = Math.sin(a) * r;
+        v.push(pl === 'xz' ? [c, o, sn] : (pl === 'xy' ? [c, sn, o] : [o, c, sn]));
+        e.push([i, (i + 1) % s]);
+      }
+      return { v, e };
+    };
+    const m = (...ps) => {
+      const v = [], e = [];
+      ps.forEach(p => { const o = v.length; p.v.forEach(x => v.push(x)); p.e.forEach(([a, b]) => e.push([a + o, b + o])); });
+      return { v, e };
+    };
+    const w = { v: [[0,0,-1],[-.95,-.05,.72],[.95,-.05,.72],[0,.32,.15],[-.42,.12,.84],[.42,.12,.84],[-.45,-.16,.82],[.45,-.16,.82]], e: [[0,1],[0,2],[0,3],[1,4],[2,5],[4,5],[3,4],[3,5],[0,6],[0,7],[1,6],[2,7],[6,7],[4,6],[5,7]] };
+    const pl = m(ring(.75,14,'xz',0), ring(.75,14,'xy',0), ring(.75,14,'yz',0));
+    const cor = { v: [[0,.95,0],[0,-.95,0],[.95,0,0],[-.95,0,0],[0,0,.95],[0,0,-.95],[-.34,-.14,.98],[.34,-.14,.98],[.34,.14,.98],[-.34,.14,.98]], e: [[0,2],[0,3],[0,4],[0,5],[1,2],[1,3],[1,4],[1,5],[2,4],[4,3],[3,5],[5,2],[6,7],[7,8],[8,9],[9,6]] };
+    return { sidewinder: w, eagle: w, viper3: w, cobra3: w, python: w, hauler: w, type6: w, aspx: w, srv: w, coriolis: cor, ocellus: pl, orbis: m(ring(.92,16,'xy',0), cor), outpost: cor, planet: pl, ringPlanet: m(pl, ring(1.18,18,'xz',0)) };
+  })();
+
+  const _tv = new THREE.Vector3();
+  const _rq = new THREE.Quaternion();
+  const _oq = new THREE.Quaternion();
+
+  function drawWire(ctx, model, cx, cy, scale, quat, color, lw = 1.15) {
+    const pts = model.v.map(([x, y, z]) => {
+      _tv.set(x, y, z).applyQuaternion(quat);
+      const p = 3.8 / (3.8 - _tv.z * 0.42);
+      return [cx + _tv.x * scale * p, cy - _tv.y * scale * p];
+    });
+    ctx.save();
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    for (let i = 0; i < model.e.length; i++) {
+      const [a, b] = model.e[i];
+      ctx.moveTo(pts[a][0], pts[a][1]);
+      ctx.lineTo(pts[b][0], pts[b][1]);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  let holoTime = 0, lastFrame = performance.now();
+
+  // Completely replaces hud.render — guarantees ZERO duplicate/legacy canvas UI!
+  hud.render = function (s, sys, target, jumpSys, routeLen, cam, stick) {
+    const ctx = hud.ctx;
+    const W = hud.w, H = hud.h, cx = W * 0.5, cy = H * 0.5;
+    ctx.clearRect(0, 0, W, H);
+
+    if (gmap?.isOpen || P6?.smap?.isOpen || isDocked() || PL?.surf?.servicesOpen) return;
+
+    const now = performance.now();
+    const dt = Math.min((now - lastFrame) / 1000, 0.05);
+    lastFrame = now;
+    holoTime += dt;
+
+    // 1. Witchspace & Planetary Glide Overlays
+    if (s.fsdState === 'WITCHSPACE') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(56,217,255,0.85)'; ctx.font = 'bold 13px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`HYPERSPACE CONDUIT // ${s.jumpDest?.name || ''}`, cx, H - 56);
+      ctx.restore();
+      return;
+    }
+    if (PL?.surf?.gliding) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 16, 28, 0.86)'; ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 2;
+      ctx.fillRect(cx - 210, cy - 50, 420, 64); ctx.strokeRect(cx - 210, cy - 50, 420, 64);
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 14px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`PLANETARY GLIDE // ${PL.surf.body?.name || ''}`, cx, cy - 22);
+      ctx.fillStyle = '#ffbb55'; ctx.font = '11px Consolas, monospace';
+      ctx.fillText(`ALTITUDE DROPPING: ${Math.round(PL.surf.glideTimer * 1800 + 600)} M`, cx, cy);
+      ctx.restore();
+      return;
+    }
+
+    const onSurface = !!PL?.surf?.active;
+    const inSRV = !!PL?.surf?.inSRV;
+    const dockObj = P61 ? P61.odock : P3?.dock;
+    const scAuto = P10?.scAuto || null;
+    const uiScale = clamp(W / 1340, 0.56, 1.08);
+
+    // 2. Red Damage Vignette
+    if (P4?.combat?.underAttackTimer > 0) {
+      const a = clamp(P4.combat.underAttackTimer / 1.6, 0, 1) * 0.36;
+      ctx.save(); ctx.strokeStyle = `rgba(255, 35, 35, ${a})`; ctx.lineWidth = 14;
+      ctx.strokeRect(7, 7, W - 14, H - 14); ctx.restore();
+    }
+
+    // 3. Single Non-Overlapping Top-Center Autopilot / Surface Status Bar
+    ctx.save();
+    let bannerTxt = '', bannerCol = '#38d9ff';
+    if (dockObj?.autoMode && dockObj.autoMode !== 'OFF') {
+      bannerTxt = `${dockObj.autoMode === 'DOCK' ? 'AUTO-DOCK' : 'AUTO-LAUNCH'} // ${(dockObj.autoStage || '').replace('_', ' ')}  [9: CANCEL]`;
+    } else if (scAuto?.enabled && scAuto.stage !== 'IDLE') {
+      const etaTxt = scAuto.etaSec < 3600 ? `${Math.floor(scAuto.etaSec / 60)}:${String(Math.floor(scAuto.etaSec % 60)).padStart(2, '0')}` : '>1 HR';
+      if (scAuto.stage === 'NO_TARGET') bannerTxt = 'SC ASSIST // LOCK A LOCAL TARGET IN [1]';
+      else if (scAuto.stage === 'ARMED') bannerTxt = `SC ASSIST ARMED // ENGAGE SUPERCRUISE → ${scAuto.targetName}`;
+      else if (scAuto.stage === 'ALIGNING') bannerTxt = `SC ASSIST // ALIGNING TO ${scAuto.targetName}`;
+      else if (scAuto.stage === 'CRUISING') bannerTxt = `SC ASSIST // CRUISING ${fmtDist(scAuto.distM)} • ETA ${etaTxt}`;
+      else if (scAuto.stage === 'FINAL') { bannerCol = '#38ff7a'; bannerTxt = `SC ASSIST // FINAL APPROACH ${fmtDist(scAuto.distM)} • AUTO-DROP ARMED`; }
+    } else if (onSurface && PL?.surf) {
+      const sf = PL.surf;
+      const alt = inSRV ? 0 : Math.max(0, Math.round(sf.shipPos.y - sf.terrain.heightAt(sf.shipPos.x, sf.shipPos.z)));
+      if (sf.autoMode !== 'OFF') { bannerCol = '#38ff7a'; bannerTxt = `PLANETARY AUTO-${sf.autoMode} // ${sf.autoStage.replace('_', ' ')} [9: CANCEL]`; }
+      else if (inSRV) bannerTxt = `SRV BUGGY // ${sf.body.name} (${sf.profile.gravityG}G) • ${Math.round(Math.abs(sf.srvSpeed))} M/S • JETS ${Math.round(sf.srvJetFuel)}%`;
+      else bannerTxt = `${sf.body.name} (${sf.profile.gravityG}G) • ALT ${alt} M • ${sf.landed ? 'LANDED ([8] SRV)' : 'ORBIT AT 1450 M'}`;
+    }
+
+    if (bannerTxt) {
+      ctx.fillStyle = 'rgba(6, 16, 26, 0.84)'; ctx.strokeStyle = bannerCol; ctx.lineWidth = 1.4;
+      ctx.fillRect(cx - 220, 32, 440, 26); ctx.strokeRect(cx - 220, 32, 440, 26);
+      ctx.fillStyle = bannerCol; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(bannerTxt, cx, 49);
+    }
+
+    if (scanMirror.active) {
+      const cold = s.silentRunning || s.heat <= 22;
+      scanMirror.prog = clamp(scanMirror.prog + (cold ? -dt * 1.4 : dt / 5.2), 0, 1);
+      ctx.fillStyle = 'rgba(28, 6, 6, 0.86)'; ctx.strokeStyle = cold ? '#38d9ff' : '#ff3b3b'; ctx.lineWidth = 1.6;
+      ctx.fillRect(cx - 185, cy - 130, 370, 46); ctx.strokeRect(cx - 185, cy - 130, 370, 46);
+      ctx.fillStyle = cold ? '#38d9ff' : '#ff4444'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(cold ? 'EVADING SECURITY SCAN — STAY COLD' : 'SECURITY SCAN // [V] SILENT RUN OR [PgUp] HEAT SINK!', cx, cy - 112);
+      ctx.fillStyle = 'rgba(255,60,60,0.22)'; ctx.fillRect(cx - 165, cy - 100, 330, 8);
+      ctx.fillStyle = cold ? '#38d9ff' : '#ff3b3b'; ctx.fillRect(cx - 165, cy - 100, 330 * scanMirror.prog, 8);
+    }
+    ctx.restore();
+
+    // 4. Open Windshield Elements (Non-mutating vector math + G-force sway)
+    ctx.save();
+    ctx.translate(-s.gOffset.x * 230, s.gOffset.y * 230);
+
+    if (!onSurface && target && !target.isStarSystem && target.pos) {
+      const rx = target.pos.x - s.pos.x, ry = target.pos.y - s.pos.y, rz = target.pos.z - s.pos.z;
+      const d = Math.hypot(rx, ry, rz);
+      const p = new THREE.Vector3(rx, ry, rz);
+      if (d > CONST.LOCAL_RADIUS) p.multiplyScalar((CONST.LOCAL_RADIUS + Math.log10(d / CONST.LOCAL_RADIUS) * CONST.HORIZON_LOG_STEP) / d);
+      const v = p.project(cam);
+      if (v.z <= 1) {
+        const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H, sz = 20;
+        if (sx > -40 && sx < W + 40 && sy > -40 && sy < H + 40) {
+          ctx.strokeStyle = target._p4Pirate ? '#ff3b3b' : '#ff942e'; ctx.lineWidth = 1.5; ctx.beginPath();
+          ctx.moveTo(sx - sz, sy - sz + 7); ctx.lineTo(sx - sz, sy - sz); ctx.lineTo(sx - sz + 7, sy - sz);
+          ctx.moveTo(sx + sz - 7, sy - sz); ctx.lineTo(sx + sz, sy - sz); ctx.lineTo(sx + sz, sy - sz + 7);
+          ctx.moveTo(sx - sz, sy + sz - 7); ctx.lineTo(sx - sz, sy + sz); ctx.lineTo(sx - sz + 7, sy + sz);
+          ctx.moveTo(sx + sz - 7, sy + sz); ctx.lineTo(sx + sz, sy + sz); ctx.lineTo(sx + sz, sy + sz - 7);
+          ctx.stroke();
+          ctx.fillStyle = target._p4Pirate ? '#ff6666' : '#ffaa44';
+          ctx.font = '10.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(target.name, sx, sy - sz - 7);
+          ctx.fillText(fmtDist(d), sx, sy + sz + 14);
+        }
+      }
+    }
+
+    if (inSRV && PL?.surf) {
+      const sf = PL.surf;
+      const rel = new THREE.Vector3(sf.shipPos.x - sf.srvPos.x, sf.shipPos.y - (sf.srvPos.y + 1.45), sf.shipPos.z - sf.srvPos.z);
+      const sd = rel.length();
+      const sv = rel.clone().project(cam);
+      if (sv.z <= 1) {
+        const sx = (sv.x * 0.5 + 0.5) * W, sy = (-sv.y * 0.5 + 0.5) * H;
+        ctx.strokeStyle = '#38ff7a'; ctx.lineWidth = 1.5; ctx.strokeRect(sx - 14, sy - 14, 28, 28);
+        ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`YOUR SHIP (${Math.round(sd)}m)`, sx, sy - 19);
+        if (sd <= 38) ctx.fillText('[8] BOARD SHIP', sx, sy + 26);
+      }
+    }
+
+    if (!onSurface && jumpSys && jumpSys.id !== sys.data.id) {
+      const dir = s.jumpDir(sys.data, jumpSys);
+      const v = dir.clone().multiplyScalar(200000).project(cam);
+      if (v.z <= 1) {
+        const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+        if (sx > -50 && sx < W + 50 && sy > -50 && sy < H + 50) {
+          ctx.save(); ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+          ctx.beginPath(); ctx.arc(sx, sy, 22, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(`◈ ${jumpSys.name}`, sx, sy - 27);
+          ctx.fillText(`${distLy(sys.data, jumpSys).toFixed(2)} LY`, sx, sy + 35);
+          ctx.restore();
+        }
+      }
+    }
+
+    // Off-Screen Target Chevron
+    const chevTgt = !onSurface ? (target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, name: jumpSys.name, systemData: jumpSys } : null)) : null;
+    if (chevTgt) {
+      let wDir = null, dLbl = '';
+      if (chevTgt.isStarSystem) {
+        wDir = s.jumpDir(sys.data, chevTgt.systemData);
+        dLbl = `${distLy(sys.data, chevTgt.systemData).toFixed(1)} LY`;
+      } else if (chevTgt.pos) {
+        const rx = chevTgt.pos.x - s.pos.x, ry = chevTgt.pos.y - s.pos.y, rz = chevTgt.pos.z - s.pos.z;
+        const d = Math.max(1e-5, Math.hypot(rx, ry, rz));
+        wDir = new THREE.Vector3(rx / d, ry / d, rz / d);
+        dLbl = fmtDist(d);
+      }
+      if (wDir) {
+        const lDir = wDir.clone().applyQuaternion(s.quat.clone().invert());
+        if (-lDir.z < 0.90) {
+          const ang = Math.atan2(-lDir.y, lDir.x), rR = Math.min(188, H * 0.28);
+          const ax = cx + Math.cos(ang) * rR, ay = cy + Math.sin(ang) * rR;
+          const col = chevTgt._p4Pirate ? '#ff3b3b' : (chevTgt.isStarSystem ? '#38d9ff' : '#ffaa44');
+          ctx.save(); ctx.translate(ax, ay); ctx.rotate(ang);
+          ctx.fillStyle = col; ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-7, -7); ctx.lineTo(-3, 0); ctx.lineTo(-7, 7); ctx.closePath();
+          if (-lDir.z >= 0) ctx.fill(); else ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = col; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(dLbl, ax, ay + (-lDir.y > 0 ? 18 : -11));
+        }
+      }
+    }
+
+    // Center Boresight / SRV Free-Look Reticle
+    const srvLook = window.ELITE_SRV_FREELOOK?.srvLook || null;
+    if (inSRV && srvLook) {
+      const pitchDeg = Math.round(THREE.MathUtils.radToDeg(srvLook.pitch));
+      const yawDeg   = Math.round(THREE.MathUtils.radToDeg(-srvLook.yaw));
+      ctx.strokeStyle = srvLook.hoverMode ? '#38d9ff' : 'rgba(56, 255, 122, 0.8)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+      ctx.moveTo(cx - 20, cy); ctx.lineTo(cx - 9, cy);
+      ctx.moveTo(cx + 9, cy);  ctx.lineTo(cx + 20, cy);
+      ctx.moveTo(cx, cy - 20); ctx.lineTo(cx, cy - 9);
+      ctx.moveTo(cx, cy + 9);  ctx.lineTo(cx, cy + 20);
+      ctx.stroke();
+      ctx.fillStyle = srvLook.hoverMode ? '#38d9ff' : 'rgba(130, 255, 175, 0.9)';
+      ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${srvLook.hoverMode ? 'HOVER [X] • ' : ''}PITCH ${pitchDeg >= 0 ? '+' : ''}${pitchDeg}°  YAW ${yawDeg >= 0 ? '+' : ''}${yawDeg}°`, cx, cy + 34);
+    } else {
+      ctx.fillStyle = inSRV ? '#38ff7a' : 'rgba(255, 175, 70, 0.92)';
+      ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+      if (!inSRV) {
+        const mx = (stick?.x || 0) * 52, my = (stick?.y || 0) * 52;
+        if (Math.hypot(mx, my) > 3) {
+          ctx.strokeStyle = 'rgba(255, 170, 68, 0.85)'; ctx.lineWidth = 1.4;
+          ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + mx, cy + my); ctx.stroke();
+          ctx.beginPath(); ctx.arc(cx + mx, cy + my, 2.8, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+
+    if (SK?.cfg?.enabled && !onSurface && holdingAlignC && target) {
+      ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`◈ AUTO-ALIGN // ${target.name}`, cx, cy - 34);
+    }
+    if (s.fsdState === 'CHARGING_SC' || s.fsdState === 'CHARGING_JUMP' || s.fsdState === 'ALIGN_WAIT') {
+      ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 105, cy + 52, 210, 8);
+      ctx.fillStyle = '#38d9ff'; ctx.fillRect(cx - 104, cy + 53, 208 * s.fsdCharge, 6);
+    }
+    if (s.scooping) {
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`FUEL SCOOPING  ${(s.scoopRate * 1000).toFixed(0)} KG/S`, cx, cy - 66);
+      ctx.strokeStyle = '#38d9ff'; ctx.strokeRect(cx - 100, cy - 58, 200, 9);
+      ctx.fillRect(cx - 99, cy - 57, 198 * clamp(s.fuel / getMaxFuel(), 0, 1), 7);
+    }
+
+    // Deployed Combat/Mining Reticles
+    if (!onSurface && !s.supercruise && P4?.combat && P4.combat.deployProgress > 0.35) {
+      const cbt = P4.combat;
+      const cfgs = P10?.getWeaponConfigs ? P10.getWeaponConfigs() : null;
+      const wpn = P10?.wpn || null;
+
+      if (cfgs && (!cfgs.primary.tracked || !cfgs.secondary.tracked)) {
+        ctx.strokeStyle = 'rgba(255, 215, 90, 0.72)'; ctx.lineWidth = 1.4; ctx.beginPath();
+        ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 5, cy); ctx.moveTo(cx + 5, cy); ctx.lineTo(cx + 12, cy);
+        ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy - 5); ctx.moveTo(cx, cy + 5); ctx.lineTo(cx, cy + 12);
+        ctx.stroke();
+      }
+      if (wpn?.priAimScreen) {
+        const p = wpn.priAimScreen;
+        ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 11, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#38d9ff'; ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+      }
+      if (wpn?.secAimScreen) {
+        const p = wpn.secAimScreen;
+        ctx.strokeStyle = '#38ff7a'; ctx.lineWidth = 1.5; ctx.beginPath();
+        ctx.moveTo(p.x, p.y - 10); ctx.lineTo(p.x + 10, p.y); ctx.lineTo(p.x, p.y + 10); ctx.lineTo(p.x - 10, p.y);
+        ctx.closePath(); ctx.stroke();
+      }
+      if (cfgs?.secondary?.isMissile && cfgs.secondary.tracked && wpn?.seekerLock > 0.02 && target?._p4Pirate && target.pos) {
+        const v = new THREE.Vector3(target.pos.x - s.pos.x, target.pos.y - s.pos.y, target.pos.z - s.pos.z).project(cam);
+        if (v.z <= 1) {
+          const sx = (v.x * 0.5 + 0.5) * W, sy = (-v.y * 0.5 + 0.5) * H;
+          const lk = wpn.seekerLock >= 1, rad = lerp(42, 24, wpn.seekerLock);
+          ctx.strokeStyle = lk ? '#ff3b3b' : '#38d9ff'; ctx.lineWidth = lk ? 2.2 : 1.5;
+          ctx.beginPath(); ctx.moveTo(sx, sy - rad); ctx.lineTo(sx + rad, sy); ctx.lineTo(sx, sy + rad); ctx.lineTo(sx - rad, sy); ctx.closePath(); ctx.stroke();
+          ctx.fillStyle = lk ? '#ff3b3b' : '#38d9ff'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+          ctx.fillText(lk ? '◈ SEEKER LOCKED [CTRL]' : `LOCKING ${Math.round(wpn.seekerLock * 100)}%`, sx, sy - rad - 6);
+        }
+      }
+
+      const wxOff = Math.min(220, W * 0.20);
+      ctx.font = 'bold 10px Consolas, monospace';
+      if (cbt.fireGroup === 0) {
+        ctx.textAlign = 'right'; ctx.fillStyle = '#ffaa44';
+        ctx.fillText(`[SPACE] ${cfgs ? cfgs.primary.name : '1F PULSE LASERS'}`, cx - wxOff, cy - 22);
+        ctx.fillStyle = cfgs?.primary?.tracked ? '#38d9ff' : '#ffdd55';
+        ctx.fillText(`${cfgs ? (cfgs.primary.tracked ? 'TRACKED' : 'FIXED +30%') : 'GIMBAL'} • WEP ${Math.round(s.cap.wep)}%`, cx - wxOff, cy - 9);
+        ctx.textAlign = 'left'; ctx.fillStyle = '#ffdd55';
+        ctx.fillText(`[CTRL] ${cfgs ? cfgs.secondary.name : '1G MULTICANNONS'}`, cx + wxOff, cy - 22);
+        ctx.fillStyle = cbt.mcReloadTimer > 0 ? '#ff2e2e' : (cfgs?.secondary?.tracked ? '#38ff7a' : '#ffaa44');
+        ctx.fillText(cbt.mcReloadTimer > 0 ? 'RELOADING...' : `${cfgs ? cfgs.secondary.mode : 'GIMBAL'} • ${cbt.mcClip}/${cbt.mcReserve}`, cx + wxOff, cy - 9);
+      } else {
+        ctx.textAlign = 'right'; ctx.fillStyle = '#38d9ff';
+        ctx.fillText('[SPACE] 1D MINING LASER (650M)', cx - wxOff, cy - 16);
+        ctx.textAlign = 'left'; ctx.fillStyle = cbt.cargoScoop ? '#38ff7a' : '#ffaa44';
+        ctx.fillText(cbt.cargoScoop ? 'CARGO SCOOP: OPEN [O]' : 'CARGO SCOOP: CLOSED [O]', cx + wxOff, cy - 16);
+      }
+      if (cbt.miningTargetInfo) {
+        const m = cbt.miningTargetInfo;
+        ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`${m.name} // ORE: ${m.remaining}% (${m.ores[0].ore.name} / ${m.ores[1].ore.name})`, cx, cy + 84);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. REFERENCE DIEGETIC LOWER CONSOLE (SINGLE PASS — ZERO COLLISIONS)
+    // -----------------------------------------------------------------------
+    const baseY = H - 96 * uiScale;
+    ctx.save();
+    ctx.translate(cx, baseY);
+    ctx.scale(uiScale, uiScale);
+
+    const radX = 148, radY = 54;
+
+    // 5a. Supercruise Approach Mini-Panel (above left console)
+    if (!onSurface && s.supercruise && target && !target.isStarSystem && target.pos) {
+      const dist = Math.hypot(target.pos.x - s.pos.x, target.pos.y - s.pos.y, target.pos.z - s.pos.z);
+      const spd = Math.max(1, s.vel.length()), eta = dist / spd;
+      const safeD = dist < 1e6, safeS = spd < 1e6, canDrop = safeD && safeS;
+      const ax = -542, ay = -132;
+      ctx.fillStyle = 'rgba(8, 12, 18, 0.78)'; ctx.strokeStyle = canDrop ? '#38ff7a' : 'rgba(56, 217, 255, 0.55)'; ctx.lineWidth = 1.3;
+      ctx.fillRect(ax, ay, 216, 76); ctx.strokeRect(ax, ay, 216, 76);
+      ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillStyle = canDrop ? '#38ff7a' : '#38d9ff';
+      ctx.fillText(canDrop ? 'SAFE DISENGAGE [SHIFT+J]' : 'SUPERCRUISE APPROACH', ax + 8, ay + 14);
+      const dLog = clamp((Math.log10(Math.max(1e5, dist)) - 5) / 6.5, 0, 1);
+      ctx.fillStyle = 'rgba(255,170,68,0.85)'; ctx.font = '9.5px Consolas, monospace';
+      ctx.fillText(`DIST  ${fmtDist(dist)}`, ax + 8, ay + 28);
+      ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(ax + 8, ay + 32, 200, 5);
+      ctx.fillStyle = 'rgba(56,217,255,0.45)'; ctx.fillRect(ax + 8, ay + 32, 30, 5);
+      ctx.fillStyle = safeD ? '#38ff7a' : '#ffaa44'; ctx.fillRect(ax + 8 + dLog * 196, ay + 30, 4, 9);
+      const sLog = clamp((Math.log10(Math.max(3e4, spd)) - 4.47) / 5.7, 0, 1);
+      ctx.fillStyle = 'rgba(255,170,68,0.85)'; ctx.fillText(`SPEED ${fmtSpd(spd, true)}`, ax + 8, ay + 50);
+      ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(ax + 8, ay + 54, 200, 5);
+      ctx.fillStyle = 'rgba(56,217,255,0.45)'; ctx.fillRect(ax + 8, ay + 54, 48, 5);
+      ctx.fillStyle = safeS ? '#38ff7a' : '#ffaa44'; ctx.fillRect(ax + 8 + sLog * 196, ay + 52, 4, 9);
+      const etaTxt = eta < 3600 ? `${Math.floor(eta / 60)}:${String(Math.floor(eta % 60)).padStart(2, '0')}` : '>1 HR';
+      ctx.fillStyle = (eta < 5.5 && dist > 1.2e6) ? '#ff3b3b' : ((eta >= 5.5 && eta <= 8.5) ? '#38d9ff' : '#ffaa44');
+      ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'right';
+      ctx.fillText(`ETA ${etaTxt}`, ax + 208, ay + 71);
+    }
+
+    // 5b. Cargo Scoop Box (above left console when open)
+    if (!onSurface && !s.supercruise && P4?.combat?.cargoScoop) {
+      const bx = -542, by = -124;
+      ctx.fillStyle = 'rgba(8, 18, 26, 0.84)'; ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.3;
+      ctx.fillRect(bx, by, 146, 68); ctx.strokeRect(bx, by, 146, 68);
+      ctx.fillStyle = '#38d9ff'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText('CARGO SCOOP [O]', bx + 7, by + 13);
+      const gx = bx + 73, gy = by + 42;
+      ctx.strokeStyle = 'rgba(56,217,255,0.4)'; ctx.strokeRect(gx - 26, gy - 16, 52, 32);
+      const pk = (target?._p4Pickup) ? target : (P4.pickups || []).reduce((b, c) => (!b || Math.hypot(c.pos.x - s.pos.x, c.pos.y - s.pos.y, c.pos.z - s.pos.z) < Math.hypot(b.pos.x - s.pos.x, b.pos.y - s.pos.y, b.pos.z - s.pos.z)) ? c : b, null);
+      if (pk?.pos) {
+        const rx = pk.pos.x - s.pos.x, ry = pk.pos.y - s.pos.y, rz = pk.pos.z - s.pos.z;
+        const d = Math.hypot(rx, ry, rz);
+        const loc = new THREE.Vector3(rx, ry, rz).applyQuaternion(s.quat.clone().invert());
+        ctx.fillStyle = d < 120 ? '#38ff7a' : '#ffaa44';
+        ctx.fillRect(gx + clamp(loc.x / 60, -1, 1) * 24 - 3, gy - clamp(loc.y / 60, -1, 1) * 14 - 3, 6, 6);
+        ctx.fillStyle = '#38d9ff'; ctx.textAlign = 'right'; ctx.fillText(`${Math.round(d)}m`, bx + 139, by + 13);
+      }
+    }
+
+    // 5c. Blue Holographic Docking / Planetary Approach Banner (exact screenshot style!)
+    if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.pad) {
+      const rem = V3?.dockClock?.remaining ?? 600;
+      const mm = Math.floor(rem / 60), ss = String(Math.floor(rem % 60)).padStart(2, '0');
+      ctx.fillStyle = 'rgba(20, 68, 132, 0.58)'; ctx.fillRect(-124, -108, 248, 30);
+      ctx.strokeStyle = '#5ac0ff'; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(-124, -108); ctx.lineTo(124, -108); ctx.moveTo(-124, -78); ctx.lineTo(124, -78); ctx.stroke();
+      ctx.fillStyle = '#dff4ff'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText('PROCEED TO LANDING PAD', 0, -94);
+      ctx.fillStyle = '#8ce0ff'; ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(`${dockObj.pad.label} - ${mm}:${ss}`, 0, -82);
+    } else if (!onSurface && PL?.surf?.nearbyLandable && !s.supercruise) {
+      const nb = PL.surf.nearbyLandable.body;
+      ctx.fillStyle = 'rgba(20, 68, 132, 0.52)'; ctx.fillRect(-146, -106, 292, 26);
+      ctx.strokeStyle = '#5ac0ff'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(-146, -106); ctx.lineTo(146, -106); ctx.moveTo(-146, -80); ctx.lineTo(146, -80); ctx.stroke();
+      ctx.fillStyle = '#dff4ff'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${nb.name} // [8] GLIDE • [9] AUTO-LAND`, 0, -89);
+    } else if (inSRV && PL?.surf) {
+      const sf = PL.surf, ww = 256, wh = 26, wy = -104;
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.88)'; ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.3;
+      ctx.fillRect(-ww / 2, wy, ww, wh); ctx.strokeRect(-ww / 2, wy, ww, wh);
+      const fwdX = -Math.sin(sf.srvYaw), fwdZ = -Math.cos(sf.srvYaw);
+      const rgtX = Math.cos(sf.srvYaw),  rgtZ = -Math.sin(sf.srvYaw);
+      for (const p of sf.pois) {
+        if (p.done) continue;
+        const dx = p.x - sf.srvPos.x, dz = p.z - sf.srvPos.z, d = Math.hypot(dx, dz);
+        if (d > 1100) continue;
+        const fDot = (dx * fwdX + dz * fwdZ) / Math.max(1, d);
+        if (fDot < 0.15) continue;
+        const rDot = (dx * rgtX + dz * rgtZ) / Math.max(1, d);
+        const bh = clamp(1 - d / 1100, 0.15, 1) * (wh - 6);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(clamp(rDot, -1, 1) * (ww * 0.45) - 3, wy + wh - 3 - bh, 6, bh);
+      }
+      ctx.fillStyle = '#5ee3ff'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText('SRV WAVE SCANNER', 0, wy - 4);
+    }
+
+    // 5d. Center 3D Elliptical Radar / Pad Alignment / Terrain Flatness
+    const padM  = P61?.odock?.padMetrics || null;
+    const landM = PL?.surf?.landingMetrics || null;
+
+    if (!onSurface && dockObj?.status === 'CLEARED' && dockObj.inBay && padM) {
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.90)'; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      const okCol = (padM.centered && padM.aligned && padM.gearOk) ? '#38ff7a' : '#38d9ff';
+      ctx.strokeStyle = okCol; ctx.lineWidth = 2.0; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(56,217,255,0.35)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-116, 0); ctx.lineTo(116, 0); ctx.moveTo(0, -44); ctx.lineTo(0, 44); ctx.stroke();
+      ctx.strokeStyle = padM.centered ? '#38ff7a' : '#ffaa44'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.ellipse(0, 0, 34, 17, 0, 0, Math.PI * 2); ctx.stroke();
+      const px = clamp(padM.dx / 120, -1, 1) * 108, py = -clamp(padM.dz / 120, -1, 1) * 42;
+      const altPx = clamp((padM.dy - 16) / 140, 0, 1) * 40;
+      ctx.strokeStyle = okCol; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - altPx); ctx.stroke();
+      ctx.fillStyle = okCol; ctx.beginPath(); ctx.moveTo(px, py - altPx - 8); ctx.lineTo(px - 8, py - altPx + 6); ctx.lineTo(px + 8, py - altPx + 6); ctx.closePath(); ctx.fill();
+
+      let cue = 'DESCEND [F] TO TOUCHDOWN', cCol = '#38ff7a';
+      if (!padM.gearOk) { cue = 'DEPLOY LANDING GEAR [L]'; cCol = '#ff3b3b'; }
+      else if (padM.fwdDot < 0.25) { cue = 'TURN 180° TO FACE BLAST SHIELD'; cCol = '#ff3b3b'; }
+      else if (!padM.aligned) { cue = 'LEVEL SHIP WITH PAD'; cCol = '#ffaa44'; }
+      else if (Math.abs(padM.dx) >= 44) { cue = padM.dx > 0 ? 'STRAFE LEFT [A]' : 'STRAFE RIGHT [D]'; cCol = '#ffaa44'; }
+      else if (Math.abs(padM.dz) >= 50) { cue = padM.dz > 0 ? 'REVERSE [S]' : 'FORWARD [W]'; cCol = '#ffaa44'; }
+      else if (!padM.speedOk) { cue = 'REDUCE SPEED [X]'; cCol = '#ff3b3b'; }
+      ctx.fillStyle = cCol; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${cue} • ALT ${Math.max(0, Math.round(padM.dy - 16))}M`, 0, radY + 18);
+    } else if (onSurface && !inSRV && !PL.surf.landed && landM) {
+      ctx.fillStyle = 'rgba(6, 12, 18, 0.90)'; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      const col = (landM.flatOk && landM.gearOk) ? '#38ff7a' : '#ffaa44';
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = landM.flatOk ? 'rgba(56,255,122,0.5)' : 'rgba(255,60,60,0.55)'; ctx.lineWidth = 1.2;
+      for (let r = -3; r <= 3; r++) { ctx.beginPath(); ctx.moveTo(-98, r * 11); ctx.lineTo(98, r * 11 + (1 - landM.norm.y) * 38); ctx.stroke(); }
+      const cue = !landM.gearOk ? 'DEPLOY GEAR [L]' : (!landM.flatOk ? 'FIND FLATTER GROUND OR [9] AUTO-LAND' : 'DESCEND [F] TO TOUCHDOWN');
+      ctx.fillStyle = !landM.gearOk ? '#ff3b3b' : '#38ff7a'; ctx.font = 'bold 10.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`${landM.onPad ? 'SETTLEMENT PAD ALIGNED' : cue} • ALT ${Math.round(landM.alt)}M`, 0, radY + 18);
+    } else {
+      const rg = ctx.createRadialGradient(0, 0, 8, 0, 0, radX);
+      rg.addColorStop(0, inSRV ? 'rgba(56,217,255,0.20)' : 'rgba(255,108,0,0.24)');
+      rg.addColorStop(0.75, inSRV ? 'rgba(56,217,255,0.08)' : 'rgba(255,92,0,0.10)');
+      rg.addColorStop(1, 'rgba(0,0,0,0.02)');
+      ctx.fillStyle = rg; ctx.beginPath(); ctx.ellipse(0, 0, radX, radY, 0, 0, Math.PI * 2); ctx.fill();
+      [0.34, 0.67, 1.0].forEach((sc, idx) => {
+        ctx.strokeStyle = inSRV ? (idx === 2 ? 'rgba(56,217,255,0.85)' : 'rgba(56,217,255,0.35)') : (idx === 2 ? 'rgba(255,130,20,0.85)' : 'rgba(255,113,0,0.40)');
+        ctx.lineWidth = idx === 2 ? 2.0 : 1.0;
+        ctx.beginPath(); ctx.ellipse(0, 0, radX * sc, radY * sc, 0, 0, Math.PI * 2); ctx.stroke();
+      });
+      ctx.strokeStyle = inSRV ? 'rgba(56,255,122,0.5)' : 'rgba(255,155,50,0.55)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-radX * 0.42, -radY * 0.90); ctx.moveTo(0, 0); ctx.lineTo(radX * 0.42, -radY * 0.90); ctx.stroke();
+      ctx.fillStyle = '#ffdd55';
+      ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(-4.5, 3); ctx.lineTo(4.5, 3); ctx.closePath(); ctx.fill();
+
+      if (onSurface && PL?.surf) {
+        const sf = PL.surf, ox = inSRV ? sf.srvPos.x : sf.shipPos.x, oz = inSRV ? sf.srvPos.z : sf.shipPos.z;
+        const yaw = inSRV ? sf.srvYaw : new THREE.Euler().setFromQuaternion(sf.shipQuat, 'YXZ').y;
+        const cyw = Math.cos(-yaw), syw = Math.sin(-yaw), sRange = inSRV ? 650 : 1200;
+        const dot = (wx, wz, col, sz = 3.5) => {
+          const dx = wx - ox, dz = wz - oz;
+          if (Math.hypot(dx, dz) > sRange) return;
+          const lx = dx * cyw - dz * syw, lz = dx * syw + dz * cyw;
+          ctx.fillStyle = col; ctx.fillRect((lx / sRange) * radX - sz, (lz / sRange) * radY - sz, sz * 2, sz * 2);
+        };
+        if (sf.profile?.isInhabited) dot(0, 0, '#38d9ff', 5.5);
+        if (inSRV) dot(sf.shipPos.x, sf.shipPos.z, '#38ff7a', 5.0);
+        for (const p of sf.pois) if (!p.done) dot(p.x, p.z, p.color, 3.8);
+        for (const sh of sf.srvShards) dot(sh.pos.x, sh.pos.z, '#ffffff', 2.2);
+      } else {
+        const invQ = s.quat.clone().invert(), rRange = hud.range || 6000;
+        for (const e of sys.entities) {
+          if (!e.radarVisible || !e.pos) continue;
+          const rx = e.pos.x - s.pos.x, ry = e.pos.y - s.pos.y, rz = e.pos.z - s.pos.z;
+          if (Math.hypot(rx, ry, rz) > rRange) continue;
+          const loc = new THREE.Vector3(rx, ry, rz).applyQuaternion(invQ);
+          const px = (loc.x / rRange) * radX, py = (loc.z / rRange) * radY;
+          const by = py - clamp((loc.y / rRange) * 74, -52, 52);
+          const isLk = target && !target.isStarSystem && target.id === e.id;
+          ctx.strokeStyle = e.radarColor || '#ffaa33'; ctx.fillStyle = e.radarColor || '#ffaa33'; ctx.lineWidth = isLk ? 1.8 : 1.1;
+          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, by); ctx.stroke();
+          ctx.fillRect(px - 2, py - 1, 4, 2);
+          const bSz = e.type === 'STATION' ? 5 : 3.5; ctx.fillRect(px - bSz, by - bSz, bSz * 2, bSz * 2);
+          if (isLk) { ctx.strokeStyle = '#ffffff'; ctx.strokeRect(px - bSz - 3, by - bSz - 3, (bSz + 3) * 2, (bSz + 3) * 2); }
+        }
+      }
+    }
+
+    // 5e. Hugging Heat Arc + Thermal Waveform (Left) & Speed / Jet Arc (Right)
+    const arcRx = radX + 18, arcRy = radY + 13;
+    ctx.strokeStyle = 'rgba(255,113,0,0.30)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.66, Math.PI * 1.24); ctx.stroke();
+    ctx.strokeStyle = s.heat > 80 ? '#ff2e2e' : (s.silentRunning ? '#38d9ff' : '#ff7b00'); ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 1.24 - clamp(s.heat / 100, 0, 1) * Math.PI * 0.58, Math.PI * 1.24); ctx.stroke();
+
+    const sigAmp = s.silentRunning ? 0.7 : clamp((s.heat - 18) / 70, 0.15, 1.3) * (s.boostTimer > 0 ? 1.6 : 1.0);
+    ctx.strokeStyle = s.silentRunning ? '#38d9ff' : (s.heat > 80 ? '#ff3b3b' : '#ff8c28'); ctx.lineWidth = 1.25; ctx.beginPath();
+    for (let i = 0; i <= 14; i++) {
+      const wx = -radX - 18 + i * 2.1, wy = -radY - 15 + Math.sin(holoTime * 14 + i * 1.9) * Math.sin((i / 14) * Math.PI) * 5.2 * sigAmp;
+      if (i === 0) ctx.moveTo(wx, wy); else ctx.lineTo(wx, wy);
+    }
+    ctx.stroke();
+    ctx.fillStyle = s.heat > 80 ? '#ff2e2e' : '#ffaa44'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+    ctx.fillText(`${Math.round(s.heat)}%`, -radX + 16, -radY - 11);
+
+    ctx.strokeStyle = 'rgba(255,113,0,0.30)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.24, Math.PI * 0.34); ctx.stroke();
+    if (inSRV) {
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, Math.PI * 0.34 - clamp((PL.surf.srvJetFuel || 0) / 100, 0, 1) * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+      ctx.fillStyle = '#38ff7a'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(`${Math.round(Math.abs(PL.surf.srvSpeed || 0))}m/s`, radX - 24, -radY - 11);
+    } else {
+      ctx.strokeStyle = s.inBlueZone ? '#38d9ff' : 'rgba(56,217,255,0.55)'; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx, arcRy, 0, -Math.PI * 0.03, Math.PI * 0.13); ctx.stroke();
+      const spd = s.vel.length();
+      ctx.strokeStyle = s.boostTimer > 0 ? '#38d9ff' : '#ff8c1a'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.ellipse(0, 0, arcRx - 6, arcRy - 4, 0, Math.PI * 0.34 - clamp(spd / Math.max(1, s.currentMaxSpeed), 0, 1) * Math.PI * 0.58, Math.PI * 0.34); ctx.stroke();
+      const thrAng = Math.PI * 0.34 - clamp(Math.max(0, s.throttle), 0, 1) * Math.PI * 0.58;
+      ctx.fillStyle = '#ffdd66'; ctx.beginPath(); ctx.arc(Math.cos(thrAng) * (arcRx + 7), Math.sin(thrAng) * (arcRy + 6), 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 12px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(fmtSpd(spd, s.supercruise), radX - 24, -radY - 11);
+    }
+
+    // 5f. Spherical Nav Compass
+    const compX = -182, compY = -43, compR = 19, invShipQ = s.quat.clone().invert();
+    ctx.strokeStyle = 'rgba(255,130,30,0.85)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(compX, compY, compR, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,113,0,0.35)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(compX - compR, compY); ctx.lineTo(compX + compR, compY); ctx.moveTo(compX, compY - compR); ctx.lineTo(compX, compY + compR); ctx.stroke();
+    let compDir = null;
+    if (inSRV && PL?.surf) {
+      compDir = new THREE.Vector3(PL.surf.shipPos.x - PL.surf.srvPos.x, PL.surf.shipPos.y - PL.surf.srvPos.y, PL.surf.shipPos.z - PL.surf.srvPos.z).normalize().applyQuaternion(invShipQ);
+    } else {
+      const nt = target || (jumpSys && jumpSys.id !== sys.data.id ? { isStarSystem: true, systemData: jumpSys } : null);
+      if (nt) compDir = nt.isStarSystem ? s.jumpDir(sys.data, nt.systemData).clone().applyQuaternion(invShipQ) : new THREE.Vector3(nt.pos.x - s.pos.x, nt.pos.y - s.pos.y, nt.pos.z - s.pos.z).normalize().applyQuaternion(invShipQ);
+    }
+    if (compDir) {
+      ctx.fillStyle = inSRV ? '#38ff7a' : '#38d9ff'; ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(compX + clamp(compDir.x, -1, 1) * (compR - 3), compY + clamp(-compDir.y, -1, 1) * (compR - 3), 3.6, 0, Math.PI * 2);
+      if (compDir.z < 0) ctx.fill(); else ctx.stroke();
+    }
+
+    // 5g. Left 3D Target Wireframe Hologram
+    const thX = -270, thY = 4;
+    ctx.strokeStyle = 'rgba(255,113,0,0.26)'; ctx.lineWidth = 1.1;
+    ctx.beginPath(); ctx.ellipse(thX, thY + 32, 46, 12, 0, 0, Math.PI * 2); ctx.stroke();
+    if (onSurface && PL?.surf) {
+      _rq.setFromEuler(new THREE.Euler(0.42, holoTime * 0.55, 0, 'YXZ'));
+      drawWire(ctx, inSRV ? (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder) : WIRE.planet, thX, thY, 32, _rq, inSRV ? '#38ff7a' : '#38d9ff', 1.15);
+    } else if (target && !target.isStarSystem) {
+      let wire = WIRE.eagle;
+      if (target.type === 'STATION') {
+        const pt = target.portType || sys.data?.portType || 'CORIOLIS';
+        wire = pt === 'OCELLUS' ? WIRE.ocellus : (pt === 'ORBIS' ? WIRE.orbis : (pt === 'OUTPOST' ? WIRE.outpost : WIRE.coriolis));
+      } else if (target.type === 'PLANET' || target.type === 'MOON' || target.type === 'STAR') {
+        wire = (target.mesh?.children?.length > 1) ? WIRE.ringPlanet : WIRE.planet;
+      }
+      if (target.mesh?.quaternion && (target.type === 'STATION' || target.type === 'SHIP')) {
+        _rq.copy(invShipQ).multiply(target.mesh.quaternion).normalize();
+      } else {
+        _rq.setFromEuler(new THREE.Euler(0.38, holoTime * 0.55, 0, 'YXZ'));
+      }
+      drawWire(ctx, wire, thX, thY, 33, _rq, target._p4Pirate ? '#ff4433' : '#ff8c28', 1.15);
+    } else if (target?.isStarSystem) {
+      _rq.setFromEuler(new THREE.Euler(0.35, holoTime * 0.65, 0, 'YXZ'));
+      drawWire(ctx, WIRE.planet, thX, thY, 27, _rq, '#38d9ff', 1.15);
+    }
+
+    // 5h. Far Bottom-Left Angled Target Readout
+    ctx.save();
+    ctx.translate(-545, -26); ctx.rotate(-0.068); ctx.textAlign = 'left';
+    if (onSurface && PL?.surf) {
+      const sf = PL.surf, title = inSRV ? 'PARKED VESSEL' : (sf.profile?.isInhabited ? sf.profile.settlementName : sf.profile.biome.name);
+      const val = inSRV ? `${Math.round(Math.hypot(sf.shipPos.x - sf.srvPos.x, sf.shipPos.z - sf.srvPos.z))}m` : `${sf.profile.gravityG}G`;
+      ctx.fillStyle = 'rgba(56,217,255,0.18)'; ctx.fillRect(0, 0, 214, 19);
+      ctx.strokeStyle = '#38d9ff'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(214, 19); ctx.stroke();
+      ctx.fillStyle = '#8ce8ff'; ctx.font = 'bold 11px Consolas, monospace'; ctx.fillText(title.slice(0, 17), 6, 13);
+      ctx.textAlign = 'right'; ctx.fillText(val, 210, 13);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#ffbb55'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText(sf.body?.name || 'SURFACE', 6, 36);
+      ctx.fillStyle = '#38ff7a'; ctx.font = '10px Consolas, monospace'; ctx.fillText(inSRV ? '[8] BOARD • [9] RECALL' : '[8] SRV • [9] AUTO-LAND', 6, 54);
+    } else if (!target) {
+      ctx.fillStyle = 'rgba(255,113,0,0.16)'; ctx.fillRect(0, 0, 210, 18);
+      ctx.strokeStyle = '#ff7100'; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(0, 18); ctx.lineTo(210, 18); ctx.stroke();
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText('NO TARGET LOCKED', 6, 13);
+      ctx.font = '10px Consolas, monospace'; ctx.fillStyle = 'rgba(255,145,55,0.75)'; ctx.fillText('[T] LOCK AHEAD • [1] NAV', 6, 34);
+    } else {
+      const isStar = !!target.isStarSystem, isPir = !!target._p4Pirate;
+      const distStr = isStar ? `${distLy(sys.data, target.systemData).toFixed(1)} LY` : fmtDist(Math.hypot(target.pos.x - s.pos.x, target.pos.y - s.pos.y, target.pos.z - s.pos.z));
+      const hdr = isStar ? `CLASS ${target.systemData.starClass} STAR` : (target.portType ? `${target.portType} STARPORT` : target.type);
+      ctx.fillStyle = isPir ? 'rgba(255,40,40,0.28)' : 'rgba(255,113,0,0.22)'; ctx.fillRect(0, 0, 214, 19);
+      ctx.strokeStyle = isPir ? '#ff3b3b' : '#ff7b00'; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(214, 19); ctx.stroke();
+      ctx.fillStyle = isPir ? '#ff6666' : '#ffbb55'; ctx.font = 'bold 11px Consolas, monospace'; ctx.fillText(hdr.slice(0, 17), 6, 13);
+      ctx.textAlign = 'right'; ctx.fillText(distStr, 210, 13);
+      ctx.textAlign = 'left'; ctx.fillStyle = '#ff9c3b'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.fillText(target.name.slice(0, 22), 6, 35);
+      if (isPir) {
+        const p = target._p4Pirate;
+        ctx.fillStyle = 'rgba(56,217,255,0.22)'; ctx.fillRect(6, 42, 202, 5);
+        ctx.fillStyle = '#38d9ff'; ctx.fillRect(6, 42, 202 * clamp(p.shields / p.maxShields, 0, 1), 5);
+        ctx.fillStyle = 'rgba(255,113,0,0.22)'; ctx.fillRect(6, 50, 202, 5);
+        ctx.fillStyle = '#ff7100'; ctx.fillRect(6, 50, 202 * clamp(p.hull / p.maxHull, 0, 1), 5);
+        ctx.fillStyle = '#ff4444'; ctx.font = 'bold 10px Consolas, monospace'; ctx.fillText(`WANTED // ${p.bounty.toLocaleString()} CR`, 6, 68);
+        const sk = UI?.state?.selectedSubKey;
+        if (target._eduiSub && sk) {
+          const hp = Math.round(target._eduiSub[sk]);
+          ctx.fillStyle = hp <= 0 ? '#ff3b3b' : '#38d9ff';
+          ctx.fillText(`SUB: ${sk.toUpperCase()} ${hp <= 0 ? 'OFFLINE' : hp + '%'}`, 6, 82);
+        }
+      } else {
+        ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, 54); ctx.lineTo(214, 54); ctx.stroke();
+        const fac = isStar ? (target.systemData.allegiance || target.systemData.economy || 'SYSTEM').toUpperCase() : (sys.data.allegiance || sys.data.economy || 'INDEPENDENT').toUpperCase();
+        ctx.fillStyle = 'rgba(255,165,75,0.88)'; ctx.font = '10.5px Consolas, monospace';
+        ctx.fillText(`◈ ${sys.name}`, 6, 69); ctx.fillText(fac.slice(0, 25), 6, 84);
+      }
+    }
+    ctx.restore();
+
+    // 5i. Right 3D Own-Ship Wireframe + 3 Cyan Shield Rings + Curved Hull Arc
+    const shX = 272, shY = -2;
+    for (let i = 0; i < 3; i++) {
+      const on = inSRV ? true : (s.shieldsOnline && s.shields > i * 33);
+      ctx.strokeStyle = on ? (inSRV ? '#38ff7a' : (i === 2 ? '#55d8ff' : '#2aa8ff')) : 'rgba(56,217,255,0.14)';
+      ctx.lineWidth = on ? 2.1 : 1.1;
+      ctx.beginPath(); ctx.ellipse(shX, shY, 44 + i * 11, 22 + i * 6.5, 0.08, 0, Math.PI * 2); ctx.stroke();
+    }
+    _oq.setFromEuler(new THREE.Euler(0.46, -0.58 + Math.sin(holoTime * 0.42) * 0.12, 0, 'YXZ'));
+    drawWire(ctx, inSRV ? WIRE.srv : (WIRE[P5?.getActiveSpec?.().id] || WIRE.sidewinder), shX, shY + 2, 33, _oq, inSRV ? '#38ff7a' : '#ff8c28', 1.25);
+    ctx.strokeStyle = 'rgba(255,113,0,0.28)'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(shX, shY, 72, 45, 0.08, Math.PI * 0.18, Math.PI * 0.78); ctx.stroke();
+    ctx.strokeStyle = s.hull < 30 ? '#ff2e2e' : '#ff8414'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(shX, shY, 72, 45, 0.08, Math.PI * 0.78 - clamp(s.hull / 100, 0, 1) * Math.PI * 0.60, Math.PI * 0.78); ctx.stroke();
+    ctx.fillStyle = s.hull < 30 ? '#ff3b3b' : '#ffaa44'; ctx.font = 'bold 11.5px Consolas, monospace'; ctx.textAlign = 'right';
+    ctx.fillText(`${Math.round(s.hull)}%`, shX - 24, shY + 53);
+
+    // 5j. Segmented Power Distributor (SYS / ENG / WEP + RST)
+    ctx.save();
+    ctx.translate(378, -28); ctx.rotate(0.062);
+    [{ k: 'sys', l: 'SYS' }, { k: 'eng', l: 'ENG' }, { k: 'wep', l: 'WEP' }].forEach((c, idx) => {
+      const bx = idx * 31, segs = 12, filled = Math.round((s.cap[c.k] / 100) * segs);
+      for (let i = 0; i < segs; i++) {
+        ctx.fillStyle = i < filled ? '#ff8a18' : 'rgba(255,113,0,0.16)';
+        ctx.fillRect(bx, 44 - i * 4.2, 19, 2.7);
+      }
+      const pv = s.pips[c.k];
+      for (let p = 0; p < 4; p++) {
+        ctx.fillStyle = pv >= p + 1 ? '#ffcc55' : (pv >= p + 0.5 ? '#ff8811' : 'rgba(255,113,0,0.22)');
+        ctx.fillRect(bx + p * 5.0, 52, 3.8, 4);
+      }
+      ctx.fillStyle = '#ffaa44'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(c.l, bx + 9.5, 68);
+    });
+    ctx.strokeStyle = 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.strokeRect(29, 72, 24, 12);
+    ctx.fillStyle = 'rgba(255,170,68,0.85)'; ctx.font = '8.5px Consolas, monospace'; ctx.textAlign = 'center';
+    ctx.fillText('RST', 41, 81);
+    ctx.restore();
+
+    // 5k. Far Bottom-Right Dual Fuel Bar + Burn Rate + Lamps
+    ctx.save();
+    ctx.translate(482, -20); ctx.rotate(0.08);
+    const maxF = getMaxFuel(), fPct = clamp(s.fuel / maxF, 0, 1);
+    const burn = (inSRV ? 0.14 : (s.supercruise ? 0.68 : 0.28 + Math.abs(s.throttle) * 0.22)).toFixed(2);
+    ctx.fillStyle = fPct < 0.22 ? '#ff3b3b' : '#ffaa44'; ctx.font = 'bold 10.5px Consolas, monospace';
+    ctx.textAlign = 'left'; ctx.fillText('FUEL', 0, 0);
+    ctx.textAlign = 'right'; ctx.fillText(`${burn}/h`, 108, 0);
+    ctx.fillStyle = '#ff9922'; ctx.fillRect(0, 5, 108, 2.2);
+    const fSegs = 12, fFill = Math.round(fPct * fSegs);
+    for (let i = 0; i < fSegs; i++) {
+      ctx.fillStyle = i < fFill ? (fPct < 0.22 ? '#ff3b3b' : (s.scooping ? '#38d9ff' : '#ff8414')) : 'rgba(255,113,0,0.18)';
+      ctx.fillRect(i * 9.0, 10, 7.2, 5.5);
+    }
+    const lamps = inSRV
+      ? [{ l: 'SRV LIGHTS', on: !!PL.surf.srvLights, c: '#38ff7a' }, { l: 'CARGO SCOOP', on: !!PL.surf.srvScoop, c: '#4cc3ff' }, { l: 'JUMP JETS', on: (PL.surf.srvJetFuel || 0) > 15, c: '#4cc3ff' }]
+      : [{ l: 'MASS LOCKED', on: s.massLocked, c: '#4cc3ff' }, { l: 'LANDING GEAR', on: s.landingGear, c: '#4cc3ff' }, { l: 'CARGO SCOOP', on: !!(P4?.combat?.cargoScoop), c: '#4cc3ff' }];
+    if (!inSRV && s.silentRunning) lamps.push({ l: 'SILENT RUN', on: true, c: '#ff2e2e' });
+    lamps.forEach((b, i) => {
+      const ly = 24 + i * 14;
+      ctx.fillStyle = b.on ? b.c : 'rgba(255,113,0,0.16)'; ctx.fillRect(0, ly, 9, 9);
+      ctx.strokeStyle = b.on ? b.c : 'rgba(255,113,0,0.45)'; ctx.lineWidth = 1; ctx.strokeRect(0, ly, 9, 9);
+      ctx.fillStyle = b.on ? b.c : 'rgba(255,150,60,0.62)'; ctx.font = 'bold 9.5px Consolas, monospace'; ctx.textAlign = 'left';
+      ctx.fillText(b.l, 14, ly + 8);
+    });
+    ctx.restore();
+
+    ctx.restore(); // End bottom console transform
+    ctx.restore(); // End G-force sway
+  };
+
+  /* =========================================================================
+     5. KEEP COMMS / INFO / MENU SYNCED CLEANLY & HIDDEN BEHIND ALL MODALS
+     ========================================================================= */
+  let uiTick = 0;
+  E.addTickHook((dt) => {
+    uiTick += dt;
+    if (uiTick < 0.3) return;
+    uiTick = 0;
+
+    const modalOpen = !!(
+      SET?.cfg?.open ||
+      document.getElementById('sv-modal')?.classList.contains('open') ||
+      document.getElementById('p4-rebuy')?.classList.contains('open') ||
+      !document.getElementById('overlay')?.classList.contains('hidden') ||
+      isDocked() || gmap?.isOpen || P6?.smap?.isOpen || PL?.surf?.servicesOpen ||
+      ship.fsdState === 'WITCHSPACE'
+    );
+
+    commsBox.style.display = modalOpen ? 'none' : 'block';
+    infoHdr.style.display  = modalOpen ? 'none' : 'block';
+    menuBtn.style.display  = modalOpen ? 'none' : 'block';
+    if (modalOpen) return;
+
+    const sys = E.getSystem();
+    const sysLbl = document.getElementById('p15-comms-sys');
+    if (sysLbl && sys) {
+      const loc = PL?.surf?.active ? (PL.surf.inSRV ? 'SRV' : 'SURFACE') : (ship.supercruise ? 'SC' : (ship.flightAssist ? 'FA-ON' : 'FA-OFF'));
+      sysLbl.textContent = `${sys.name} // ${loc}`;
+    }
+
+    const linesEl = document.getElementById('p15-comms-lines');
+    if (linesEl) {
+      const msgs = UI?.state?.commsLog?.slice(-2) || [];
+      linesEl.innerHTML = '';
+      if (!msgs.length) {
+        const d = document.createElement('div');
+        d.className = 'line';
+        d.textContent = '[Local] Channel clear.';
+        linesEl.appendChild(d);
+      } else {
+        msgs.forEach(m => {
+          const d = document.createElement('div');
+          d.className = `line ${m.cls || ''}`;
+          d.textContent = `[${m.sender}]: ${m.text}`;
+          linesEl.appendChild(d);
+        });
+      }
+    }
+  });
+
+  // Ensure V-frame canopy is built immediately on load
+  V3?.buildEnhancedLowPolyCanopy?.();
+})();
+</script>
   
 </body>
 </html>
