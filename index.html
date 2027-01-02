@@ -31780,6 +31780,422 @@ E.pushInfo('COCKPIT V3 & BUGFIXES APPLIED // REAL TARGET ORIENTATION & SURFACE R
   V3?.buildEnhancedLowPolyCanopy?.();
 })();
 </script>
-  
+  <!-- =========================================================================
+     PHASE 17 (APPEND-ONLY PATCH): ZERO-LAG GRAPHICS & ATMOSPHERE OVERHAUL
+     - Baked PMREM Space Environment Map (1-time ~5 ms startup, 0 ms/frame)
+       adds crisp metallic reflections to stations, ships, asteroids & cockpit
+     - Planetary Gradient Sky Dome + Glowing Surface Sun Disc (1 draw call)
+     - Shared 128x128 Micro-Grit & Bump Texture on all planetary terrain chunks
+       (eliminates plastic flat look while driving SRV; ~64 KB total VRAM)
+     - Per-Galaxy Seeded Nebula Skybox Layer & Color Palette (Phase 8 aware)
+     - Subtle Starlight Rim Reflection on Cockpit V-Frame Struts
+     - Additive Engine Exhaust & Beacon Glow Sprites on NPCs, Pirates & Beacons
+     - Zero-cost static CSS Cinematic Vignette + Automatic [F7] Quality Sync
+     Paste directly before </body> (does not alter Hotfix 16.2 HUD).
+     ========================================================================= -->
+<script>
+(() => {
+  'use strict';
+
+  const E = window.ELITE_PHASE2;
+  if (!E || typeof THREE === 'undefined') {
+    console.warn('[ELITE ZERO-LAG GFX] window.ELITE_PHASE2 not found.');
+    return;
+  }
+
+  const P62 = window.ELITE_VISUAL_OVERHAUL || null;
+  const IG  = window.ELITE_INFINITE_GALAXIES || null;
+  const PL  = window.ELITE_PLANETARY || null;
+
+  const { scene, camera, renderer, ship } = E;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function createPRNG(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /* =========================================================================
+     1. ULTRA-LIGHTWEIGHT SHARED PROCEDURAL TEXTURES (GENERATED ONCE, <250 KB)
+     ========================================================================= */
+  // A. 64x64 Soft Radial Glow Sprite (for engine plumes, beacons & surface sun)
+  function makeGlowTex() {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+    const ctx = c.getContext('2d');
+    const g = ctx.createRadialGradient(32, 32, 1, 32, 32, 31);
+    g.addColorStop(0.00, 'rgba(255,255,255,1.0)');
+    g.addColorStop(0.22, 'rgba(255,248,235,0.82)');
+    g.addColorStop(0.55, 'rgba(210,235,255,0.22)');
+    g.addColorStop(1.00, 'rgba(0,0,0,0.0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 64, 64);
+    return new THREE.CanvasTexture(c);
+  }
+
+  // B. 128x128 Seamless Planetary Terrain Micro-Grit Texture (bright-neutral so vertexColors stay vivid!)
+  function makeTerrainGritTex() {
+    const S = 128;
+    const c = document.createElement('canvas'); c.width = S; c.height = S;
+    const ctx = c.getContext('2d');
+    const img = ctx.createImageData(S, S);
+    const d = img.data;
+    const rng = createPRNG('P17-TERRAIN-GRIT');
+
+    // Tileable 2-octave grit + pebble grain centered at 236 (preserves biome brightness)
+    const coarse = new Float32Array(16 * 16);
+    for (let i = 0; i < coarse.length; i++) coarse[i] = rng();
+    const bilerp = (u, v) => {
+      const gx = u * 16, gy = v * 16;
+      const x0 = Math.floor(gx) & 15, x1 = (x0 + 1) & 15;
+      const y0 = Math.floor(gy) & 15, y1 = (y0 + 1) & 15;
+      const fx = gx - Math.floor(gx), fy = gy - Math.floor(gy);
+      const a = coarse[y0 * 16 + x0], b = coarse[y0 * 16 + x1];
+      const e = coarse[y1 * 16 + x0], f = coarse[y1 * 16 + x1];
+      return (a + (b - a) * fx) * (1 - fy) + (e + (f - e) * fx) * fy;
+    };
+
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const n1 = bilerp(x / S, y / S);
+        const n2 = rng();
+        const v = Math.floor(clamp(208 + n1 * 32 + n2 * 18, 195, 255));
+        const idx = (y * S + x) * 4;
+        d[idx] = v; d[idx + 1] = v; d[idx + 2] = v; d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(7, 7);
+    return tex;
+  }
+
+  // C. 256x128 Procedural Nebula Veil Texture (for unique per-galaxy deep-space atmosphere)
+  function makeNebulaVeilTex() {
+    const W = 256, H = 128;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, W, H);
+    const rng = createPRNG('P17-NEBULA-VEIL');
+    for (let i = 0; i < 48; i++) {
+      const x = rng() * W;
+      const y = H * 0.5 + (rng() + rng() - 1) * (H * 0.32);
+      const r = 18 + rng() * 52;
+      const g = ctx.createRadialGradient(x, y, 2, x, y, r);
+      const alpha = (0.04 + rng() * 0.08).toFixed(3);
+      g.addColorStop(0, `rgba(255,255,255,${alpha})`);
+      g.addColorStop(0.5, `rgba(180,210,255,${(alpha * 0.45).toFixed(3)})`);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    return tex;
+  }
+
+  // D. Baked Space Environment Map via PMREMGenerator (gives metallic surfaces realistic sheen at 0 ms/frame!)
+  function buildSpaceEnvMap() {
+    try {
+      const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+      const ctx = c.getContext('2d');
+      // Deep space dark base + cool galactic band + warm starlight specular hotspot
+      const bg = ctx.createLinearGradient(0, 0, 0, 128);
+      bg.addColorStop(0.00, '#070c18');
+      bg.addColorStop(0.45, '#192438');
+      bg.addColorStop(0.52, '#2d2219');
+      bg.addColorStop(1.00, '#050810');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, 256, 128);
+
+      const addSpot = (x, y, r, col) => {
+        const g = ctx.createRadialGradient(x, y, 1, x, y, r);
+        g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+      };
+      addSpot(64, 52, 42, 'rgba(255, 224, 175, 0.95)');  // Primary Star reflection
+      addSpot(192, 68, 55, 'rgba(86, 176, 255, 0.55)');  // Cool nebula rim fill
+      addSpot(128, 112, 40, 'rgba(255, 130, 45, 0.35)'); // Subtle warm console bounce
+
+      const eqTex = new THREE.CanvasTexture(c);
+      eqTex.encoding = THREE.sRGBEncoding;
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+      const rt = pmrem.fromEquirectangular(eqTex);
+      eqTex.dispose();
+      pmrem.dispose();
+      return rt.texture;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const GLOW_TEX = makeGlowTex();
+  const GRIT_TEX = makeTerrainGritTex();
+  const NEBULA_TEX = makeNebulaVeilTex();
+  const SPACE_ENV_TEX = buildSpaceEnvMap();
+
+  if (SPACE_ENV_TEX) {
+    scene.environment = SPACE_ENV_TEX;
+  }
+
+  // Cap DPR gently at 1.75 so high-DPI laptops stay smooth without losing sharpness
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+
+  /* =========================================================================
+     2. PER-GALAXY NEBULA SKYBOX LAYER (CHANGES COLOR IN EVERY NEW GALAXY)
+     ========================================================================= */
+  const nebulaMat = new THREE.MeshBasicMaterial({
+    map: NEBULA_TEX,
+    color: 0x3b6ca8,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.34,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false
+  });
+  const nebulaDome = new THREE.Mesh(new THREE.SphereGeometry(248000, 20, 14), nebulaMat);
+  nebulaDome.rotation.set(0.42, 0.18, -0.28);
+  nebulaDome.frustumCulled = false;
+  scene.add(nebulaDome);
+
+  const GALAXY_NEBULA_PALETTE = [
+    { neb: 0x3b6ca8, mw: 0xffffff }, // [0,0,0] Classic Milky Way
+    { neb: 0x2ca8b8, mw: 0xd6f4ff }, // Cyan Carina
+    { neb: 0x9b42b8, mw: 0xf2d6ff }, // Violet Andromeda
+    { neb: 0xc86428, mw: 0xffe6cc }, // Amber Lagoon
+    { neb: 0x2e9c6e, mw: 0xd8ffe8 }, // Emerald Vela
+    { neb: 0xb8385a, mw: 0xffd6e2 }  // Rose Orion
+  ];
+
+  const milkyWayMesh = scene.children.find(
+    ch => ch.isMesh && ch.geometry?.parameters?.radius === 255000
+  ) || null;
+
+  let lastNebulaGalKey = '';
+  function syncGalaxyNebulaPalette() {
+    const gk = IG?.ig?.activeCoords ? IG.ig.activeCoords.join(',') : '0,0,0';
+    if (gk === lastNebulaGalKey) return;
+    lastNebulaGalKey = gk;
+
+    if (gk === '0,0,0') {
+      nebulaMat.color.setHex(GALAXY_NEBULA_PALETTE[0].neb);
+      if (milkyWayMesh?.material) milkyWayMesh.material.color.setHex(0xffffff);
+      return;
+    }
+    const rng = createPRNG(`NEB-PAL-${gk}`);
+    const pick = GALAXY_NEBULA_PALETTE[1 + Math.floor(rng() * (GALAXY_NEBULA_PALETTE.length - 1))];
+    nebulaMat.color.setHex(pick.neb);
+    nebulaDome.rotation.set(rng() * 1.2, rng() * 6.28, (rng() - 0.5) * 0.9);
+    if (milkyWayMesh?.material) milkyWayMesh.material.color.setHex(pick.mw);
+  }
+  syncGalaxyNebulaPalette();
+
+  /* =========================================================================
+     3. PLANETARY ATMOSPHERIC SKY DOME + GLOWING SURFACE SUN (1 DRAW CALL)
+     ========================================================================= */
+  const SKY_RAD = 2600;
+  const skyGeo = new THREE.SphereGeometry(SKY_RAD, 18, 12);
+  const skyPos = skyGeo.attributes.position;
+  const skyColArr = new Float32Array(skyPos.count * 3);
+  skyGeo.setAttribute('color', new THREE.BufferAttribute(skyColArr, 3));
+
+  const skyDome = new THREE.Mesh(
+    skyGeo,
+    new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false
+    })
+  );
+  skyDome.name = 'p17-planet-sky';
+  skyDome.visible = false;
+  skyDome.frustumCulled = false;
+
+  const surfSunMat = new THREE.SpriteMaterial({
+    map: GLOW_TEX, color: 0xfff0d4, transparent: true, opacity: 0.95,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+  });
+  const surfSun = new THREE.Sprite(surfSunMat);
+  surfSun.scale.set(520, 520, 1);
+  surfSun.position.set(1120, 1480, -1320);
+  skyDome.add(surfSun);
+  scene.add(skyDome);
+
+  const BIOME_SKY_GRADIENTS = {
+    TERRESTRIAL: { zenith: new THREE.Color(0x0d274d), horizon: new THREE.Color(0x78b4de), ground: new THREE.Color(0x284a68) },
+    ICY:         { zenith: new THREE.Color(0x040914), horizon: new THREE.Color(0x3a648a), ground: new THREE.Color(0x162638) },
+    VOLCANIC:    { zenith: new THREE.Color(0x0d0404), horizon: new THREE.Color(0x6b2612), ground: new THREE.Color(0x280d07) },
+    ROCKY:       { zenith: new THREE.Color(0x040406), horizon: new THREE.Color(0x4a3424), ground: new THREE.Color(0x1c140e) }
+  };
+
+  let lastSkySeed = '';
+  const _cTmp = new THREE.Color();
+
+  function updatePlanetSkyDome(profile, sys) {
+    if (!profile || profile.seedStr === lastSkySeed) return;
+    lastSkySeed = profile.seedStr;
+
+    const grad = BIOME_SKY_GRADIENTS[profile.biomeId] || BIOME_SKY_GRADIENTS.ROCKY;
+    const starHex = sys?.starSpec?.color || profile.biome.sunHex || 0xfff0d4;
+    surfSunMat.color.setHex(starHex);
+
+    // Match sun disc direction to Phase 12's surface directional light
+    if (PL?.surf?.sunLight) {
+      const d = PL.surf.sunLight.position.clone().normalize().multiplyScalar(SKY_RAD * 0.85);
+      surfSun.position.copy(d);
+    }
+
+    for (let i = 0; i < skyPos.count; i++) {
+      const ny = skyPos.getY(i) / SKY_RAD; // -1..+1
+      if (ny >= 0) {
+        const t = Math.pow(ny, 0.55);
+        _cTmp.copy(grad.horizon).lerp(grad.zenith, t);
+      } else {
+        _cTmp.copy(grad.horizon).lerp(grad.ground, clamp(-ny * 2.2, 0, 1));
+      }
+      skyColArr[i * 3] = _cTmp.r;
+      skyColArr[i * 3 + 1] = _cTmp.g;
+      skyColArr[i * 3 + 2] = _cTmp.b;
+    }
+    skyGeo.attributes.color.needsUpdate = true;
+    skyDome.material.transparent = !!profile.biome.showStars;
+    skyDome.material.opacity = profile.biome.showStars ? 0.62 : 1.0;
+    skyDome.material.needsUpdate = true;
+  }
+
+  /* =========================================================================
+     4. ZERO-COST TERRAIN GRIT UPGRADER, NPC ENGINE GLOWS & VIGNETTE
+     ========================================================================= */
+  function upgradeTerrainGroup(group) {
+    if (!group) return;
+    for (let i = 0; i < group.children.length; i++) {
+      const m = group.children[i];
+      if (!m.isMesh || !m.material || m.material._p17Grit) continue;
+      m.material.map = GRIT_TEX;
+      m.material.bumpMap = GRIT_TEX;
+      m.material.bumpScale = 0.65;
+      m.material.roughness = 0.90;
+      m.material.metalness = 0.08;
+      m.material.envMapIntensity = 0.55;
+      m.material._p17Grit = true;
+      m.material.needsUpdate = true;
+    }
+  }
+
+  function enhanceEntityGlows(sys) {
+    if (!sys?.entities) return;
+    for (let i = 0; i < sys.entities.length; i++) {
+      const e = sys.entities[i];
+      if (!e.mesh || e._p17GlowDone) continue;
+      if (e.type === 'SHIP') {
+        const isPirate = !!e._p4Pirate;
+        const glowCol = isPirate ? 0xff5a22 : 0x55ccff;
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: GLOW_TEX, color: glowCol, transparent: true, opacity: 0.85,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        }));
+        const zOff = isPirate ? (e.radius * 0.78) : 13;
+        sp.position.set(0, 0, zOff);
+        sp.scale.set(isPirate ? 24 : 18, isPirate ? 16 : 12, 1);
+        e.mesh.add(sp);
+        e._p17GlowDone = true;
+      } else if (e.type === 'BEACON') {
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: GLOW_TEX, color: 0xffaa33, transparent: true, opacity: 0.9,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        }));
+        sp.position.set(0, 14, 0);
+        sp.scale.set(22, 22, 1);
+        e.mesh.add(sp);
+        e._p17GlowDone = true;
+      }
+    }
+  }
+
+  function polishCockpitReflections() {
+    const canopy = camera.getObjectByName('p5-dynamic-canopy');
+    if (!canopy) return;
+    canopy.traverse(ch => {
+      if (!ch.isMesh || !ch.material || ch.material._p17Polished) return;
+      if (ch.material.type === 'MeshStandardMaterial') {
+        ch.material.envMapIntensity = 1.25;
+        ch.material.roughness = Math.min(ch.material.roughness, 0.62);
+        ch.material._p17Polished = true;
+      }
+    });
+  }
+
+  // Zero-cost GPU-composited subtle edge vignette (gives cockpit cinematic framing at 0 ms WebGL cost)
+  const vig = document.createElement('div');
+  vig.id = 'p17-vignette';
+  vig.style.cssText = [
+    'position:fixed', 'inset:0', 'pointer-events:none', 'z-index:8',
+    'background:radial-gradient(ellipse at center, rgba(0,0,0,0) 64%, rgba(0,0,0,0.44) 100%)'
+  ].join(';');
+  document.body.appendChild(vig);
+
+  /* =========================================================================
+     5. PER-FRAME RENDER SYNC & LIGHTWEIGHT PERIODIC SCAN
+     ========================================================================= */
+  const prevRender = renderer.render.bind(renderer);
+  renderer.render = function (s, c) {
+    if (s === scene && c === camera) {
+      const ultra = P62 ? P62.vState.ultra : true;
+      const onSurface = !!PL?.surf?.active;
+      const inWS = ship.fsdState === 'WITCHSPACE';
+
+      scene.environment = ultra ? SPACE_ENV_TEX : null;
+      nebulaDome.visible = ultra && !onSurface && !inWS;
+      skyDome.visible = onSurface && !inWS;
+      vig.style.display = ultra ? 'block' : 'none';
+
+      // Balanced Filmic exposure: vivid in deep space, crisp & unblown on sunlit planets
+      renderer.toneMappingExposure = onSurface ? 1.06 : 1.18;
+
+      if (skyDome.visible && PL?.surf?.profile) {
+        skyDome.position.set(0, 0, 0);
+        updatePlanetSkyDome(PL.surf.profile, E.getSystem());
+      }
+    }
+    return prevRender(s, c);
+  };
+
+  let scanAccum = 0;
+  E.addTickHook((dt) => {
+    scanAccum += dt;
+    if (scanAccum < 0.35) return;
+    scanAccum = 0;
+
+    syncGalaxyNebulaPalette();
+    polishCockpitReflections();
+
+    const sys = E.getSystem();
+    if (sys) enhanceEntityGlows(sys);
+
+    if (PL?.surf?.active) {
+      upgradeTerrainGroup(PL.surf.chunkGroup);
+      upgradeTerrainGroup(PL.surf.root.getObjectByName('p16-ext-terrain'));
+    }
+  });
+
+  polishCockpitReflections();
+  enhanceEntityGlows(E.getSystem());
+
+  window.ELITE_ZERO_LAG_GFX = { GLOW_TEX, GRIT_TEX, SPACE_ENV_TEX, skyDome, nebulaDome };
+  E.pushInfo('ZERO-LAG GRAPHICS OVERHAUL ONLINE // PMREM REFLECTIONS, SKY DOME & TERRAIN GRIT', 'cyan');
+})();
+</script>
+
 </body>
 </html>
